@@ -180,7 +180,7 @@ Positive browser-capture loopback fixtures build a separate, temporary
 distribute or register this test executable.
 
 The build runs a non-GUI SQLite persistence smoke check with `--self-test`.
-Run `python -m unittest discover -s tests -p test_native.py -v` to exercise
+Run `python -m unittest discover -s tests -t . -p test_native.py -v` to exercise
 HTTP GET, parallel range downloads, validated partial resume, safe restart,
 fallback, read-only legacy state access, the opt-in native host, and isolated
 live Win32 UI/queue smoke tests against local fixtures.

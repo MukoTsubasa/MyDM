@@ -6,7 +6,10 @@ import subprocess
 import tempfile
 import unittest
 
-from test_native_pinned_probe import _RecordingServer, _find_openssl, _mint
+try:  # package discovery (-t .)
+    from .test_native_pinned_probe import _RecordingServer, _find_openssl, _mint
+except ImportError:  # direct execution / top-level discovery
+    from test_native_pinned_probe import _RecordingServer, _find_openssl, _mint
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 
