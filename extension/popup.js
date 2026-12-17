@@ -2,6 +2,9 @@
 
 document.addEventListener('DOMContentLoaded', async () => {
   const statusEl = document.getElementById('status');
+  const metaEl = document.getElementById('meta');
+  const countsEl = document.getElementById('counts');
+  const recentEl = document.getElementById('recent');
   const capture = document.getElementById('capture');
   const detect = document.getElementById('detect');
   const hls = document.getElementById('hls');
@@ -11,20 +14,50 @@ document.addEventListener('DOMContentLoaded', async () => {
     captureDownloads: true,
     detectMedia: true,
     hlsBridge: false,
-    appUrl: 'http://127.0.0.1:20260'
+    appUrl: 'http://127.0.0.1:20260',
+    recentCaptures: [],
+    incognitoAllowed: false
   });
   capture.checked = state.captureDownloads;
   detect.checked = state.detectMedia;
   hls.checked = state.hlsBridge;
   appUrlEl.textContent = 'Engine: ' + state.appUrl;
 
+  function renderRecent(list) {
+    recentEl.textContent = '';
+    for (const entry of (Array.isArray(list) ? list.slice(-5).reverse() : [])) {
+      const item = document.createElement('li');
+      item.className = entry.ok ? 'ok' : '';
+      item.textContent = (entry.filename || entry.url || '') +
+        (entry.ok ? '' : ' (failed)');
+      item.title = entry.url || '';
+      recentEl.appendChild(item);
+    }
+  }
+  renderRecent(state.recentCaptures);
+
+  // Ask the worker to refresh its connection instead of trusting the last
+  // worker start, then show transport, version, counts and incognito state.
   try {
     const status = await chrome.runtime.sendMessage({ type: 'status' });
-    const online = !!(status && status.ok);
-    statusEl.textContent = online ? '● Desktop app is running' : '';
+    const online = !!(status && status.connected);
+    statusEl.textContent = online ? '● Desktop app is running' : '● Desktop app is offline';
     statusEl.className = 'status ' + (online ? 'on' : 'off');
+    const parts = [];
+    if (status && status.transport) parts.push('via ' + status.transport);
+    if (status && status.appVersion) parts.push('v' + status.appVersion);
+    if (status && status.incognitoAllowed === false) parts.push('incognito off');
+    metaEl.textContent = parts.join(' · ');
+    const counts = status && status.counts;
+    countsEl.textContent = counts
+      ? `Queued ${counts.queued} · Active ${counts.active} · Completed ${counts.completed}`
+      : '';
+    if (status && status.ok) {
+      const fresh = await chrome.storage.local.get({ recentCaptures: [] });
+      renderRecent(fresh.recentCaptures);
+    }
   } catch (e) {
-    statusEl.textContent = '';
+    statusEl.textContent = '● Desktop app is offline';
     statusEl.className = 'status off';
   }
 
@@ -55,7 +88,7 @@ document.addEventListener('DOMContentLoaded', async () => {
 
   document.getElementById('addpage').addEventListener('click', async () => {
     const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
-    if (!tab || !/^https?:/i.test(tab.url || '')) return;
+    if (!tab || !tab.id || !/^https?:/i.test(tab.url || '')) return;
     const result = await chrome.runtime.sendMessage({
       type: 'download',
       url: tab.url,

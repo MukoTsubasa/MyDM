@@ -7,14 +7,15 @@
   "permissions": [
     "downloads",
     "webRequest",
-    "declarativeNetRequest",
+    "webNavigation",
     "nativeMessaging",
     "scripting",
     "tabs",
     "cookies",
     "contextMenus",
-    "storage",
-    "activeTab",
+    "storage"
+  ],
+  "optional_permissions": [
     "notifications"
   ],
   "host_permissions": [

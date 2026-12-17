@@ -145,8 +145,25 @@ function allowedByExtension(filename, url, allowed) {
 let nativePort = null;
 let nativeEnabled = true;
 let nativeDisabledUntil = 0;
+let nativeBackoffMs = 0;
 let nextNativeId = 1;
 const pending = new Map();
+const NATIVE_BACKOFF_BASE = 1000;
+const NATIVE_BACKOFF_MAX = 30000;
+
+function armNativeBackoff() {
+  const base = nativeBackoffMs
+    ? Math.min(nativeBackoffMs * 2, NATIVE_BACKOFF_MAX)
+    : NATIVE_BACKOFF_BASE;
+  nativeBackoffMs = base;
+  const jitter = base * 0.2 * (Math.random() * 2 - 1); // +/-20%
+  return Math.max(0, Math.round(base + jitter));
+}
+
+function resetNativeBackoff() {
+  nativeBackoffMs = 0;
+  nativeDisabledUntil = 0;
+}
 
 function connectNative() {
   const now = Date.now();
@@ -155,6 +172,7 @@ function connectNative() {
   try {
     nativePort = chrome.runtime.connectNative(HOST_NAME);
     nativePort.onMessage.addListener((msg) => {
+      resetNativeBackoff();
       const id = msg && msg.id;
       const entry = pending.get(id);
       if (entry) {
@@ -170,13 +188,13 @@ function connectNative() {
       }
       pending.clear();
       nativePort = null;
-      nativeDisabledUntil = Date.now() + 15000;
+      nativeDisabledUntil = Date.now() + armNativeBackoff();
       void chrome.runtime.lastError;
     });
     return nativePort;
   } catch (e) {
     nativeEnabled = false;
-    nativeDisabledUntil = now + 60000;
+    nativeDisabledUntil = now + NATIVE_BACKOFF_MAX;
     return null;
   }
 }
@@ -253,6 +271,55 @@ async function httpSync() {
 
 const inflight = new Set();
 const inflightPromises = new Map();
+let activeTransport = 'none';
+
+/* Bounded ring of recent capture summaries for the popup.  Only url,
+ * filename, ok and time are kept: never cookies, bodies or headers. */
+const RECENT_CAP = 20;
+let recentChain = Promise.resolve();
+
+function recordCapture(entry) {
+  const clean = {
+    url: String((entry && entry.url) || '').slice(0, 2048),
+    filename: String((entry && entry.filename) || '').slice(0, 200),
+    ok: !!(entry && entry.ok),
+    time: (entry && typeof entry.time === 'number' && isFinite(entry.time)) ? entry.time : Date.now()
+  };
+  recentChain = recentChain.then(async () => {
+    try {
+      const stored = await chrome.storage.local.get({ recentCaptures: [] });
+      const list = Array.isArray(stored.recentCaptures) ? stored.recentCaptures.slice() : [];
+      list.push(clean);
+      while (list.length > RECENT_CAP) list.shift();
+      await chrome.storage.local.set({ recentCaptures: list });
+    } catch (e) { /* ignore */ }
+  });
+  return recentChain;
+}
+
+function recordCaptureResult(action, payload, result) {
+  const ok = !!(result && result.ok);
+  if (action === 'batch' && payload && Array.isArray(payload.items)) {
+    const detailed = (result && Array.isArray(result.results)) ? result.results : [];
+    payload.items.slice(0, RECENT_CAP).forEach((item, i) => {
+      const r = detailed[i];
+      recordCapture({
+        url: (item && item.url) || '',
+        filename: (r && r.filename) || (item && item.filename) || '',
+        ok: r ? !!r.ok : ok
+      });
+    });
+    return;
+  }
+  if (action === 'enqueue' || action === 'media') {
+    if (!payload) return;
+    recordCapture({
+      url: payload.url || '',
+      filename: (result && result.filename) || payload.filename || '',
+      ok
+    });
+  }
+}
 
 function postToApp(action, payload) {
   const captureId = payload && payload.captureId;
@@ -268,18 +335,30 @@ function postToApp(action, payload) {
     if (captureId) fields.captureId = captureId;
     const nativeTimeout = (action === 'sync' || action === 'ping') ? 2500 : 6000;
     const nativeResult = await nativeRequest(action, fields, nativeTimeout);
-    if (nativeResult && nativeResult.ok) return nativeResult;
-
-    if (action === 'sync') {
+    let result;
+    if (nativeResult && nativeResult.ok) {
+      activeTransport = 'native';
+      result = nativeResult;
+    } else if (action === 'sync') {
       const synced = await httpSync();
-      return synced || { ok: false, error: 'sync failed' };
+      if (synced && synced.ok !== false) {
+        activeTransport = 'http';
+        result = synced;
+      } else {
+        activeTransport = 'none';
+        result = synced || { ok: false, error: 'sync failed' };
+      }
+    } else if (action === 'ping' || action === 'status') {
+      result = await httpRequest('/ping', { method: 'GET', timeoutMs: 3000 });
+      activeTransport = (result && result.ok) ? 'http' : 'none';
+    } else {
+      result = await httpRequest(PATHS[action] || ('/' + action), {
+        method: 'POST', body: payload
+      });
+      activeTransport = (result && result.ok) ? 'http' : 'none';
     }
-    if (action === 'ping' || action === 'status') {
-      return httpRequest('/ping', { method: 'GET', timeoutMs: 3000 });
-    }
-    return httpRequest(PATHS[action] || ('/' + action), {
-      method: 'POST', body: payload
-    });
+    recordCaptureResult(action, payload, result);
+    return result;
   })();
 
   inflightPromises.set(key, promise);
@@ -335,6 +414,10 @@ function buildCapture(o) {
     manual: !!o.manual
   };
   if (o.manifestBody) dto.manifestBody = o.manifestBody;
+  if (o.frameUrl) dto.frameUrl = o.frameUrl;
+  if (typeof o.frameId === 'number') dto.frameId = o.frameId;
+  if (o.manifestUrl) dto.manifestUrl = o.manifestUrl;
+  if (typeof o.segmentCount === 'number') dto.segmentCount = o.segmentCount;
   return dto;
 }
 
@@ -354,8 +437,35 @@ async function cookieHeader(url) {
   } catch (e) { return ''; }
 }
 
+let notificationsPermission = 'unknown'; // 'unknown' | 'granted' | 'denied'
+
+async function ensureNotificationsPermission() {
+  if (notificationsPermission === 'granted') return true;
+  if (notificationsPermission === 'denied') return false;
+  let granted = false;
+  try {
+    const perms = chrome.permissions;
+    if (perms && typeof perms.request === 'function') {
+      granted = await new Promise((resolve) => {
+        let settled = false;
+        const done = (ok) => { if (!settled) { settled = true; resolve(!!ok); } };
+        try {
+          const maybe = perms.request({ permissions: ['notifications'] }, done);
+          if (maybe && typeof maybe.then === 'function') {
+            maybe.then((ok) => done(ok), () => done(false));
+          }
+        } catch (e) { done(false); }
+      });
+    }
+  } catch (e) { granted = false; }
+  notificationsPermission = granted ? 'granted' : 'denied';
+  return granted;
+}
+
 async function notify(message) {
   try {
+    if (!(await ensureNotificationsPermission())) return;
+    if (!chrome.notifications || typeof chrome.notifications.create !== 'function') return;
     await chrome.notifications.create({
       type: 'basic',
       iconUrl: chrome.runtime.getURL('icons/icon48.png'),
@@ -363,6 +473,26 @@ async function notify(message) {
       message
     });
   } catch (e) { /* optional */ }
+}
+
+async function checkIncognitoAccess() {
+  let allowed = false;
+  try {
+    const ext = chrome.extension;
+    if (ext && typeof ext.isAllowedIncognitoAccess === 'function') {
+      allowed = !!(await ext.isAllowedIncognitoAccess());
+    }
+  } catch (e) { allowed = false; }
+  try { await chrome.storage.local.set({ incognitoAllowed: allowed }); } catch (e) { /* ignore */ }
+  return allowed;
+}
+
+async function setDownloadsShelf(visible) {
+  try {
+    const ui = chrome.downloads && chrome.downloads.ui;
+    if (!ui || typeof ui.setUiOptions !== 'function') return;
+    await ui.setUiOptions(visible ? { enabled: true } : { enabled: false, path: '' });
+  } catch (e) { /* shelf unavailable */ }
 }
 
 async function tabContext(tabId, fallbackUrl) {
@@ -391,13 +521,14 @@ async function enqueueManual(options) {
   const dto = buildCapture({
     method: 'GET',
     url: u.href,
-    sourceUrl: options.pageUrl || ref || u.href,
-    referer: ref,
+    sourceUrl: ctx.tabUrl || options.pageUrl || ref || u.href,
+    referer: options.frameUrl || ref,
     tabUrl: ctx.tabUrl || ref,
     tabTitle: ctx.tabTitle || options.tabTitle || '',
+    frameUrl: options.frameUrl || '',
     filename,
     mimeType: options.mime || '',
-    requestHeaders: manualHeaders(ref),
+    requestHeaders: manualHeaders(options.frameUrl || ref),
     cookies: await cookieHeader(u.href),
     observed: false,
     manual: true
@@ -411,7 +542,12 @@ async function syncWithApp() {
   await loadPolicy();
   const native = await nativeRequest('sync', { action: 'sync' }, 2500);
   let data = (native && native.ok) ? native : null;
-  if (!data) data = await httpSync();
+  if (data) {
+    activeTransport = 'native';
+  } else {
+    data = await httpSync();
+    activeTransport = (data && data.ok !== false) ? 'http' : 'none';
+  }
   if (!data || data.ok === false) {
     markDisconnected();
     return false;
@@ -463,16 +599,19 @@ chrome.downloads.onDeterminingFilename.addListener((download, suggest) => {
         (download.filename || '').split(/[\\/]/).pop() || '');
       if (!allowedByExtension(filename, url, pol.allowed_extensions)) return;
 
+      const frameUrl = candidate.frameUrl || '';
       const ctx = await tabContext(candidate.tabId, download.referrer || candidate.initiator);
       const dto = buildCapture({
         captureId: newCaptureId(),
         method: candidate.method || 'GET',
         url: candidate.url || url,
         originalUrl: (candidate.originUrl && candidate.originUrl !== url) ? candidate.originUrl : '',
-        sourceUrl: candidate.initiator || candidate.originUrl || download.referrer || ctx.tabUrl,
-        referer: download.referrer || (candidate.requestHeaders && candidate.requestHeaders.Referer) || '',
+        sourceUrl: candidate.initiator || ctx.tabUrl || frameUrl || download.referrer || '',
+        referer: frameUrl || download.referrer || (candidate.requestHeaders && candidate.requestHeaders.Referer) || '',
         tabUrl: ctx.tabUrl || download.referrer || '',
         tabTitle: ctx.tabTitle || '',
+        frameUrl,
+        frameId: candidate.frameId,
         filename,
         mimeType: download.mime || '',
         fileSize: download.fileSize,
@@ -488,6 +627,9 @@ chrome.downloads.onDeterminingFilename.addListener((download, suggest) => {
       const result = await postToApp('enqueue', dto);
       if (!result || !result.ok) return; // app offline: leave browser in control
 
+      // Surface incognito availability without dropping incognito captures.
+      await checkIncognitoAccess();
+
       // Re-check Chrome state before cancelling: the browser may have finished.
       let current = null;
       try {
@@ -496,11 +638,18 @@ chrome.downloads.onDeterminingFilename.addListener((download, suggest) => {
       } catch (e) { /* ignore */ }
       if (!current || current.state === 'complete' || current.state === 'interrupted') return;
 
+      let shelfHidden = false;
       try {
-        await chrome.downloads.cancel(download.id);
-        await chrome.downloads.erase({ id: download.id });
-      } catch (e) { /* already finished */ }
-      await notify('Download handed to MyDM');
+        await setDownloadsShelf(false);
+        shelfHidden = true;
+        try {
+          await chrome.downloads.cancel(download.id);
+          await chrome.downloads.erase({ id: download.id });
+        } catch (e) { /* already finished */ }
+        await notify('Download handed to MyDM');
+      } finally {
+        if (shelfHidden) await setDownloadsShelf(true);
+      }
     } catch (e) { /* never interfere with the browser download */ }
   })();
 });
@@ -535,6 +684,37 @@ function seenMedia(tabId, url) {
   return false;
 }
 
+/* Pair a stream manifest with the segments requested for it, per tab. A
+ * segment URL alone is meaningless to the desktop app; the manifest gives
+ * the media plan its entry point. Bounded and short-lived. */
+const mediaPairs = new Map(); // tabId -> { manifestUrl, segments: Set, time }
+const MEDIA_PAIR_TTL = 60000;
+
+function currentMediaPair(tabId) {
+  const entry = mediaPairs.get(tabId);
+  if (!entry) return null;
+  if (Date.now() - entry.time > MEDIA_PAIR_TTL) {
+    mediaPairs.delete(tabId);
+    return null;
+  }
+  return entry;
+}
+
+function noteMediaRequest(tabId, url, contentType) {
+  if (typeof tabId !== 'number' || tabId < 0) return null;
+  const now = Date.now();
+  let entry = currentMediaPair(tabId);
+  const manifestType = /mpegurl|dash\+xml/i.test(String(contentType || ''));
+  if (/\.(m3u8|mpd)(?:[?#]|$)/i.test(url) || manifestType) {
+    entry = { manifestUrl: url, segments: new Set(), time: now };
+    mediaPairs.set(tabId, entry);
+  } else if (entry && SEGMENT_EXT.test(url)) {
+    if (entry.segments.size < 500) entry.segments.add(url.split(/[?#]/)[0]);
+    entry.time = now;
+  }
+  return entry;
+}
+
 try {
   chrome.webRequest.onHeadersReceived.addListener((details) => {
     if (typeof details.tabId !== 'number' || details.tabId < 0) return;
@@ -550,6 +730,8 @@ try {
         const h = (details.responseHeaders || []).find(
           (x) => x && String(x.name).toLowerCase() === 'content-type');
         if (h) contentType = String(h.value || '');
+        const pair = noteMediaRequest(details.tabId, details.url, contentType);
+        if (!pair) return;
         if (!viableMedia(details.url, contentType)) return;
         if (seenMedia(details.tabId, details.url)) return;
         // No response body is ever forwarded to the content script.
@@ -557,6 +739,8 @@ try {
           type: 'mediaDetected',
           url: details.url,
           contentType,
+          manifestUrl: pair.manifestUrl,
+          segmentCount: pair.segments.size,
           observed: true
         });
       } catch (e) { /* tab may be gone */ }
@@ -607,10 +791,13 @@ async function tryPairHls(tabId, url) {
   hlsBodies.delete(key); // one-shot
 
   const ctx = await tabContext(tabId, observed.initiator || '');
+  const pair = currentMediaPair(tabId);
   const dto = buildCapture({
     captureId: newCaptureId(),
     method: observed.method || 'GET',
     url: observed.url || u.href,
+    manifestUrl: (pair && pair.manifestUrl) || u.href,
+    segmentCount: pair ? pair.segments.size : 0,
     originalUrl: (observed.originUrl && observed.originUrl !== u.href) ? observed.originUrl : '',
     sourceUrl: observed.initiator || observed.originUrl || ctx.tabUrl,
     referer: (observed.requestHeaders && observed.requestHeaders.Referer) || ctx.tabUrl || '',
@@ -835,10 +1022,28 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           sendResponse({ ok: true });
           break;
         }
-        case 'ping':
-        case 'status': {
+        case 'ping': {
           const result = await postToApp('ping', {});
           sendResponse(result);
+          break;
+        }
+        case 'status': {
+          // Refresh instead of trusting the last worker start, then read the
+          // queue counts from the host's status action.
+          const connected = await syncWithApp();
+          let counts = null;
+          const info = await nativeRequest('status', { action: 'status' }, 2500);
+          if (info && info.ok) {
+            counts = { queued: info.queued || 0, active: info.active || 0,
+                       completed: info.completed || 0 };
+          }
+          const pol = await getPolicy();
+          const local = await chrome.storage.local.get({ incognitoAllowed: false });
+          sendResponse({ ok: connected, connected: !!pol.connected,
+                         transport: activeTransport,
+                         appVersion: pol.appVersion || '',
+                         incognitoAllowed: !!local.incognitoAllowed,
+                         counts });
           break;
         }
         case 'getPolicy': {
@@ -955,6 +1160,7 @@ async function initialize() {
   ensureContextMenus();
   await loadPolicy();
   markDisconnected(); // always re-check availability after a worker restart
+  await checkIncognitoAccess();
   await syncWithApp();
   await configureHlsHook();
 }

@@ -93,6 +93,9 @@ const RequestWatcher = (() => {
           requestHeaders: {},
           cookies: undefined,
           tabId: (typeof details.tabId === 'number' ? details.tabId : -1),
+          frameId: (typeof details.frameId === 'number' ? details.frameId : -1),
+          parentFrameId: (typeof details.parentFrameId === 'number' ? details.parentFrameId : -1),
+          frameUrl: details.documentUrl || '',
           initiator: details.initiator || '',
           resourceType: details.type || '',
           status: 0,
@@ -103,6 +106,9 @@ const RequestWatcher = (() => {
       }
       rec.method = details.method || rec.method;
       if (typeof details.tabId === 'number') rec.tabId = details.tabId;
+      if (typeof details.frameId === 'number') rec.frameId = details.frameId;
+      if (typeof details.parentFrameId === 'number') rec.parentFrameId = details.parentFrameId;
+      if (details.documentUrl) rec.frameUrl = details.documentUrl;
       if (details.initiator) rec.initiator = details.initiator;
       if (details.type) rec.resourceType = details.type;
       if (rec.url !== details.url) {
@@ -122,6 +128,9 @@ const RequestWatcher = (() => {
       if (!rec) return; // require onSendHeaders evidence for a replayable GET
       rec.url = details.url;
       if (details.type) rec.resourceType = details.type;
+      if (typeof details.frameId === 'number') rec.frameId = details.frameId;
+      if (typeof details.parentFrameId === 'number') rec.parentFrameId = details.parentFrameId;
+      if (details.documentUrl) rec.frameUrl = details.documentUrl;
       rec.status = details.statusCode || 0;
       const parsed = splitHeaders(details.responseHeaders, SAFE_RESPONSE);
       rec.responseHeaders = parsed.headers;
