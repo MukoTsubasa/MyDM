@@ -1,7 +1,7 @@
 param(
-    [Parameter(Mandatory = $true)]
-    [string] $InstallDir,
+    [string] $InstallDir = "",
     [string] $Version = "1.0.2",
+    [string] $ShortcutName = "MyDM",
     [string] $HostName = "",
     [string] $ExtensionId = "",
     [string] $PayloadDir = "",
@@ -50,6 +50,7 @@ $scriptRoot = Split-Path -Parent $MyInvocation.MyCommand.Path
 $appData = if ($env:APPDATA) { $env:APPDATA } else { Join-Path $env:USERPROFILE "AppData\Roaming" }
 $localData = if ($env:LOCALAPPDATA) { $env:LOCALAPPDATA } else { Join-Path $env:USERPROFILE "AppData\Local" }
 $userProfile = if ($env:USERPROFILE) { $env:USERPROFILE } else { [Environment]::GetFolderPath("UserProfile") }
+if (-not $InstallDir) { $InstallDir = Join-Path $localData "Programs\MyDM Native" }
 
 if (-not $PayloadDir) { $PayloadDir = Join-Path $scriptRoot "payload" }
 $installFull = [IO.Path]::GetFullPath($InstallDir)
@@ -128,6 +129,7 @@ Invoke-Step "write Apps/Uninstall entry $RegistryRoot" {
     Set-ItemProperty -Path $RegistryRoot -Name "Publisher" -Value "MyDM"
     Set-ItemProperty -Path $RegistryRoot -Name "InstallLocation" -Value $installFull
     Set-ItemProperty -Path $RegistryRoot -Name "DisplayIcon" -Value $exe
+    Set-ItemProperty -Path $RegistryRoot -Name "ShortcutName" -Value $ShortcutName
     Set-ItemProperty -Path $RegistryRoot -Name "UninstallString" -Value $uninstallCommand
     New-ItemProperty -Path $RegistryRoot -Name "NoModify" -Value 1 -PropertyType DWord -Force | Out-Null
 }
@@ -172,17 +174,17 @@ if ($Startup) {
 
 if (-not $NoShortcut) {
     $desktop = Join-Path $userProfile "Desktop"
-    Invoke-Step "create desktop shortcut $desktop\MyDM.lnk" {
-        New-Shortcut -Path (Join-Path $desktop "MyDM.lnk") -Target $exe `
+    Invoke-Step "create desktop shortcut $desktop\$ShortcutName.lnk" {
+        New-Shortcut -Path (Join-Path $desktop "$ShortcutName.lnk") -Target $exe `
             -WorkDir $installFull -Description "MyDM $Version Beta"
     }
 }
 if (-not $NoStartMenu) {
-    $startMenu = Join-Path $appData "Microsoft\Windows\Start Menu\Programs\MyDM"
+    $startMenu = Join-Path $appData "Microsoft\Windows\Start Menu\Programs\$ShortcutName"
     Invoke-Step "create Start Menu shortcuts in $startMenu" {
-        New-Shortcut -Path (Join-Path $startMenu "MyDM.lnk") -Target $exe `
+        New-Shortcut -Path (Join-Path $startMenu "$ShortcutName.lnk") -Target $exe `
             -WorkDir $installFull -Description "MyDM $Version Beta"
-        New-Shortcut -Path (Join-Path $startMenu "Uninstall MyDM.lnk") `
+        New-Shortcut -Path (Join-Path $startMenu "Uninstall $ShortcutName.lnk") `
             -Target "powershell.exe" -WorkDir $scriptRoot `
             -Description "Uninstall MyDM Beta" -Arguments $uninstallCommand
     }

@@ -88,12 +88,15 @@ foreach ($hostName in $hostNames) {
     }
 }
 
-$desktopLnk = Join-Path $userProfile "Desktop\MyDM.lnk"
-$startMenuDir = Join-Path $appData "Microsoft\Windows\Start Menu\Programs\MyDM"
+$shortcutName = (Get-ItemProperty -LiteralPath $RegistryRoot -Name "ShortcutName" `
+    -ErrorAction SilentlyContinue).ShortcutName
+if (-not $shortcutName) { $shortcutName = "MyDM" }
+$desktopLnk = Join-Path $userProfile "Desktop\$shortcutName.lnk"
+$startMenuDir = Join-Path $appData "Microsoft\Windows\Start Menu\Programs\$shortcutName"
 Invoke-Step "remove MyDM shortcuts" {
     foreach ($path in @($desktopLnk,
-            (Join-Path $startMenuDir "MyDM.lnk"),
-            (Join-Path $startMenuDir "Uninstall MyDM.lnk"))) {
+            (Join-Path $startMenuDir "$shortcutName.lnk"),
+            (Join-Path $startMenuDir "Uninstall $shortcutName.lnk"))) {
         if (Test-Path -LiteralPath $path) { Remove-Item -LiteralPath $path -Force }
     }
     if (Test-Path -LiteralPath $startMenuDir -PathType Container) {
