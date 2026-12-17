@@ -1,0 +1,42 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <style>
+    body { width: 270px; font: 13px/1.4 system-ui, -apple-system, "Segoe UI", sans-serif;
+           margin: 0; color: #e7ebf0; background: #171d26; }
+    header { display: flex; align-items: center; gap: 9px; padding: 12px 14px;
+             background: #222b38; border-bottom: 1px solid #354153; }
+    header img { width: 28px; height: 28px; }
+    header b { font-size: 14px; }
+    main { padding: 12px 14px; }
+    .row { display: flex; align-items: center; gap: 8px; margin: 9px 0; }
+    .status { padding: 8px 10px; border-radius: 8px; font-size: 12px;
+              background: #2a3341; margin-bottom: 10px; }
+    .status.on { background: #173a29; color: #6ff0a6; }
+    .status.off { background: #3a2020; color: #ff9b9b; }
+    button { border: 0; border-radius: 7px; background: #3ddc84; color: #0b2a19;
+             font-weight: 700; padding: 8px 10px; cursor: pointer; width: 100%; }
+    button:hover { background: #5ee89e; }
+    a { color: #7fb4ff; font-size: 12px; }
+    small { color: #8d9aab; display: block; margin-top: 10px; line-height: 1.5; }
+  </style>
+</head>
+<body>
+  <header>
+    <img src="icons/icon48.png" alt="">
+    <b>MyDM</b>
+  </header>
+  <main>
+    <div id="status" class="status">Checking app…</div>
+    <label class="row"><input type="checkbox" id="capture"> Capture browser downloads</label>
+    <label class="row"><input type="checkbox" id="detect"> Detect streaming video</label>
+    <label class="row"><input type="checkbox" id="hls"> HLS playlist bridge (experimental)</label>
+    <button id="bulk" style="margin-bottom:8px">Grab all links on this page…</button>
+    <button id="addpage">Download current page as file</button>
+    <small id="appurl"></small>
+    <a href="#" id="openapp">Open app status page</a>
+  </main>
+  <script src="popup.js"></script>
+</body>
+</html>

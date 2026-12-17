@@ -1,0 +1,845 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>MyDM — Updated app/main.py Preview (Pinned Columns & Queues)</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <style>
+        /* Exact palette & compact Tahoma 8pt metrics from updated app/main.py */
+        :root {
+            --bg: #222222;
+            --header-bg: #1d1d1d;
+            --toolbar-bg: #303030;
+            --row-bg: #252525;
+            --row-odd: #292929;
+            --fg: #eeeeee;
+            --muted: #aaaaaa;
+            --accent: #69c977;
+            --edge: #454545;
+            --blue: #4a9ad6;
+            --selected: #2f6fb5;
+        }
+        body {
+            font-family: "Tahoma", "Segoe UI", sans-serif;
+            font-size: 11px;
+            background-color: #111111;
+            color: var(--fg);
+            user-select: none;
+        }
+        .tk-window {
+            background-color: var(--bg);
+            color: var(--fg);
+            border: 1px solid var(--edge);
+            box-shadow: 0 20px 50px rgba(0, 0, 0, 0.8);
+        }
+        .tk-titlebar {
+            background-color: var(--header-bg);
+            border-bottom: 1px solid var(--edge);
+        }
+        .tk-menubar {
+            background-color: var(--header-bg);
+            height: 22px;
+        }
+        .tk-menu-item {
+            padding: 2px 8px;
+            font-size: 11px;
+            color: var(--fg);
+            cursor: pointer;
+        }
+        .tk-menu-item:hover {
+            background-color: var(--toolbar-bg);
+        }
+        .tk-toolbar {
+            background-color: var(--header-bg);
+            height: 60px;
+        }
+        .tool-cell {
+            width: 68px;
+            height: 54px;
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            justify-content: center;
+            padding: 2px 1px;
+            cursor: pointer;
+        }
+        .tool-icon-box {
+            width: 30px;
+            height: 30px;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            transition: background-color 0.1s;
+        }
+        .tool-cell.enabled:hover .tool-icon-box {
+            background-color: var(--toolbar-bg);
+        }
+        .tool-caption {
+            font-size: 10.5px;
+            margin-top: 2px;
+            width: 66px;
+            text-align: center;
+            white-space: nowrap;
+            overflow: hidden;
+            text-overflow: ellipsis;
+        }
+        .tk-tree-box {
+            background-color: var(--row-bg);
+        }
+        .tk-heading {
+            background-color: var(--toolbar-bg);
+            color: var(--fg);
+            font-size: 11px;
+            font-weight: bold;
+            padding: 5px 6px;
+            text-align: left;
+            border-right: 1px solid var(--bg);
+            white-space: nowrap;
+        }
+        .tk-heading:hover {
+            background-color: #3d3d3d;
+        }
+        .tk-selected {
+            background-color: var(--selected) !important;
+            color: #ffffff !important;
+        }
+        .pane-divider {
+            border-right: 1px solid var(--bg);
+        }
+        .tk-btn {
+            background-color: var(--toolbar-bg);
+            color: var(--fg);
+            border: 1px solid var(--edge);
+            padding: 4px 10px;
+            font-size: 11px;
+        }
+        .tk-btn:hover {
+            background-color: #3d3d3d;
+            color: #ffffff;
+        }
+        .tk-btn-accent {
+            background-color: var(--blue);
+            color: #ffffff;
+            border: 1px solid var(--blue);
+            font-weight: bold;
+            padding: 4px 12px;
+            font-size: 11px;
+        }
+        .tk-btn-accent:hover {
+            background-color: #3b88c3;
+        }
+        .tk-input {
+            background-color: var(--row-bg);
+            color: var(--fg);
+            border: 1px solid var(--edge);
+            outline: none;
+        }
+        .tk-input:focus {
+            border-color: var(--blue);
+        }
+        /* Unified flat dark scrollbars matching the app chrome */
+        * {
+            scrollbar-width: thin;
+            scrollbar-color: var(--toolbar-bg) var(--header-bg);
+        }
+        ::-webkit-scrollbar {
+            width: 10px;
+            height: 10px;
+        }
+        ::-webkit-scrollbar-track {
+            background: var(--header-bg);
+        }
+        ::-webkit-scrollbar-thumb {
+            background: var(--toolbar-bg);
+            border: 2px solid var(--header-bg);
+        }
+        ::-webkit-scrollbar-thumb:hover {
+            background: var(--edge);
+        }
+        ::-webkit-scrollbar-corner {
+            background: var(--header-bg);
+        }
+    </style>
+</head>
+<body class="h-screen w-screen overflow-hidden flex items-center justify-center p-2 sm:p-4">
+
+    <!-- Main Window (Proportional to updated 675x355 DPI-scaled layout, roomy enough to inspect columns) -->
+    <div class="tk-window w-full h-full max-w-[920px] max-h-[500px] flex flex-col overflow-hidden">
+
+        <!-- Title bar (unified #1d1d1d header surface) -->
+        <div class="tk-titlebar h-7 px-3 flex items-center justify-between shrink-0">
+            <div class="flex items-center gap-2">
+                <span class="text-[11px] font-medium text-[#eeeeee]">MyDM</span>
+                <span class="text-[10px] text-[#aaaaaa]">— Updated app/main.py Preview (Pinned File Name & Description + Queue Column)</span>
+            </div>
+            <div class="flex items-center gap-1 text-[11px] text-[#aaaaaa]">
+                <span class="px-2 py-0.5 hover:bg-[#303030] hover:text-[#eeeeee] cursor-pointer">—</span>
+                <span class="px-2 py-0.5 hover:bg-[#303030] hover:text-[#eeeeee] cursor-pointer">□</span>
+                <span class="px-2 py-0.5 hover:bg-[#c42b1c] hover:text-white cursor-pointer">✕</span>
+            </div>
+        </div>
+
+        <!-- Custom Frame Menubar (height 22px, bg #1d1d1d) -->
+        <div class="tk-menubar flex items-center shrink-0">
+            <div onclick="openAddModal()" class="tk-menu-item">Tasks</div>
+            <div onclick="openPropertiesDlg()" class="tk-menu-item">File</div>
+            <div onclick="resumeSelected()" class="tk-menu-item">Downloads</div>
+            <div onclick="toggleDetails()" class="tk-menu-item">View</div>
+            <div class="tk-menu-item">Help</div>
+            <div class="tk-menu-item">Registration</div>
+        </div>
+
+        <!-- Line-Art Toolbar (height 60px, 70x54 cells, 30x30 canvas) -->
+        <div id="toolbar" class="tk-toolbar px-1 flex items-center overflow-x-auto shrink-0">
+            <!-- Rendered by JS -->
+        </div>
+
+        <!-- 1px EDGE separator -->
+        <div class="h-[1px] bg-[#454545] w-full shrink-0"></div>
+
+        <!-- Body (padx=4, pady=4) -->
+        <div class="flex-1 flex overflow-hidden bg-[#222222] p-1 gap-1">
+
+            <!-- Left Categories Sidebar (width 138px, bg #252525) -->
+            <div class="w-[152px] shrink-0 bg-[#252525] flex flex-col">
+                <div class="text-[11px] font-bold text-[#aaaaaa] px-2 pt-2 pb-1.5">Categories</div>
+                <div id="cat-tree" class="flex-1 overflow-y-auto px-0.5 pb-1 text-[11px]">
+                    <!-- Populated by JS -->
+                </div>
+            </div>
+
+            <!-- Right 3-Pane Treeview (Pinned File Name | Scrollable Middle | Pinned Description) + Optional Details Frame -->
+            <div class="flex-1 flex flex-col overflow-hidden">
+                <div class="tk-tree-box flex-1 flex overflow-hidden">
+                    <!-- Left Pinned Pane: Icon + File Name -->
+                    <div class="w-[195px] shrink-0 flex flex-col pane-divider overflow-hidden">
+                        <div class="flex bg-[#303030] shrink-0">
+                            <div class="tk-heading w-[24px] px-1"></div>
+                            <div onclick="toggleSort('filename')" class="tk-heading flex-1 cursor-pointer">File Name</div>
+                        </div>
+                        <div id="pane-name" class="flex-1 overflow-hidden"></div>
+                    </div>
+
+                    <!-- Center Horizontally Scrollable Pane: Size, Status, Time left, Transfer rate, Last Try Date, Queue -->
+                    <div class="flex-1 overflow-x-auto overflow-y-hidden flex flex-col pane-divider">
+                        <div class="min-w-[432px] flex-1 flex flex-col">
+                            <div class="flex bg-[#303030] shrink-0">
+                                <div onclick="toggleSort('size')" class="tk-heading w-[65px] shrink-0 cursor-pointer">Size</div>
+                                <div onclick="toggleSort('status')" class="tk-heading w-[60px] shrink-0 cursor-pointer">Status</div>
+                                <div onclick="toggleSort('eta')" class="tk-heading w-[60px] shrink-0 cursor-pointer">Time left</div>
+                                <div onclick="toggleSort('rate')" class="tk-heading w-[75px] shrink-0 cursor-pointer">Transfer rate</div>
+                                <div onclick="toggleSort('date')" class="tk-heading w-[80px] shrink-0 cursor-pointer">Last Try Date</div>
+                                <div onclick="toggleSort('queue')" class="tk-heading w-[82px] flex-1 cursor-pointer">Queue</div>
+                            </div>
+                            <div id="pane-mid" class="flex-1 overflow-y-auto"></div>
+                        </div>
+                    </div>
+
+                    <!-- Right Pinned Pane: Description -->
+                    <div class="w-[165px] shrink-0 flex flex-col overflow-hidden">
+                        <div class="flex bg-[#303030] shrink-0">
+                            <div onclick="toggleSort('desc')" class="tk-heading flex-1 cursor-pointer">Description</div>
+                        </div>
+                        <div id="pane-desc" class="flex-1 overflow-hidden"></div>
+                    </div>
+                </div>
+
+                <!-- View -> Details LabelFrame -->
+                <div id="details-panel" class="hidden mt-1 border border-[#454545] px-2 py-1 bg-[#222222] text-[11px] space-y-1">
+                    <div class="text-[10px] text-[#aaaaaa] font-bold">Details</div>
+                    <div id="detail-url" class="text-[#aaaaaa] truncate"></div>
+                    <div class="w-full h-2.5 bg-[#454545] overflow-hidden">
+                        <div id="detail-bar" class="h-full bg-[#4a9ad6]" style="width: 68%"></div>
+                    </div>
+                    <div id="detail-seg" class="text-[#aaaaaa]"></div>
+                </div>
+            </div>
+        </div>
+
+        <!-- Bottom Status Label (bg #1d1d1d, fg #aaaaaa, padx=12, pady=5) -->
+        <div id="status-bar" class="bg-[#1d1d1d] text-[#aaaaaa] text-[11px] px-3 py-1.5 shrink-0">
+            4 download(s) · 1 active · 18.40 MB/s   ·   Browser capture ready
+        </div>
+    </div>
+
+    <!-- FilePropertiesDialog (Triggered on Double-Click by default in updated app/main.py!) -->
+    <div id="properties-dialog" class="fixed inset-0 bg-black/55 hidden items-center justify-center p-4 z-50">
+        <div class="tk-window w-full max-w-[540px] flex flex-col text-[11px]">
+            <div class="tk-titlebar h-7 px-3 flex items-center justify-between">
+                <span>File Properties</span>
+                <button onclick="closePropertiesDlg()" class="px-1.5 hover:bg-red-700 text-[#eeeeee]">✕</button>
+            </div>
+            <div class="p-4 space-y-2.5 bg-[#222222]">
+                <div id="prop-title" class="text-[13px] font-bold text-[#eeeeee] truncate">ubuntu-24.04.1-desktop-amd64.iso</div>
+                <div class="h-[1px] bg-[#454545]"></div>
+
+                <div class="grid grid-cols-[86px_1fr] gap-y-1.5 items-center">
+                    <span class="text-[#aaaaaa]">Type:</span>
+                    <input id="prop-type" readonly class="tk-input px-2 py-1">
+
+                    <span class="text-[#aaaaaa]">Status:</span>
+                    <input id="prop-status" readonly class="tk-input px-2 py-1">
+
+                    <span class="text-[#aaaaaa]">Size:</span>
+                    <input id="prop-size" readonly class="tk-input px-2 py-1">
+
+                    <span class="text-[#aaaaaa]">Save To:</span>
+                    <div class="flex gap-1.5">
+                        <input id="prop-path" readonly class="flex-1 tk-input px-2 py-1">
+                        <button id="prop-move-btn" class="tk-btn">Move</button>
+                    </div>
+
+                    <span class="text-[#aaaaaa]">Address:</span>
+                    <input id="prop-url" readonly class="tk-input px-2 py-1">
+
+                    <span class="text-[#aaaaaa]">Description:</span>
+                    <input id="prop-desc" class="tk-input px-2 py-1">
+                </div>
+
+                <div class="h-[1px] bg-[#454545]"></div>
+                <div class="space-y-1">
+                    <div class="text-[#aaaaaa]">The web page from which this file was obtained:</div>
+                    <div id="prop-source" class="text-[#4a9ad6] underline cursor-pointer truncate">https://releases.ubuntu.com/24.04.1/</div>
+                </div>
+
+                <div class="grid grid-cols-[86px_1fr] items-center">
+                    <span class="text-[#aaaaaa]">Referer:</span>
+                    <input id="prop-referer" readonly class="tk-input px-2 py-1">
+                </div>
+
+                <div class="h-[1px] bg-[#454545]"></div>
+                <div class="flex justify-end gap-2 pt-0.5">
+                    <button id="prop-open-btn" class="tk-btn">Open</button>
+                    <button onclick="savePropertiesDlg()" class="tk-btn-accent">OK</button>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <!-- DownloadProgressDialog (Updated #1a2633 & #4a9ad6 / #69c977 colors) -->
+    <div id="progress-dialog" class="fixed inset-0 bg-black/55 hidden items-center justify-center p-4 z-50">
+        <div class="tk-window w-full max-w-[680px] flex flex-col text-[11px] overflow-hidden">
+            <div class="tk-titlebar h-7 px-3 flex items-center justify-between">
+                <span id="dlg-title" class="font-bold text-[#eeeeee]">68.42% ubuntu-24.04.1-desktop-amd64.iso</span>
+                <button onclick="closeProgressDlg()" class="px-1.5 hover:bg-red-700 text-[#eeeeee]">✕</button>
+            </div>
+            <div class="p-2.5 space-y-2 bg-[#222222]">
+                <div class="flex gap-1">
+                    <button class="tk-btn">Download status</button>
+                    <button class="tk-btn">Speed Limiter</button>
+                    <button class="tk-btn">Options on completion</button>
+                </div>
+
+                <div class="border border-[#454545] bg-[#252525] p-2 space-y-1">
+                    <input id="dlg-url" readonly class="w-full bg-[#1d1d1d] text-[#eeeeee] border border-[#454545] px-1.5 py-1 outline-none">
+                    <div class="grid grid-cols-[130px_1fr] gap-y-1 pt-1">
+                        <span class="text-[#aaaaaa]">Status</span><span id="dlg-status">Receiving data... (68.42%)</span>
+                        <span class="text-[#aaaaaa]">File size</span><span id="dlg-size">5.80 GB</span>
+                        <span class="text-[#aaaaaa]">Downloaded</span><span id="dlg-done">3.97 GB  (68.42%)</span>
+                        <span class="text-[#aaaaaa]">Transfer rate</span><span id="dlg-rate">18.40 MB/s</span>
+                        <span class="text-[#aaaaaa]">Time left</span><span id="dlg-eta">1 min 45 sec</span>
+                        <span class="text-[#aaaaaa]">Resume capability</span><span>Yes</span>
+                    </div>
+                </div>
+
+                <div class="w-full h-3.5 bg-[#454545]">
+                    <div id="dlg-bar" class="h-full bg-[#4a9ad6]" style="width: 68.42%"></div>
+                </div>
+
+                <div class="flex items-center justify-between">
+                    <button class="tk-btn">&lt;&lt; Hide details</button>
+                    <div class="flex gap-1.5">
+                        <button onclick="togglePauseDlg()" id="dlg-pause-btn" class="tk-btn">Pause</button>
+                        <button onclick="closeProgressDlg()" class="tk-btn">Cancel</button>
+                    </div>
+                </div>
+
+                <div class="space-y-1.5 pt-1">
+                    <div class="text-[#aaaaaa]">Start positions and download progress by connections  (8 threads)</div>
+                    <div class="h-4 bg-[#1d1d1d] border border-[#454545] p-0.5 grid grid-cols-8 gap-0.5">
+                        <div class="bg-[#69c977]"></div>
+                        <div class="bg-[#69c977]"></div>
+                        <div class="bg-[#4a9ad6]"></div>
+                        <div class="bg-[#4a9ad6]"></div>
+                        <div class="bg-[#6787b1] w-3/4"></div>
+                        <div class="bg-[#6787b1] w-2/3"></div>
+                        <div class="bg-[#6787b1] w-1/2"></div>
+                        <div class="bg-[#6787b1] w-1/3"></div>
+                    </div>
+                    <div class="bg-[#252525] border border-[#454545] max-h-32 overflow-y-auto">
+                        <table class="w-full text-left text-[11px]">
+                            <thead>
+                                <tr>
+                                    <th class="tk-heading w-10">N.</th>
+                                    <th class="tk-heading w-28">Downloaded</th>
+                                    <th class="tk-heading">Info</th>
+                                </tr>
+                            </thead>
+                            <tbody class="divide-y divide-[#303030]">
+                                <tr><td class="px-2 py-0.5">1</td><td class="px-2 py-0.5">742.5 MB</td><td class="px-2 py-0.5">Complete</td></tr>
+                                <tr><td class="px-2 py-0.5">2</td><td class="px-2 py-0.5">742.5 MB</td><td class="px-2 py-0.5">Complete</td></tr>
+                                <tr><td class="px-2 py-0.5">3</td><td class="px-2 py-0.5">612.0 MB</td><td class="px-2 py-0.5">Receiving data...</td></tr>
+                                <tr><td class="px-2 py-0.5">4</td><td class="px-2 py-0.5">588.4 MB</td><td class="px-2 py-0.5">Receiving data...</td></tr>
+                            </tbody>
+                        </table>
+                    </div>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <!-- AddUrlDialog -->
+    <div id="add-modal" class="fixed inset-0 bg-black/55 hidden items-center justify-center p-4 z-50">
+        <div class="tk-window w-full max-w-[440px] flex flex-col text-[11px] overflow-hidden">
+            <div class="tk-titlebar h-7 px-3 flex items-center justify-between">
+                <span class="font-bold text-[#eeeeee]">Add URL</span>
+                <button onclick="closeAddModal()" class="px-1.5 hover:bg-red-700 text-[#eeeeee]">✕</button>
+            </div>
+            <div class="p-3.5 space-y-2.5 bg-[#222222]">
+                <div class="space-y-2">
+                    <div>
+                        <label class="block mb-1 text-[#aaaaaa]">URL:</label>
+                        <input type="text" value="https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-6.11.6.tar.xz" class="w-full tk-input px-2 py-1">
+                    </div>
+                    <div>
+                        <label class="block mb-1 text-[#aaaaaa]">File name (optional):</label>
+                        <input type="text" class="w-full tk-input px-2 py-1">
+                    </div>
+                    <div>
+                        <label class="block mb-1 text-[#aaaaaa]">Captured from (source page, for link refresh):</label>
+                        <input type="text" class="w-full tk-input px-2 py-1">
+                    </div>
+                    <div class="flex items-center gap-4 pt-1">
+                        <span>Threads: <input type="number" value="8" class="w-12 tk-input px-1 py-0.5"></span>
+                        <span>Queue: <select class="tk-input px-1.5 py-0.5"><option>Default</option></select></span>
+                    </div>
+                </div>
+                <div class="h-[1px] bg-[#454545]"></div>
+                <div class="flex justify-end gap-2 pt-0.5">
+                    <button onclick="closeAddModal()" class="tk-btn-accent">Add</button>
+                    <button onclick="closeAddModal()" class="tk-btn">Cancel</button>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <script>
+        /* Optically balanced 48x48 dual-tone toolbar icons (uniform 30x30 visual bounds & 2.5px strokes) */
+        const svgIcons = {
+            add: `<svg class="w-[26px] h-[26px]" viewBox="0 0 48 48" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"><circle cx="24" cy="24" r="15" fill="currentColor" fill-opacity="0.14" stroke-width="2.4"/><line x1="24" y1="16" x2="24" y2="32" stroke-width="2.8"/><line x1="16" y1="24" x2="32" y2="24" stroke-width="2.8"/></svg>`,
+            resume: `<svg class="w-[26px] h-[26px]" viewBox="0 0 48 48" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><circle cx="24" cy="24" r="15" fill="currentColor" fill-opacity="0.14"/><polygon points="20.5,17 31.5,24 20.5,31" fill="currentColor" fill-opacity="0.85"/></svg>`,
+            stop: `<svg class="w-[26px] h-[26px]" viewBox="0 0 48 48" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><circle cx="24" cy="24" r="15" fill="currentColor" fill-opacity="0.12"/><rect x="18.5" y="18.5" width="11" height="11" rx="1.5" fill="currentColor" fill-opacity="0.85"/></svg>`,
+            stop_all: `<svg class="w-[26px] h-[26px]" viewBox="0 0 48 48" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"><path d="M18 25V12.5a1.8 1.8 0 0 1 3.6 0V23V10.5a1.8 1.8 0 0 1 3.6 0V22V12a1.8 1.8 0 0 1 3.6 0V24l3.2-2.2a1.8 1.8 0 0 1 2.5 2.5L29 37H19l-6.8-9.5a1.8 1.8 0 0 1 2.7-2.4L18 25z" fill="currentColor" fill-opacity="0.14"/></svg>`,
+            delete: `<svg class="w-[26px] h-[26px]" viewBox="0 0 48 48" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><line x1="13" y1="15" x2="35" y2="15"/><path d="M19.5 15v-3.5h9V15"/><path d="M16 15h16l-1.5 21.5a2 2 0 0 1-2 1.8h-9a2 2 0 0 1-2-1.8L16 15z" fill="currentColor" fill-opacity="0.14"/><line x1="21.5" y1="20.5" x2="21.5" y2="32.5"/><line x1="26.5" y1="20.5" x2="26.5" y2="32.5"/></svg>`,
+            clear_done: `<svg class="w-[26px] h-[26px]" viewBox="0 0 48 48" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><line x1="13" y1="15" x2="35" y2="15"/><path d="M19.5 15v-3.5h9V15"/><path d="M16 15h16l-1.5 21.5a2 2 0 0 1-2 1.8h-9a2 2 0 0 1-2-1.8L16 15z" fill="currentColor" fill-opacity="0.14"/><polyline points="19.5,26.5 23,30 29.5,22" stroke-width="2.6"/></svg>`,
+            options: `<svg class="w-[26px] h-[26px]" viewBox="0 0 48 48" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><circle cx="24" cy="24" r="12" fill="currentColor" fill-opacity="0.14"/><circle cx="24" cy="24" r="4.8" fill="#1d1d1d"/><line x1="24" y1="8.5" x2="24" y2="12" stroke-width="3.2"/><line x1="24" y1="36" x2="24" y2="39.5" stroke-width="3.2"/><line x1="8.5" y1="24" x2="12" y2="24" stroke-width="3.2"/><line x1="36" y1="24" x2="39.5" y2="24" stroke-width="3.2"/><line x1="13" y1="13" x2="15.5" y2="15.5" stroke-width="3.2"/><line x1="32.5" y1="32.5" x2="35" y2="35" stroke-width="3.2"/><line x1="35" y1="13" x2="32.5" y2="15.5" stroke-width="3.2"/><line x1="15.5" y1="32.5" x2="13" y2="35" stroke-width="3.2"/></svg>`,
+            scheduler: `<svg class="w-[26px] h-[26px]" viewBox="0 0 48 48" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><circle cx="24" cy="25" r="13.5" fill="currentColor" fill-opacity="0.14"/><polyline points="24,17 24,25 29.5,28.5" stroke-width="2.5"/><path d="M9.5 14.5c1.8-3.5 5-5.5 8-5.5" stroke-width="2.5"/><path d="M38.5 14.5c-1.8-3.5-5-5.5-8-5.5" stroke-width="2.5"/></svg>`,
+            start_queue: `<svg class="w-[26px] h-[26px]" viewBox="0 0 48 48" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><rect x="10.5" y="10.5" width="21" height="20" rx="2" fill="currentColor" fill-opacity="0.12"/><rect x="16.5" y="16.5" width="21" height="20" rx="2" fill="#1d1d1d"/><rect x="16.5" y="16.5" width="21" height="20" rx="2" fill="currentColor" fill-opacity="0.16"/><polygon points="23.5,21.5 31.5,26.5 23.5,31.5" fill="currentColor" fill-opacity="0.9"/></svg>`,
+            stop_queue: `<svg class="w-[26px] h-[26px]" viewBox="0 0 48 48" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><rect x="10.5" y="10.5" width="21" height="20" rx="2" fill="currentColor" fill-opacity="0.12"/><rect x="16.5" y="16.5" width="21" height="20" rx="2" fill="#1d1d1d"/><rect x="16.5" y="16.5" width="21" height="20" rx="2" fill="currentColor" fill-opacity="0.16"/><rect x="22.5" y="22.5" width="9" height="9" rx="1" fill="currentColor" fill-opacity="0.9"/></svg>`,
+            grabber: `<svg class="w-[26px] h-[26px]" viewBox="0 0 48 48" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><circle cx="22" cy="22" r="13" fill="currentColor" fill-opacity="0.14"/><ellipse cx="22" cy="22" rx="6" ry="13"/><line x1="9" y1="22" x2="35" y2="22"/><line x1="31.5" y1="31.5" x2="39.5" y2="39.5" stroke-width="3.2"/></svg>`,
+            friend: `<svg class="w-[26px] h-[26px]" viewBox="0 0 48 48" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M24 37.5S10.5 28.8 10.5 19.2a7.2 7.2 0 0 1 13.5-3.6 7.2 7.2 0 0 1 13.5 3.6C37.5 28.8 24 37.5 24 37.5z" fill="currentColor" fill-opacity="0.18"/></svg>`,
+        };
+
+        /* Exact 20x20 coordinate artwork & PALETTE from app/generate_icons.py */
+        const sidebarIcons = {
+            folder: `<svg class="w-3.5 h-3.5 shrink-0" viewBox="0 0 20 20"><polygon points="2,5 7,5 9,7 18,7 18,16 2,16" fill="#d9a441"/><line x1="3" y1="9" x2="17" y2="9" stroke="#f8f8f8" stroke-width="1"/></svg>`,
+            archive: `<svg class="w-3.5 h-3.5 shrink-0" viewBox="0 0 20 20"><polygon points="2,5 7,5 9,7 18,7 18,16 2,16" fill="#c9a227"/><line x1="3" y1="9" x2="17" y2="9" stroke="#f8f8f8" stroke-width="1"/><rect x="9" y="8" width="2" height="7" fill="#f8f8f8"/><rect x="9" y="9" width="1" height="1" fill="#c9a227"/><rect x="9" y="11" width="1" height="1" fill="#c9a227"/><rect x="9" y="13" width="1" height="1" fill="#c9a227"/></svg>`,
+            documents: `<svg class="w-3.5 h-3.5 shrink-0" viewBox="0 0 20 20"><polygon points="4,2 12,2 16,6 16,18 4,18" fill="#5b8fd6"/><polygon points="12,2 12,6 16,6" fill="#f8f8f8"/><line x1="6" y1="9" x2="13" y2="9" stroke="#f8f8f8" stroke-width="1"/><line x1="6" y1="12" x2="13" y2="12" stroke="#f8f8f8" stroke-width="1"/><line x1="6" y1="15" x2="13" y2="15" stroke="#f8f8f8" stroke-width="1"/></svg>`,
+            music: `<svg class="w-3.5 h-3.5 shrink-0" viewBox="0 0 20 20"><polyline points="10,15 10,4 16,2 16,13" fill="none" stroke="#b45bc9" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/><ellipse cx="8" cy="15" rx="3.1" ry="2.2" fill="#b45bc9"/><ellipse cx="14" cy="13" rx="3.1" ry="2.2" fill="#b45bc9"/></svg>`,
+            programs: `<svg class="w-3.5 h-3.5 shrink-0" viewBox="0 0 20 20"><polygon points="4,2 12,2 16,6 16,18 4,18" fill="#d06262"/><polygon points="12,2 12,6 16,6" fill="#f8f8f8"/><rect x="7" y="9" width="6" height="6" fill="#f8f8f8"/><rect x="9" y="11" width="2" height="2" fill="#d06262"/></svg>`,
+            video: `<svg class="w-3.5 h-3.5 shrink-0" viewBox="0 0 20 20"><rect x="2" y="4" width="16" height="12" fill="#4a9ad6"/><rect x="4" y="5" width="1" height="2" fill="#f8f8f8"/><rect x="8" y="5" width="1" height="2" fill="#f8f8f8"/><rect x="12" y="5" width="1" height="2" fill="#f8f8f8"/><rect x="16" y="5" width="1" height="2" fill="#f8f8f8"/><rect x="4" y="13" width="1" height="2" fill="#f8f8f8"/><rect x="8" y="13" width="1" height="2" fill="#f8f8f8"/><rect x="12" y="13" width="1" height="2" fill="#f8f8f8"/><rect x="16" y="13" width="1" height="2" fill="#f8f8f8"/><polygon points="8,7 8,13 13,10" fill="#f8f8f8"/></svg>`,
+            unfinished: `<svg class="w-3.5 h-3.5 shrink-0" viewBox="0 0 20 20"><circle cx="10" cy="10" r="8" fill="#c98a3a"/><polygon points="10,10 10,3 17,10" fill="#f8f8f8"/></svg>`,
+            finished: `<svg class="w-3.5 h-3.5 shrink-0" viewBox="0 0 20 20"><circle cx="10" cy="10" r="8" fill="#4faa6a"/><polyline points="5,10 9,14 15,7" fill="none" stroke="#f8f8f8" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>`,
+            grabber: `<svg class="w-3.5 h-3.5 shrink-0" viewBox="0 0 20 20"><circle cx="10" cy="10" r="8" fill="#8a6bc0"/><line x1="2" y1="10" x2="18" y2="10" stroke="#f8f8f8" stroke-width="1"/><line x1="10" y1="2" x2="10" y2="18" stroke="#f8f8f8" stroke-width="1"/><ellipse cx="10" cy="10" rx="3" ry="8" fill="#f8f8f8"/><ellipse cx="10" cy="10" rx="2" ry="7" fill="#8a6bc0"/></svg>`,
+            queues: `<svg class="w-3.5 h-3.5 shrink-0" viewBox="0 0 20 20"><polygon points="2,5 7,5 9,7 18,7 18,16 2,16" fill="#5f8f9f"/><line x1="3" y1="9" x2="17" y2="9" stroke="#f8f8f8" stroke-width="1"/><line x1="6" y1="11" x2="14" y2="11" stroke="#f8f8f8" stroke-width="1"/><line x1="6" y1="13" x2="14" y2="13" stroke="#f8f8f8" stroke-width="1"/></svg>`,
+        };
+// ... existing code ... -->
+        const categories = [
+            { key: "All Downloads", icon: sidebarIcons.folder, child: false },
+            { key: "Compressed", icon: sidebarIcons.archive, child: true },
+            { key: "Documents", icon: sidebarIcons.documents, child: true },
+            { key: "Music", icon: sidebarIcons.music, child: true },
+            { key: "Programs", icon: sidebarIcons.programs, child: true },
+            { key: "Video", icon: sidebarIcons.video, child: true },
+            { key: "Unfinished", icon: sidebarIcons.unfinished, child: false },
+            { key: "Finished", icon: sidebarIcons.finished, child: false },
+            { key: "Grabber projects", icon: sidebarIcons.grabber, child: false },
+            { key: "Queues", icon: sidebarIcons.queues, child: false },
+            { key: "queue:Default", label: "Main download queue (3)", icon: sidebarIcons.queues, child: true },
+            { key: "queue:Nightly", label: "Nightly (1) · scheduled", icon: sidebarIcons.queues, child: true },
+        ];
+
+        let tasks = [
+            {
+                id: "t1",
+                filename: "ubuntu-24.04.1-desktop-amd64.iso",
+                icon: sidebarIcons.archive,
+                category: "Compressed",
+                queue: "Default",
+                size: "5.80 GB",
+                sizeBytes: 6227702579,
+                downloaded: "3.97 GB",
+                progress: 0.6842,
+                status: "downloading",
+                eta: "1 min 45 sec",
+                rate: "18.40 MB/s",
+                date: "Nov 20 02:05",
+                desc: "Ubuntu 24.04.1 LTS Desktop ISO",
+                sourceUrl: "https://releases.ubuntu.com/24.04.1/",
+                path: "C:\\Users\\User\\Downloads\\Compressed\\ubuntu-24.04.1-desktop-amd64.iso",
+                url: "https://releases.ubuntu.com/24.04.1/ubuntu-24.04.1-desktop-amd64.iso"
+            },
+            {
+                id: "t2",
+                filename: "Blender-4.2.3-windows-x64.zip",
+                icon: sidebarIcons.archive,
+                category: "Compressed",
+                queue: "Nightly",
+                size: "348.20 MB",
+                sizeBytes: 365114163,
+                downloaded: "153.90 MB",
+                progress: 0.4420,
+                status: "paused",
+                eta: "24 sec",
+                rate: "8.10 MB/s",
+                date: "Nov 20 01:52",
+                desc: "Blender 4.2.3 LTS release archive",
+                sourceUrl: "https://www.blender.org/download/",
+                path: "C:\\Users\\User\\Downloads\\Compressed\\Blender-4.2.3-windows-x64.zip",
+                url: "https://download.blender.org/release/Blender4.2/blender-4.2.3-windows-x64.zip"
+            },
+            {
+                id: "t3",
+                filename: "4K_Nature_HDR_Demo.mkv",
+                icon: sidebarIcons.video,
+                category: "Video",
+                queue: "Default",
+                size: "2.14 GB",
+                sizeBytes: 2297807667,
+                downloaded: "2.14 GB",
+                progress: 1.0,
+                status: "completed",
+                eta: "",
+                rate: "",
+                date: "Nov 19 22:14",
+                desc: "HDR10 reference video stream",
+                sourceUrl: "https://media.example.org/watch?v=hdr4k",
+                path: "C:\\Users\\User\\Downloads\\Video\\4K_Nature_HDR_Demo.mkv",
+                url: "https://media.example.org/streams/4K_Nature_HDR_Demo.mkv"
+            },
+            {
+                id: "t4",
+                filename: "Architecture_Blueprint.pdf",
+                icon: sidebarIcons.documents,
+                category: "Documents",
+                queue: "Default",
+                size: "28.40 MB",
+                sizeBytes: 29779558,
+                downloaded: "28.40 MB",
+                progress: 1.0,
+                status: "completed",
+                eta: "",
+                rate: "",
+                date: "Nov 19 19:30",
+                desc: "System design specification",
+                sourceUrl: "https://docs.example.org/specs/",
+                path: "C:\\Users\\User\\Downloads\\Documents\\Architecture_Blueprint.pdf",
+                url: "https://docs.example.org/Architecture_Blueprint.pdf"
+            }
+        ];
+
+        function renderCategories() {
+            const box = document.getElementById("cat-tree");
+            box.innerHTML = categories.map(c => {
+                const isSel = c.key === selectedFilter;
+                const display = c.label || c.key;
+                return `
+                <div onclick="selectCategory('${c.key}')"
+                     class="h-[18px] px-1.5 cursor-pointer flex items-center gap-1.5 ${c.child ? 'pl-5' : ''} ${isSel ? 'tk-selected' : 'hover:bg-[#333333]'}">
+                    ${c.icon}
+                    <span class="truncate">${display}</span>
+                </div>`;
+            }).join("");
+        }
+
+        function toggleSort(field) {
+            if (sortField === field) {
+                sortAsc = !sortAsc;
+            } else {
+                sortField = field;
+                sortAsc = true;
+            }
+            renderTasks();
+        }
+
+        function renderTasks() {
+            let visible = tasks.filter(t => {
+                if (selectedFilter.startsWith("queue:")) return t.queue === selectedFilter.split(":")[1];
+                if (selectedFilter === "All Downloads" || selectedFilter === "Queues") return true;
+                if (selectedFilter === "Unfinished") return ["queued", "downloading", "paused", "error", "canceled"].includes(t.status);
+                if (selectedFilter === "Finished") return t.status === "completed";
+                if (selectedFilter === "Grabber projects") return false;
+                return t.category === selectedFilter;
+            });
+
+            if (sortField) {
+                visible = [...visible].sort((a, b) => {
+                    const va = String(a[sortField] || "").toLowerCase();
+                    const vb = String(b[sortField] || "").toLowerCase();
+                    return sortAsc ? va.localeCompare(vb) : vb.localeCompare(va);
+                });
+            }
+
+            const paneName = document.getElementById("pane-name");
+            const paneMid = document.getElementById("pane-mid");
+            const paneDesc = document.getElementById("pane-desc");
+
+            paneName.innerHTML = visible.map((t, i) => {
+                const isSel = t.id === selectedId;
+                const rowBg = isSel ? "tk-selected" : (i % 2 === 1 ? "bg-[#292929]" : "bg-[#252525]");
+                return `
+                <div onclick="selectTask('${t.id}')" ondblclick="openPropertiesDlg()" class="h-[18px] flex items-center cursor-default ${rowBg}">
+                    <div class="w-[24px] px-1 flex items-center justify-center shrink-0">${t.icon}</div>
+                    <div class="px-1.5 truncate flex-1">${t.filename}</div>
+                </div>`;
+            }).join("");
+
+            paneMid.innerHTML = visible.map((t, i) => {
+                const isSel = t.id === selectedId;
+                const pct = `${(t.progress * 100).toFixed(2)}%`;
+                const statusText = ["downloading", "paused"].includes(t.status) ? pct : t.status;
+                const rowBg = isSel ? "tk-selected" : (i % 2 === 1 ? "bg-[#292929]" : "bg-[#252525]");
+                return `
+                <div onclick="selectTask('${t.id}')" ondblclick="openPropertiesDlg()" class="h-[18px] flex items-center cursor-default ${rowBg}">
+                    <div class="w-[65px] px-1.5 shrink-0 truncate">${t.size}</div>
+                    <div class="w-[60px] px-1.5 shrink-0 truncate">${statusText}</div>
+                    <div class="w-[60px] px-1.5 shrink-0 truncate">${t.eta}</div>
+                    <div class="w-[75px] px-1.5 shrink-0 truncate">${t.rate}</div>
+                    <div class="w-[80px] px-1.5 shrink-0 truncate">${t.date}</div>
+                    <div class="w-[82px] px-1.5 flex-1 truncate">${t.queue}</div>
+                </div>`;
+            }).join("");
+
+            paneDesc.innerHTML = visible.map((t, i) => {
+                const isSel = t.id === selectedId;
+                const rowBg = isSel ? "tk-selected" : (i % 2 === 1 ? "bg-[#292929]" : "bg-[#252525]");
+                return `
+                <div onclick="selectTask('${t.id}')" ondblclick="openPropertiesDlg()" class="h-[18px] flex items-center cursor-default ${rowBg}">
+                    <div class="px-1.5 truncate flex-1 text-[#aaaaaa] ${isSel ? 'text-white' : ''}">${t.desc}</div>
+                </div>`;
+            }).join("");
+
+            const activeCount = tasks.filter(t => t.status === "downloading").length;
+            const totalSpeed = tasks.filter(t => t.status === "downloading")
+                .reduce((acc, t) => acc + (parseFloat(t.rate) || 0), 0);
+            document.getElementById("status-bar").textContent =
+                `${tasks.length} download(s) · ${activeCount} active · ${totalSpeed.toFixed(2)} MB/s   ·   Browser capture ready`;
+
+            renderToolbar();
+        }
+
+        function renderToolbar() {
+            const task = tasks.find(t => t.id === selectedId);
+            const status = task ? task.status : null;
+            const active = ["downloading", "queued"].includes(status);
+            const anyActive = tasks.some(t => ["downloading", "queued"].includes(t.status));
+            const anyCompleted = tasks.some(t => t.status === "completed");
+
+            const actions = [
+                { label: "Add URL", glyph: "add", color: "#69c977", enabled: true, fn: "openAddModal()" },
+                { label: "Resume", glyph: "resume", color: "#4a9ad6", enabled: ["paused", "error", "queued", "canceled"].includes(status), fn: "resumeSelected()" },
+                { label: "Stop", glyph: "stop", color: "#9ca4af", enabled: active, fn: "pauseSelected()" },
+                { label: "Stop All", glyph: "stop_all", color: "#9ca4af", enabled: anyActive, fn: "stopAll()" },
+                { label: "Delete", glyph: "delete", color: "#dc6b72", enabled: !!task, fn: "deleteSelected()" },
+                { label: "Delete C...", glyph: "clear_done", color: "#dc6b72", enabled: anyCompleted, fn: "clearCompleted()" },
+                { sep: true },
+                { label: "Options", glyph: "options", color: "#aa91cb", enabled: true, fn: "" },
+                { label: "Scheduler", glyph: "scheduler", color: "#d9ac48", enabled: true, fn: "" },
+                { sep: true },
+                { label: "Start Qu...", glyph: "start_queue", color: "#5caacc", enabled: true, fn: "resumeSelected()" },
+                { label: "Stop Qu...", glyph: "stop_queue", color: "#5caacc", enabled: true, fn: "stopAll()" },
+                { sep: true },
+                { label: "Grabber", glyph: "grabber", color: "#b896ca", enabled: true, fn: "" },
+                { label: "Tell a Friend", glyph: "friend", color: "#d290ae", enabled: true, fn: "" },
+            ];
+
+            document.getElementById("toolbar").innerHTML = actions.map(a => {
+                if (a.sep) return `<div class="w-[1px] h-9 bg-[#454545] mx-0.5 shrink-0"></div>`;
+                const ink = a.enabled ? a.color : "#666666";
+                const textCol = a.enabled ? "#eeeeee" : "#777777";
+                return `
+                <div onclick="${a.enabled && a.fn ? a.fn : ''}" class="tool-cell ${a.enabled ? 'enabled' : ''} shrink-0">
+                    <div class="tool-icon-box" style="color: ${ink}">${svgIcons[a.glyph]}</div>
+                    <div class="tool-caption" style="color: ${textCol}">${a.label}</div>
+                </div>`;
+            }).join("");
+        }
+
+        function selectCategory(cat) {
+            selectedFilter = cat;
+            renderCategories();
+            renderTasks();
+        }
+
+        function selectTask(id) {
+            selectedId = id;
+            renderTasks();
+            updateDetailsPanel();
+        }
+
+        function updateDetailsPanel() {
+            const task = tasks.find(t => t.id === selectedId);
+            if (!task) return;
+            document.getElementById("detail-url").textContent = task.url;
+            document.getElementById("detail-bar").style.width = `${(task.progress * 100).toFixed(1)}%`;
+            document.getElementById("detail-seg").textContent =
+                `${task.status} · 8 segment(s) · ${task.downloaded}/${task.size}`;
+        }
+
+        function toggleDetails() {
+            detailsVisible = !detailsVisible;
+            const panel = document.getElementById("details-panel");
+            panel.classList.toggle("hidden", !detailsVisible);
+            if (detailsVisible) updateDetailsPanel();
+        }
+
+        function resumeSelected() {
+            const task = tasks.find(t => t.id === selectedId);
+            if (!task || task.status === "completed") return;
+            task.status = "downloading";
+            if (!task.rate) task.rate = "14.20 MB/s";
+            if (!task.eta) task.eta = "32 sec";
+            renderTasks();
+            openProgressDlg(task);
+        }
+
+        function pauseSelected() {
+            const task = tasks.find(t => t.id === selectedId);
+            if (!task) return;
+            if (task.status === "downloading" || task.status === "queued") {
+                task.status = "paused";
+                renderTasks();
+            }
+        }
+
+        function stopAll() {
+            tasks.forEach(t => {
+                if (t.status === "downloading" || t.status === "queued") t.status = "paused";
+            });
+            renderTasks();
+        }
+
+        function deleteSelected() {
+            if (!selectedId) return;
+            tasks = tasks.filter(t => t.id !== selectedId);
+            selectedId = tasks.length ? tasks[0].id : null;
+            renderTasks();
+        }
+
+        function clearCompleted() {
+            tasks = tasks.filter(t => t.status !== "completed");
+            if (!tasks.some(t => t.id === selectedId)) {
+                selectedId = tasks.length ? tasks[0].id : null;
+            }
+            renderTasks();
+        }
+
+        function openPropertiesDlg() {
+            const task = tasks.find(t => t.id === selectedId);
+            if (!task) return;
+            const ext = task.filename.includes(".") ? task.filename.split(".").pop().toUpperCase() : "";
+            document.getElementById("prop-title").textContent = task.filename;
+            document.getElementById("prop-type").value = ext ? `${ext} File` : "File";
+            document.getElementById("prop-status").value = task.status.charAt(0).toUpperCase() + task.status.slice(1);
+            document.getElementById("prop-size").value = `${task.size} (${task.sizeBytes.toLocaleString()} bytes)`;
+            document.getElementById("prop-path").value = task.path;
+            document.getElementById("prop-url").value = task.url;
+            document.getElementById("prop-desc").value = task.desc;
+            document.getElementById("prop-source").textContent = task.sourceUrl || "Not recorded";
+            document.getElementById("prop-referer").value = task.sourceUrl || "";
+
+            const isDone = task.status === "completed";
+            document.getElementById("prop-move-btn").disabled = !isDone;
+            document.getElementById("prop-open-btn").disabled = !isDone;
+
+            const dlg = document.getElementById("properties-dialog");
+            dlg.classList.remove("hidden");
+            dlg.classList.add("flex");
+        }
+
+        function savePropertiesDlg() {
+            const task = tasks.find(t => t.id === selectedId);
+            if (task) {
+                task.desc = document.getElementById("prop-desc").value.trim();
+                renderTasks();
+            }
+            closePropertiesDlg();
+        }
+
+        function closePropertiesDlg() {
+            const dlg = document.getElementById("properties-dialog");
+            dlg.classList.add("hidden");
+            dlg.classList.remove("flex");
+        }
+
+        function openProgressDlg(task) {
+            const pct = (task.progress * 100).toFixed(2);
+            document.getElementById("dlg-title").textContent = `${pct}% ${task.filename}`;
+            document.getElementById("dlg-url").value = task.url;
+            document.getElementById("dlg-status").textContent =
+                task.status === "downloading" ? `Receiving data... (${pct}%)` : `${pct}%`;
+            document.getElementById("dlg-size").textContent = task.size;
+            document.getElementById("dlg-done").textContent = `${task.downloaded}  (${pct}%)`;
+            document.getElementById("dlg-rate").textContent = task.rate || "—";
+            document.getElementById("dlg-eta").textContent = task.eta || "";
+            document.getElementById("dlg-bar").style.width = `${pct}%`;
+            document.getElementById("dlg-pause-btn").textContent = task.status === "paused" ? "Start" : "Pause";
+
+            const dlg = document.getElementById("progress-dialog");
+            dlg.classList.remove("hidden");
+            dlg.classList.add("flex");
+        }
+
+        function togglePauseDlg() {
+            const task = tasks.find(t => t.id === selectedId);
+            if (!task) return;
+            if (task.status === "paused") {
+                task.status = "downloading";
+            } else {
+                task.status = "paused";
+            }
+            renderTasks();
+            openProgressDlg(task);
+        }
+
+        function closeProgressDlg() {
+            const dlg = document.getElementById("progress-dialog");
+            dlg.classList.add("hidden");
+            dlg.classList.remove("flex");
+        }
+
+        function openAddModal() {
+            const dlg = document.getElementById("add-modal");
+            dlg.classList.remove("hidden");
+            dlg.classList.add("flex");
+        }
+
+        function closeAddModal() {
+            const dlg = document.getElementById("add-modal");
+            dlg.classList.add("hidden");
+            dlg.classList.remove("flex");
+        }
+
+        // Initial state & render
+        let selectedFilter = "All Downloads";
+        let selectedId = "t1";
+        let detailsVisible = false;
+        let sortField = null;
+        let sortAsc = true;
+
+        renderCategories();
+        renderTasks();
+    </script>
+</body>
+</html>

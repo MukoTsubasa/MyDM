@@ -1,0 +1,348 @@
+/* Bulk picker: collect on user action, classify, let the user choose, then
+ * send a bounded batch through the manual (unobserved) capture path. */
+
+const CATEGORIES = ['Images', 'Video', 'Audio', 'Documents', 'Archives', 'Programs', 'Other'];
+const BATCH_CAP = 200;
+const RENDER_CAP = 1000;
+
+let tabId = -1;
+let tabUrl = '';
+let tabTitle = '';
+let items = [];
+let selected = new Set();
+const enabledCategories = new Set(CATEGORIES);
+let reloadPending = false;
+
+const $ = (id) => document.getElementById(id);
+
+function showError(text) {
+  const el = $('error');
+  el.textContent = text || '';
+  el.hidden = !text;
+}
+
+function formatBytes(bytes) {
+  if (!bytes || bytes < 0) return '';
+  const units = ['B', 'KB', 'MB', 'GB'];
+  let i = 0, v = bytes;
+  while (v >= 1024 && i < units.length - 1) { v /= 1024; i++; }
+  return (i === 0 ? v.toFixed(0) : v.toFixed(1)) + ' ' + units[i];
+}
+
+/* This function is serialised into the target tab by scripting.executeScript,
+ * so it must be completely self-contained. */
+function collectLinks() {
+  const MAX = 10000;
+  const out = [];
+  const seen = new Set();
+  const SEG = /\.(ts|m4s|seg|ismt|cmfv|cmfa|cmft|vtt)(?:[?#]|$)/i;
+  const NOISE = /(?:^|\/)(api|ajax|rest|graphql|xhr|telemetry|analytics|beacon|pixel)(?:\/|$)/i;
+  const IGNORE_EXT = /\.(js|mjs|css|map|json|xml|woff2?|ttf|eot)(?:[?#]|$)/i;
+  const IMAGE = /\.(jpe?g|png|gif|webp|svg|bmp|ico|avif)(?:[?#]|$)/i;
+  const VIDEO = /\.(mp4|webm|mkv|mov|avi|flv|m4v|m3u8|mpd)\/?(?:[?#]|$)/i;
+  const AUDIO = /\.(mp3|m4a|aac|wav|ogg|opus|flac)(?:[?#]|$)/i;
+  const DOC = /\.(pdf|docx?|xlsx?|pptx?|txt|rtf|epub|odt|ods|odp)(?:[?#]|$)/i;
+  const ARCHIVE = /\.(zip|rar|7z|tar|gz|bz2|xz|iso)(?:[?#]|$)/i;
+  const PROGRAM = /\.(exe|msi|dmg|apk|deb|rpm|msix|appx)(?:[?#]|$)/i;
+
+  function extOf(url) {
+    const m = String(url).split(/[?#]/)[0].match(/\.([a-z0-9]{1,10})$/i);
+    return m ? m[1].toLowerCase() : '';
+  }
+
+  function classify(url, mime) {
+    const ct = String(mime || '').toLowerCase();
+    if (IMAGE.test(url) || ct.indexOf('image/') === 0) return ['Images', extOf(url) || 'img'];
+    if (VIDEO.test(url) || ct.indexOf('video/') === 0 || /mpegurl|dash\+xml/.test(ct)) {
+      return ['Video', extOf(url) || 'video'];
+    }
+    if (AUDIO.test(url) || ct.indexOf('audio/') === 0) return ['Audio', extOf(url) || 'audio'];
+    if (DOC.test(url)) return ['Documents', extOf(url)];
+    if (ARCHIVE.test(url)) return ['Archives', extOf(url)];
+    if (PROGRAM.test(url)) return ['Programs', extOf(url)];
+    return ['Other', extOf(url) || 'link'];
+  }
+
+  function add(raw, source, mime, size) {
+    if (!raw || out.length >= MAX) return;
+    let u;
+    try { u = new URL(String(raw), location.href); } catch (e) { return; }
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') return;
+    const href = u.href;
+    if (seen.has(href)) return;
+    if (SEG.test(u.pathname)) return;
+    if (NOISE.test(u.pathname)) return;
+    // Keep ordinary web assets out unless they are real media/documents.
+    if (IGNORE_EXT.test(u.pathname) && !VIDEO.test(u.pathname) && !AUDIO.test(u.pathname)) return;
+    seen.add(href);
+    const info = classify(href, mime);
+    out.push({
+      url: href,
+      category: info[0],
+      ext: info[1],
+      size: Number(size) || 0,
+      source: source || 'link'
+    });
+  }
+
+  function backgroundUrls(css) {
+    const re = /url\(\s*(['"]?)([^'")]+)\1\s*\)/gi;
+    let m;
+    while ((m = re.exec(css))) add(m[2], 'css', '');
+  }
+
+  function yieldSlice() {
+    return new Promise((resolve) => setTimeout(resolve, 0));
+  }
+
+  async function walk() {
+    let nodes = [];
+    try {
+      nodes = Array.from(document.querySelectorAll(
+        'a[href],area[href],img,video,audio,source,track,embed,object,iframe,style,[style],[data-src],[data-href]'));
+    } catch (e) { /* ignore */ }
+
+    for (let i = 0; i < nodes.length; i++) {
+      const el = nodes[i];
+      try {
+        if (el.href) add(el.href, el.tagName, '');
+        if (el.src) add(el.src, el.tagName, '');
+        if (el.poster) add(el.poster, el.tagName, '');
+        if (el.data) add(el.data, el.tagName, '');
+        const srcset = el.getAttribute && el.getAttribute('srcset');
+        if (srcset) {
+          String(srcset).split(',').forEach((part) => {
+            add(part.trim().split(/\s+/)[0], 'srcset', '');
+          });
+        }
+        if (el.tagName === 'STYLE') {
+          backgroundUrls(el.textContent || '');
+        } else if (el.hasAttribute && el.hasAttribute('style')) {
+          backgroundUrls(el.getAttribute('style') || '');
+        }
+        if (out.length < MAX && i < 2000 &&
+            /(bg|background|hero|thumb|cover)/i.test((el.className || '') + ' ' + (el.id || ''))) {
+          try {
+            const bg = getComputedStyle(el).backgroundImage || '';
+            if (bg && bg !== 'none') backgroundUrls(bg);
+          } catch (e) { /* ignore */ }
+        }
+      } catch (e) { /* ignore per element */ }
+      if (i % 150 === 149) await yieldSlice();
+    }
+
+    try {
+      const entries = performance.getEntriesByType('resource') || [];
+      for (let i = 0; i < entries.length && out.length < MAX; i++) {
+        add(entries[i].name, 'resource', '', entries[i].transferSize || entries[i].encodedBodySize || 0);
+        if (i % 150 === 149) await yieldSlice();
+      }
+    } catch (e) { /* ignore */ }
+
+    return out;
+  }
+
+  return walk();
+}
+
+async function resolveTab() {
+  const params = new URLSearchParams(location.search);
+  const raw = Number(params.get('tabId'));
+  if (Number.isFinite(raw) && raw >= 0) tabId = raw;
+  try {
+    if (tabId >= 0) {
+      const tab = await chrome.tabs.get(tabId);
+      tabUrl = tab.url || '';
+      tabTitle = tab.title || '';
+    } else {
+      const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+      if (tab) { tabId = tab.id; tabUrl = tab.url || ''; tabTitle = tab.title || ''; }
+    }
+  } catch (e) { /* tab may have closed */ }
+  $('source').textContent = tabUrl ? new URL(tabUrl).hostname : 'Current tab unavailable';
+}
+
+function filtered() {
+  return items.filter((item) => enabledCategories.has(item.category));
+}
+
+function shortLabel(item) {
+  try {
+    const u = new URL(item.url);
+    const tail = u.pathname.split('/').filter(Boolean).pop() || u.hostname;
+    return tail.slice(0, 70);
+  } catch (e) { return String(item.url).slice(0, 70); }
+}
+
+function renderCategories() {
+  const host = $('categories');
+  host.textContent = '';
+  CATEGORIES.forEach((cat) => {
+    const label = document.createElement('label');
+    const box = document.createElement('input');
+    box.type = 'checkbox';
+    box.checked = true;
+    box.addEventListener('change', () => {
+      if (box.checked) enabledCategories.add(cat); else enabledCategories.delete(cat);
+      pruneSelection();
+      renderList();
+    });
+    label.appendChild(box);
+    label.appendChild(document.createTextNode(' ' + cat));
+    host.appendChild(label);
+  });
+}
+
+function pruneSelection() {
+  const visible = new Set(filtered().map((i) => i.url));
+  selected = new Set(Array.from(selected).filter((url) => visible.has(url)));
+}
+
+function renderList() {
+  const list = $('list');
+  list.textContent = '';
+  const visible = filtered();
+  $('summary').textContent = `Showing ${Math.min(visible.length, RENDER_CAP)} of ${visible.length} · ${selected.size} selected`;
+  $('selectAll').checked = visible.length > 0 && visible.every((i) => selected.has(i.url));
+
+  const fragment = document.createDocumentFragment();
+  visible.slice(0, RENDER_CAP).forEach((item) => {
+    const row = document.createElement('div');
+    row.className = 'row';
+    const box = document.createElement('input');
+    box.type = 'checkbox';
+    box.checked = selected.has(item.url);
+    box.addEventListener('change', () => {
+      if (box.checked) selected.add(item.url); else selected.delete(item.url);
+      $('summary').textContent = `Showing ${Math.min(visible.length, RENDER_CAP)} of ${visible.length} · ${selected.size} selected`;
+    });
+    const cat = document.createElement('span');
+    cat.className = 'cat';
+    cat.textContent = item.category;
+    const name = document.createElement('span');
+    name.className = 'name';
+    name.textContent = shortLabel(item);
+    name.title = '';
+    const tag = document.createElement('span');
+    tag.className = 'tag';
+    tag.textContent = [item.ext, formatBytes(item.size)].filter(Boolean).join(' · ');
+    row.appendChild(box);
+    row.appendChild(cat);
+    row.appendChild(name);
+    row.appendChild(tag);
+    fragment.appendChild(row);
+  });
+  list.appendChild(fragment);
+}
+
+async function collect() {
+  if (tabId < 0) { showError('No active web tab to scan.'); return; }
+  $('refresh').disabled = true;
+  $('download').disabled = true;
+  showError('');
+  try {
+    const injected = await chrome.scripting.executeScript({
+      target: { tabId },
+      func: collectLinks
+    });
+    const result = injected && injected[0] && injected[0].result;
+    if (!Array.isArray(result)) throw new Error('Collector returned no data');
+    items = result.slice(0, 10000);
+    selected = new Set();
+    pruneSelection();
+    renderList();
+    $('results').textContent = '';
+    if (!items.length) showError('No downloadable links found on this page.');
+  } catch (e) {
+    showError('Could not scan this tab. Browser-internal pages and some frames are not accessible.');
+    items = [];
+    renderList();
+  } finally {
+    $('refresh').disabled = false;
+    $('download').disabled = false;
+  }
+}
+
+async function downloadSelected() {
+  const chosen = filtered().filter((i) => selected.has(i.url)).slice(0, BATCH_CAP);
+  if (!chosen.length) { showError('Select at least one item first.'); return; }
+  $('download').disabled = true;
+  const resultsEl = $('results');
+  resultsEl.textContent = 'Sending…';
+  try {
+    const response = await chrome.runtime.sendMessage({
+      type: 'bulkDownload',
+      items: chosen.map((i) => ({
+        url: i.url,
+        title: shortLabel(i),
+        filename: shortLabel(i),
+        mimeType: ''
+      })),
+      tabUrl,
+      tabTitle
+    });
+    if (!response || !response.ok) {
+      resultsEl.textContent = '';
+    }
+    const results = (response && response.results) || [];
+    const okCount = results.filter((r) => r && r.ok).length;
+    const badCount = results.length - okCount;
+    resultsEl.textContent = '';
+    const summary = document.createElement('div');
+    summary.textContent = `Added ${okCount} file(s)${badCount ? ', ' + badCount + ' failed' : ''}.`;
+    resultsEl.appendChild(summary);
+    results.slice(0, 30).forEach((r, index) => {
+      const line = document.createElement('div');
+      line.className = r && r.ok ? 'ok' : 'bad';
+      const label = chosen[index] ? shortLabel(chosen[index]) : 'item ' + (index + 1);
+      line.textContent = (r && r.ok ? '✓ ' : '✗ ') + label;
+      resultsEl.appendChild(line);
+    });
+    if (results.length > 30) {
+      const more = document.createElement('div');
+      more.className = 'bad';
+      more.textContent = '…and ' + (results.length - 30) + ' more';
+      resultsEl.appendChild(more);
+    }
+  } catch (e) {
+    resultsEl.textContent = '';
+  } finally {
+    $('download').disabled = false;
+  }
+}
+
+function scheduleCollectAfterReload() {
+  if (reloadPending) return;
+  reloadPending = true;
+  const timer = setTimeout(() => { reloadPending = false; collect(); }, 8000);
+  const listener = (tabIdUpdated, changeInfo) => {
+    if (tabIdUpdated !== tabId || changeInfo.status !== 'complete') return;
+    chrome.tabs.onUpdated.removeListener(listener);
+    clearTimeout(timer);
+    setTimeout(() => { reloadPending = false; collect(); }, 1200);
+  };
+  chrome.tabs.onUpdated.addListener(listener);
+}
+
+document.addEventListener('DOMContentLoaded', async () => {
+  renderCategories();
+  await resolveTab();
+  await collect();
+
+  $('refresh').addEventListener('click', collect);
+  $('download').addEventListener('click', downloadSelected);
+  $('selectAll').addEventListener('change', (event) => {
+    const visible = filtered();
+    selected = event.target.checked ? new Set(visible.map((i) => i.url)) : new Set();
+    renderList();
+  });
+
+  $('reload').addEventListener('click', () => { $('reloadModal').hidden = false; });
+  $('reloadCancel').addEventListener('click', () => { $('reloadModal').hidden = true; });
+  $('reloadConfirm').addEventListener('click', async () => {
+    $('reloadModal').hidden = true;
+    if (tabId < 0) return;
+    scheduleCollectAfterReload();
+    try { await chrome.tabs.reload(tabId); } catch (e) { reloadPending = false; }
+  });
+});

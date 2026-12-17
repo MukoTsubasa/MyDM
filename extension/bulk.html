@@ -1,0 +1,57 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>MyDM — Grab all links</title>
+  <link rel="stylesheet" href="bulk.css">
+</head>
+<body>
+  <header>
+    <img src="icons/icon32.png" alt="">
+    <div>
+      <b>Grab all links with MyDM</b>
+      <small id="source">Reading current tab…</small>
+    </div>
+  </header>
+
+  <div class="notice">
+    Collects links from this page only. No site-specific extraction, no automatic
+    full-page crawl and no automatic reload. Only items you select are sent.
+  </div>
+
+  <div id="error" class="error" hidden></div>
+
+  <section class="toolbar">
+    <div id="categories" class="categories"></div>
+    <div class="actions">
+      <button id="refresh" class="ghost">Refresh list</button>
+      <button id="reload" class="ghost warn">Reload &amp; capture…</button>
+      <button id="download">Download selected</button>
+    </div>
+  </section>
+
+  <div class="listhead">
+    <label><input type="checkbox" id="selectAll"> Select all shown</label>
+    <span id="summary">No items yet</span>
+  </div>
+  <div id="list" class="list"></div>
+  <div id="results" class="results"></div>
+
+  <div id="reloadModal" class="modal" hidden>
+    <div class="modal-card">
+      <h3>Reload this tab?</h3>
+      <p>
+        Reloading discards unsaved form data and can repeat page actions. MyDM
+        will collect again only after you confirm here — it never reloads
+        automatically. Some resources are only discoverable after a reload.
+      </p>
+      <div class="modal-actions">
+        <button id="reloadCancel" class="ghost">Cancel</button>
+        <button id="reloadConfirm" class="warn">Reload &amp; capture</button>
+      </div>
+    </div>
+  </div>
+
+  <script src="bulk.js"></script>
+</body>
+</html>

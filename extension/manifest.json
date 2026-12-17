@@ -1,0 +1,60 @@
+{
+  "manifest_version": 3,
+  "name": "MyDM Integration",
+  "short_name": "MyDM",
+  "version": "1.0.0",
+  "description": "Captures browser downloads and detects streaming video, sending them to the MyDM desktop app.",
+  "permissions": [
+    "downloads",
+    "webRequest",
+    "declarativeNetRequest",
+    "nativeMessaging",
+    "scripting",
+    "tabs",
+    "cookies",
+    "contextMenus",
+    "storage",
+    "activeTab",
+    "notifications"
+  ],
+  "host_permissions": [
+    "<all_urls>",
+    "http://127.0.0.1/*",
+    "http://localhost/*"
+  ],
+  "background": { "service_worker": "background.js" },
+  "web_accessible_resources": [
+    {
+      "resources": ["hls-hook.js", "icons/*"],
+      "matches": ["<all_urls>"]
+    }
+  ],
+  "commands": {
+    "grab-all-links": {
+      "suggested_key": { "default": "Alt+Shift+D" },
+      "description": "Grab all links with MyDM"
+    }
+  },
+  "content_scripts": [
+    {
+      "matches": ["http://*/*", "https://*/*", "file:///*"],
+      "js": ["content.js"],
+      "run_at": "document_start",
+      "all_frames": true
+    }
+  ],
+  "action": {
+    "default_popup": "popup.html",
+    "default_icon": {
+      "16": "icons/icon16.png",
+      "48": "icons/icon48.png",
+      "128": "icons/icon128.png"
+    }
+  },
+  "icons": {
+    "16": "icons/icon16.png",
+    "32": "icons/icon32.png",
+    "48": "icons/icon48.png",
+    "128": "icons/icon128.png"
+  }
+}

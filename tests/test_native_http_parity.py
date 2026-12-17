@@ -1,0 +1,205 @@
+"""Isolated native transfer-policy tests; never use installed Beta/user state."""
+
+import pathlib
+import shutil
+import subprocess
+import tempfile
+import unittest
+
+
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+
+# Compile an independent consumer: this header is intentionally not included
+# in main.cpp yet. The harness checks both narrow and WinHTTP-style wide input.
+HARNESS = r"""
+#include "native/http_parity.h"
+#include <cassert>
+#include <chrono>
+#include <cstdint>
+#include <limits>
+#include <string_view>
+using namespace http_parity;
+using namespace std::literals;
+
+int main() {
+    assert(classify_http(200) == HttpDisposition::success);
+    assert(classify_http(206) == HttpDisposition::success);
+    for (int status : {408, 425, 429, 500, 503, 599})
+        assert(classify_http(status) == HttpDisposition::retryable);
+    for (int status : {401, 407})
+        assert(classify_http(status) == HttpDisposition::auth_required);
+    for (int status : {403, 410}) {
+        assert(classify_http(status) == HttpDisposition::needs_refresh);
+        assert(classify_http(status, true) == HttpDisposition::server_busy);
+    }
+    assert(classify_http(416) == HttpDisposition::range_416);
+    for (int status : {0, 201, 302, 404, 499, 600})
+        assert(classify_http(status) == HttpDisposition::fatal);
+    assert(error_code(classify_http(416)) == "RANGE_416");
+    assert(error_code(classify_http(403)) == "NEEDS_REFRESH");
+    assert(error_code(classify_http(401)) == "AUTH_REQUIRED");
+    assert(error_code(classify_http(503)) == "HTTP_RETRYABLE");
+
+    auto range = parse_content_range(L" bytes\t5-9/10 "sv);
+    assert(range && range->first == 5 && range->last == 9 && range->total == 10);
+    range = parse_content_range("bytes 0-0/1");
+    assert(range && range->total == 1);
+    for (auto bad : {"", "bytes */10", "bytes 0-0/*", "bytes 0-0/0",
+                     "bytes 1-0/10", "bytes 0-10/10", "bytes 0-1",
+                     "Bytes 0-1/10", "bytes 0-1/10junk", "bytes 0-1/10\n",
+                     "bytes +0-1/10", "bytes 0--1/10",
+                     "bytes 18446744073709551616-2/10",
+                     "bytes 0-1/9223372036854775808"})
+        assert(!parse_content_range(bad));
+    assert(parse_content_length("0"sv) == 0);
+    assert(!parse_content_length("12x"sv));
+    assert(!parse_content_length("-1"sv));
+    assert(!parse_content_length("9223372036854775808"sv));
+
+    auto etag = select_validator(L"\"version-1\""sv, L""sv);
+    auto same = select_validator(L"\"version-1\""sv, L""sv);
+    auto changed = select_validator(L"\"version-2\""sv, L""sv);
+    auto weak = select_validator(L"W/\"version-1\""sv, L""sv);
+    assert(etag.kind == ValidatorKind::strong_etag);
+    assert(!weak && !select_validator("\"bad\rvalue\""sv, ""sv));
+    assert(matching_validator(etag, same));
+    assert(!matching_validator(etag, changed));
+    assert(!matching_validator(etag, select_validator(L""sv,
+        L"Sun, 06 Nov 1994 08:49:37 GMT"sv)));
+    assert(parse_http_date("Sun, 06 Nov 1994 08:49:37 GMT"sv));
+    assert(!parse_http_date("Mon, 06 Nov 1994 08:49:37 GMT"sv));
+    assert(!parse_http_date("Sun, 31 Feb 1994 08:49:37 GMT"sv));
+    assert(!parse_http_date("Sun, 06 Nov 1994 08:49:37 PST"sv));
+    auto lm = select_validator(L"W/\"weak\""sv,
+                               L"Sun, 06 Nov 1994 08:49:37 GMT"sv);
+    assert(lm.kind == ValidatorKind::last_modified);
+    assert(saved_validator(L"W/\"weak\""sv).kind == ValidatorKind::none);
+    assert(!may_preserve_partial(100, 100, weak, weak));
+    assert(may_preserve_partial(100, 100, etag, same));
+    assert(!may_preserve_partial(100, 101, etag, same));
+    assert(!may_preserve_partial(100, 0, etag, same));
+    assert(!may_preserve_partial(0, 100, etag, changed));
+    assert(!may_preserve_partial(0, 100, lm, lm));
+    assert(!may_preserve_partial(0, 0, etag, same));
+    assert(may_preserve_partial(100, 100, lm, lm));
+
+    RangeRequest request{5, 9, 10, true, true, true};
+    auto assess = [&](int status, std::wstring_view cr, std::wstring_view cl,
+                      Validator<wchar_t> validator) {
+        return assess_response(status, request, cr, cl, etag, validator);
+    };
+    assert(assess(206, L"bytes 5-9/10", L"5", same) == RangeDecision::accept);
+    request.known_total = 0;
+    assert(assess(206, L"bytes 5-9/10", L"5", same) == RangeDecision::restart_zero);
+    request.known_total = 10;
+    assert(assess(206, L"bytes 4-9/10", L"6", same) ==
+           RangeDecision::protocol_error);
+    assert(assess(206, L"bytes 5-9/11", L"5", same) ==
+           RangeDecision::protocol_error);
+    assert(assess(206, L"bytes 5-9/10", L"4", same) ==
+           RangeDecision::protocol_error);
+    assert(assess(206, L"bytes 5-9/10", L"oops", same) ==
+           RangeDecision::protocol_error);
+    assert(assess(206, L"bytes 5-9/10x", L"5", same) ==
+           RangeDecision::protocol_error);
+    assert(assess(206, L"bytes 5-9/10", L"", changed) ==
+           RangeDecision::restart_zero);
+    assert(assess(206, L"bytes 5-9/10", L"", {}) ==
+           RangeDecision::restart_zero);
+    assert(assess(206, L"bytes 5-9/10", L"", changed) ==
+           RangeDecision::restart_zero);
+    assert(assess(200, L"", L"10", same) ==
+           RangeDecision::retry_without_if_range);
+    request.sent_if_range = false;
+    assert(assess(200, L"", L"10", same) == RangeDecision::restart_zero);
+    assert(assess(206, L"bytes 5-9/10", L"5", same) == RangeDecision::accept);
+    assert(assess(416, L"", L"", same) == RangeDecision::range_416);
+    request.sent_if_range = true;
+    request.start = 0;
+    request.end = 0;
+    assert(assess(206, L"bytes 0-0/10", L"1", {}) ==
+           RangeDecision::restart_zero);
+    request.has_saved_bytes = false;
+    assert(assess(206, L"bytes 0-0/10", L"1", {}) ==
+           RangeDecision::restart_zero); // saved probe validator still exists
+    request.start = 5;
+    request.end = 4;
+    assert(assess(206, L"bytes 5-9/10", L"5", same) ==
+           RangeDecision::protocol_error);
+    request.start = 0;
+    request.end = 0;
+    assert(assess_response(206, request, L"bytes 0-0/10"sv, L"1"sv,
+                           Validator<wchar_t>{}, Validator<wchar_t>{}) ==
+           RangeDecision::accept);
+    request.ranged = false;
+    assert(assess(200, L"", L"10", {}) == RangeDecision::accept);
+    assert(assess(200, L"", L"9", {}) == RangeDecision::protocol_error);
+    assert(assess(200, L"", L"invalid", {}) == RangeDecision::protocol_error);
+    request.has_saved_bytes = true;
+    assert(assess(200, L"", L"10", {}) == RangeDecision::restart_zero);
+    request.has_saved_bytes = false;
+    assert(assess(206, L"bytes 0-0/10", L"1", same) ==
+           RangeDecision::protocol_error);
+
+    assert(at_eof(true, 5, 10, 10, 9) == ReadDecision::complete);
+    assert(at_eof(true, 5, 8, 10, 9) == ReadDecision::retry_from_offset);
+    assert(at_eof(true, 5, 5, 10, 9) == ReadDecision::retry_from_offset);
+    assert(at_eof(true, 5, 11, 10, 9) == ReadDecision::protocol_error);
+    assert(at_eof(false, 0, 0, 0) == ReadDecision::complete);
+    assert(at_eof(false, 0, 3, 0) == ReadDecision::complete);
+    assert(at_eof(false, 0, 8, 10) == ReadDecision::restart_zero);
+    assert(at_eof(false, 0, 10, 10) == ReadDecision::complete);
+    assert(at_eof(false, 0, 11, 10) == ReadDecision::protocol_error);
+    assert(next_attempt(2, true) == 0);
+    assert(next_attempt(5, false) == max_attempts);
+    assert(worker_backoff(0, 1.0) == 0.5);
+    assert(worker_backoff(1, 0.5) == 0.5);
+    assert(worker_backoff(999999, 1.0) == 30.0);
+    assert(worker_backoff(3, -1.0) == 0);
+    assert(queue_backoff(1) == 30.0);
+    assert(queue_backoff(2) == 60.0);
+    assert(queue_backoff(4) == 240.0);
+    assert(queue_backoff(100000) == 240.0);
+
+    auto now = *parse_http_date("Sun, 06 Nov 1994 08:49:37 GMT"sv);
+    assert(retry_delay(0, 0, "3.25"sv, now) == 3.25);
+    assert(retry_delay(0, 0, "120"sv, now) == 60);
+    assert(retry_delay(0, 0, "Sun, 06 Nov 1994 08:50:07 GMT"sv, now) == 30);
+    assert(retry_delay(0, 0, "Sun, 06 Nov 1994 08:48:37 GMT"sv, now) == 0);
+    for (auto bad : {"-20", "NaN", "10x", "5.", "1\r\n2", "1e9"}) {
+        assert(retry_delay(1, 1, std::string_view(bad), now) == 1);
+    }
+    assert(retry_delay(999, 1, "0"sv, now) == 30);
+}
+"""
+
+
+class NativeHttpParityTests(unittest.TestCase):
+    def test_compiled_policy_harness(self):
+        zig = shutil.which("zig")
+        if not zig:
+            self.skipTest("zig is required to compile the portable C++ header")
+        preferred_temp = pathlib.Path(tempfile.gettempdir()) / "opencode"
+        with tempfile.TemporaryDirectory(
+            prefix="mydm-http-parity-",
+            dir=preferred_temp if preferred_temp.is_dir() else None,
+        ) as folder:
+            source = pathlib.Path(folder) / "http_parity_test.cpp"
+            executable = pathlib.Path(folder) / "http_parity_test.exe"
+            source.write_text(HARNESS, encoding="utf-8")
+            compile_result = subprocess.run(
+                [zig, "c++", "-std=c++20", "-O0", "-I", str(ROOT),
+                 str(source), "-o", str(executable)],
+                capture_output=True, text=True, timeout=420,
+            )
+            self.assertEqual(compile_result.returncode, 0,
+                             compile_result.stdout + compile_result.stderr)
+            run_result = subprocess.run(
+                [str(executable)], capture_output=True, text=True, timeout=20,
+            )
+            self.assertEqual(run_result.returncode, 0,
+                             run_result.stdout + run_result.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()
