@@ -5334,29 +5334,96 @@ std::wstring route_output(App* app, Store& db, long long id,
     return folder;
 }
 
+// Win32 Ops for file_relocation::move_across_volumes. move() keeps the
+// no-overwrite contract (flag 0); the cross-volume fallback copies into the
+// destination directory, flushes, then renames atomically.
+struct Win32MoveOps {
+    unsigned long error = 0;
+    bool move(const std::wstring& src, const std::wstring& dst) {
+        if (MoveFileExW(src.c_str(), dst.c_str(), 0)) return true;
+        error = GetLastError();
+        return false;
+    }
+    bool copy(const std::wstring& src, const std::wstring& dst) {
+        if (CopyFileExW(src.c_str(), dst.c_str(), nullptr, nullptr, nullptr,
+                        COPY_FILE_FAIL_IF_EXISTS))
+            return true;
+        error = GetLastError();
+        return false;
+    }
+    bool flush(const std::wstring& path) {
+        HANDLE handle = CreateFileW(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ,
+                                   nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL,
+                                   nullptr);
+        if (handle == INVALID_HANDLE_VALUE) { error = GetLastError(); return false; }
+        bool ok = FlushFileBuffers(handle) != FALSE;
+        if (!ok) error = GetLastError();
+        CloseHandle(handle);
+        return ok;
+    }
+    bool exists(const std::wstring& path) {
+        return GetFileAttributesW(path.c_str()) != INVALID_FILE_ATTRIBUTES;
+    }
+    unsigned long long size(const std::wstring& path) {
+        WIN32_FILE_ATTRIBUTE_DATA data{};
+        if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &data)) {
+            error = GetLastError();
+            return 0;
+        }
+        return (static_cast<unsigned long long>(data.nFileSizeHigh) << 32) |
+               data.nFileSizeLow;
+    }
+    bool remove(const std::wstring& path) { return DeleteFileW(path.c_str()) != FALSE; }
+    unsigned long last_error() const { return error; }
+};
+
+// No-overwrite move that survives a volume change. `code` (when given) is
+// L"DISK" for a full destination or L"IO" otherwise.
+bool move_file_across_volumes(const std::wstring& src, const std::wstring& dst,
+                             std::wstring& detail, std::wstring* code = nullptr) {
+    Win32MoveOps ops;
+    const file_relocation::MoveReport report =
+        file_relocation::move_across_volumes(src, dst, ops);
+    if (report.result != file_relocation::MoveResult::failed) {
+        detail.clear();
+        if (code) code->clear();
+        return true;
+    }
+    detail = file_relocation::move_failure_message(report.error, report.win32_error);
+    if (code) *code = file_relocation::move_error_code(report.error);
+    return false;
+}
+
 // Publish a completed partial at its final path without ever overwriting an
 // existing file. MoveFileEx without MOVEFILE_REPLACE_EXISTING refuses an
 // existing target, which made resuming an already-complete transfer fail with
-// a bogus IO error. If the target already holds the same bytes (size then
-// SHA-256), the partial is redundant: keep the target and drop the partial.
-// Anything else keeps BOTH files and reports a bounded reason (no paths).
+// a bogus IO error. A cross-volume temp folder is handled by
+// move_file_across_volumes. If the target already holds the same bytes (size
+// then SHA-256), the partial is redundant: keep the target and drop the
+// partial. Anything else keeps BOTH files and reports a bounded reason (no
+// paths). `code`, when given, receives L"DISK" or L"IO" on failure.
 bool publish_completed_partial(const std::wstring& partial,
                                const std::wstring& target,
-                               std::wstring& detail) {
+                               std::wstring& detail,
+                               std::wstring* code = nullptr) {
     detail.clear();
+    if (code) code->clear();
     if (partial.empty() || target.empty()) {
         detail = L"could not move the finished file into place";
+        if (code) *code = L"IO";
         return false;
     }
-    if (MoveFileExW(partial.c_str(), target.c_str(), 0)) return true;
-    const DWORD move_error = GetLastError();
+    std::wstring move_detail, move_code;
+    if (move_file_across_volumes(partial, target, move_detail, &move_code))
+        return true;
     const DWORD attributes = GetFileAttributesW(target.c_str());
     if (attributes == INVALID_FILE_ATTRIBUTES ||
         (attributes & FILE_ATTRIBUTE_DIRECTORY) != 0) {
-        detail = L"could not move the finished file into place (error " +
-                 std::to_wstring(move_error) + L")";
+        detail = move_detail;
+        if (code) *code = move_code.empty() ? L"IO" : move_code;
         return false;
     }
+    if (code) *code = L"IO";
     // Hash only after the cheap size-independent existence checks; the
     // finalize stamp hashes the result anyway, so this stays bounded work.
     const auto partial_hash = sounds_checksum::compute_file_sha256(partial);
@@ -5648,16 +5715,32 @@ bool pinned_transfer_probe(const App* app, const Row& row,
             return download_route(session, url, app);
         };
         req.headers = {{L"Range", L"bytes=0-0"}};
-        // Eligibility probes retain the capture's safe request headers on
-        // same-origin hops only. Range comes from this probe, never from the
-        // capture; If-Range would hide a changed representation.
-        if (replay_same_origin_headers &&
-            capture_parity::same_origin(utf8(row.url), utf8(current))) {
-            for (const auto& [name, value] : parse_replay_headers(row.headers))
-                if (!download_redirect::detail::droppable_header(name) &&
-                    download_redirect::detail::header_token_ok(name, value) &&
-                    download_redirect::detail::ascii_lower(name) != L"accept-encoding")
-                    req.headers.emplace_back(name, value);
+        // Eligibility probes retain the capture's safe request headers.
+        // Same-origin hops replay them as-is; cross-origin hops reuse the
+        // download path's filter (credentials/session/framing dropped, Referer
+        // reduced to its origin, browser-neutral fields kept). Range comes
+        // from this probe, never from the capture; If-Range would hide a
+        // changed representation.
+        if (replay_same_origin_headers) {
+            std::vector<std::pair<std::wstring, std::wstring>> safe;
+            std::wstring captured_referer;
+            for (const auto& [name, value] : parse_replay_headers(row.headers)) {
+                if (download_redirect::detail::droppable_header(name) ||
+                    !download_redirect::detail::header_token_ok(name, value) ||
+                    download_redirect::detail::ascii_lower(name) == L"accept-encoding")
+                    continue;
+                if (download_redirect::detail::ascii_lower(name) == L"referer")
+                    captured_referer = value;
+                safe.emplace_back(name, value);
+            }
+            if (capture_parity::same_origin(utf8(row.url), utf8(current))) {
+                for (const auto& header : safe) req.headers.emplace_back(header);
+            } else {
+                for (const auto& header :
+                     capture_parity::filter_headers_for_cross_origin_hop(
+                         safe, captured_referer))
+                    req.headers.emplace_back(header);
+            }
         }
         // A range-ignoring 200 may declare a large Content-Length. Keep
         // the cap unrestrictive for its HEADERS, then refuse its body in
@@ -5710,7 +5793,18 @@ bool pinned_transfer_probe(const App* app, const Row& row,
         if (!range || range->first != 0 || range->last != 0 ||
             get("content-length") != L"1") return false;
         total = static_cast<long long>(range->total);
-        return total > 0 && !validator.empty();
+        if (total <= 0) return false;
+        if (!validator.empty()) return true;
+        // Captured jobs whose CDN sends no ETag/Last-Modified still resume:
+        // a clean one-byte 206 with a valid total yields a synthetic size
+        // validator. Manual jobs keep the strict validator requirement.
+        if (row.origin == L"captured") {
+            validator = http_parity::synthetic_size_validator<wchar_t>(
+                std::uint64_t(total));
+            if (validator_out) *validator_out = validator;
+            return true;
+        }
+        return false;
     }
     return false;
 }
@@ -6294,6 +6388,11 @@ bool s8_validator_represents_change(const std::wstring& saved,
                                     const std::wstring& fresh,
                                     bool ignore_last_modified) {
     if (saved == fresh) return false;
+    // A synthetic size validator changes exactly when the reported total does
+    // (and a real validator on either side counts as a change).
+    if (http_parity::is_synthetic_size_validator(std::wstring_view(saved)) ||
+        http_parity::is_synthetic_size_validator(std::wstring_view(fresh)))
+        return true;
     if (saved.empty() || fresh.empty()) return true;
     if (ignore_last_modified &&
         sync_parity::looks_like_http_date(utf8(saved)) &&
@@ -6650,12 +6749,17 @@ bool try_segmented(App* app, Row row, Store& db, std::atomic<bool>& stop) {
         db.find(row.id).done != row.size)
         return fail(db.find(row.id).done, row.size, L"INTEGRITY",
                     L"the downloaded size does not match the expected size");
-    std::wstring publish_detail;
-    if (!publish_completed_partial(partial, row.path, publish_detail))
-        return fail(row.size, row.size, L"IO", publish_detail.c_str());
+    std::wstring publish_detail, publish_code;
+    if (!publish_completed_partial(partial, row.path, publish_detail,
+                                   &publish_code))
+        return fail(row.size, row.size,
+                    publish_code.empty() ? L"IO" : publish_code.c_str(),
+                    publish_detail.c_str());
     std::wstring routed = route_output(app, db, row.id,
         row.path.substr(0, row.path.find_last_of(L'\\')), row.filename);
-    if (routed != row.path && MoveFileExW(row.path.c_str(), routed.c_str(), 0))
+    std::wstring route_detail;
+    if (routed != row.path &&
+        move_file_across_volumes(row.path, routed, route_detail))
         db.update_path(row.id, routed);
     stamp_finalize_checksum(db, row.id, db.find(row.id).path);
     s8_apply_server_file_date(db, row.id, db.find(row.id).path,
@@ -7536,10 +7640,15 @@ std::string run_media_job(App* app, const Row& row, Store& db,
 void prepare_transfer_metadata(App* app, Row& row, Store& db,
                                std::atomic<bool>& stop);
 
-void run_download_once(App* app, long long id, std::atomic<bool>& stop) {
+// url_override is the fresh signed-link hint for this attempt only: it is a
+// local row copy, never persisted as the job URL. Every fetch still goes
+// through the normal route/DNS/pinning gates with the row's real provenance.
+void run_download_once(App* app, long long id, std::atomic<bool>& stop,
+                       const std::wstring& url_override = L"") {
     Store db(app->native_path);
     Row row = db.find(id);
     if (row.id != id) return;
+    if (!url_override.empty()) row.url = url_override;
     {
         std::wstring url_path = row.url.substr(0, row.url.find_first_of(L"?#"));
         if (ends_with_ci(row.filename, L".m3u8") || ends_with_ci(row.filename, L".mpd") ||
@@ -7576,6 +7685,31 @@ void run_download_once(App* app, long long id, std::atomic<bool>& stop) {
         const unsigned long long have = s8_existing_file_size(partial);
         const unsigned long long expected = total > 0
             ? static_cast<unsigned long long>(total) : 0;
+        // A partial that already holds the full expected size (a publish
+        // failed after the transfer completed) is republished, not
+        // re-downloaded. This also retries the move through the cross-volume
+        // helper on Resume.
+        if (expected > 0 && have == expected && done == total) {
+            std::wstring publish_detail, publish_code;
+            if (!publish_completed_partial(partial, row.path, publish_detail,
+                                           &publish_code)) {
+                failure = {publish_code.empty() ? L"IO" : publish_code,
+                           publish_detail};
+                goto finish;
+            }
+            std::wstring routed = route_output(app, db, id,
+                row.path.substr(0, row.path.find_last_of(L'\\')), row.filename,
+                done);
+            std::wstring route_detail;
+            if (routed != row.path &&
+                move_file_across_volumes(row.path, routed, route_detail))
+                db.update_path(id, routed);
+            stamp_finalize_checksum(db, id, db.find(id).path);
+            s8_apply_server_file_date(db, id, db.find(id).path,
+                                      app->use_server_date);
+            outcome = "completed";
+            goto finish;
+        }
         if (expected > have && !s8_disk_space_for(app, row, expected - have)) {
             failure = {L"DISK", L"not enough free disk space"};
             goto finish;
@@ -7721,16 +7855,19 @@ void run_download_once(App* app, long long id, std::atomic<bool>& stop) {
             CloseHandle(file.h);
             file.h = INVALID_HANDLE_VALUE;
             {
-                std::wstring publish_detail;
+                std::wstring publish_detail, publish_code;
                 if (!publish_completed_partial(partial, row.path,
-                                               publish_detail)) {
-                    failure = {L"IO", publish_detail};
+                                               publish_detail, &publish_code)) {
+                    failure = {publish_code.empty() ? L"IO" : publish_code,
+                               publish_detail};
                     goto finish;
                 }
             }
             std::wstring routed = route_output(app, db, id,
                 row.path.substr(0, row.path.find_last_of(L'\\')), row.filename, done);
-            if (routed != row.path && MoveFileExW(row.path.c_str(), routed.c_str(), 0))
+            std::wstring route_detail;
+            if (routed != row.path &&
+                move_file_across_volumes(row.path, routed, route_detail))
                 db.update_path(id, routed);
             stamp_finalize_checksum(db, id, db.find(id).path);
             s8_apply_server_file_date(db, id, db.find(id).path,
@@ -7889,8 +8026,59 @@ bool refresh_expired_link(App* app, Row& row, Store& db, std::atomic<bool>& stop
     return true;
 }
 
+// Signed-link hint accessors. The hint is metadata only (URL + time); the
+// durable row.url is never replaced by it.
+void clear_signed_hint(Store& db, long long id) {
+    db.set_setting(capture_parity::signed_hint_key(id).c_str(), L"");
+    db.set_setting(capture_parity::signed_hint_time_key(id).c_str(), L"");
+}
+std::wstring fresh_signed_hint(Store& db, long long id) {
+    const std::wstring url =
+        db.setting(capture_parity::signed_hint_key(id).c_str());
+    if (url.empty()) return L"";
+    long long captured_at = 0;
+    try {
+        captured_at = std::stoll(
+            utf8(db.setting(capture_parity::signed_hint_time_key(id).c_str())));
+    } catch (...) {
+        captured_at = 0;
+    }
+    if (!capture_parity::signed_hint_fresh(
+            captured_at, static_cast<long long>(epoch_seconds())) ||
+        !valid_url(url)) {
+        clear_signed_hint(db, id); // stale/invalid hints are dropped
+        return L"";
+    }
+    return url;
+}
+bool refreshable_error(const Row& row) {
+    return row.status == L"error" &&
+           (row.error_code == L"NEEDS_REFRESH" || row.error_code == L"AUTH_REQUIRED");
+}
+
 void run_download(App* app, long long id, std::atomic<bool>& stop) {
-    run_download_once(app, id, stop);
+    // Signed-link hint fast path: a fresh captured final URL is tried first.
+    // Exactly one hint attempt and one durable re-resolve per start/resume.
+    std::wstring hint;
+    {
+        Store db(app->native_path);
+        Row row = db.find(id);
+        if (row.id == id && row.origin == L"captured" && !stop)
+            hint = fresh_signed_hint(db, id);
+    }
+    run_download_once(app, id, stop, hint);
+    if (!hint.empty()) {
+        Store db(app->native_path);
+        Row row = db.find(id);
+        if (row.status == L"error") {
+            // Any failed hint attempt drops it (one shot); a refreshable one
+            // (401/403/410 -> AUTH_REQUIRED/NEEDS_REFRESH) also retries ONCE
+            // through the durable URL, which re-resolves a fresh signed link.
+            clear_signed_hint(db, id);
+            if (refreshable_error(row))
+                run_download_once(app, id, stop);
+        }
+    }
     // Retry once with a fresh source-page link, and ONLY for an expired link
     // or a required sign-in. Disk, fatal HTTP, range, integrity and generic
     // network errors are not recoverable this way (Python run(): error_code
@@ -9861,9 +10049,15 @@ std::string enqueue_capture(Store& store, const Capture& capture,
         // A signed/final URL is only a hint: persist it as job metadata, never
         // as the job URL (row.url above stays the durable pre-redirect URL so
         // Resume/Refresh re-resolves a fresh link).
-        if (id && !capture.final_url.empty())
-            store.set_setting(("capture_final_url_" + std::to_string(id)).c_str(),
-                              capture.final_url);
+        if (id && !capture.final_url.empty()) {
+            store.set_setting(
+                capture_parity::signed_hint_key(id).c_str(), capture.final_url);
+            // The hint is only usable for a bounded time; never persist
+            // cookies or credentials with it.
+            store.set_setting(
+                capture_parity::signed_hint_time_key(id).c_str(),
+                std::to_wstring(static_cast<long long>(epoch_seconds())));
+        }
     }
     if (!id) return "could not persist capture";
     Row saved_row = store.find(id);
@@ -13202,7 +13396,8 @@ bool properties_move(void* ctx, std::string& new_path) {
     }
     bool ok = true;
     if (row.status == L"completed") {
-        ok = MoveFileExW(row.path.c_str(), picked.c_str(), 0) != FALSE;
+        std::wstring move_detail;
+        ok = move_file_across_volumes(row.path, picked, move_detail);
     } else {
         Row moved = row;
         moved.filename = picked.substr(picked.find_last_of(L"\\/") + 1);
@@ -15728,7 +15923,8 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
                 }
                 bool ok = true;
                 if (row.status == L"completed") {
-                    ok = MoveFileExW(row.path.c_str(), picked.c_str(), 0) != FALSE;
+                    std::wstring move_detail;
+                    ok = move_file_across_volumes(row.path, picked, move_detail);
                 } else {
                     Row moved = row;
                     moved.filename =

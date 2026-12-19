@@ -205,7 +205,7 @@ std::optional<std::uint64_t> parse_content_length(
     return value;
 }
 
-enum class ValidatorKind { none, strong_etag, last_modified };
+enum class ValidatorKind { none, strong_etag, last_modified, synthetic_size };
 template <typename Char>
 struct Validator {
     ValidatorKind kind = ValidatorKind::none;
@@ -274,6 +274,35 @@ Validator<Char> select_validator(std::basic_string_view<Char> etag,
     return {};
 }
 
+// Synthetic size validator for captured jobs whose server sends no usable
+// ETag/Last-Modified: "size:<total>". It is distinguishable from a quoted ETag
+// or an HTTP date and proves only that the source TOTAL did not change -- never
+// a byte identity -- so it is never sent as If-Range.
+template <typename Char>
+bool is_synthetic_size_validator(std::basic_string_view<Char> value) {
+    const Char prefix[] = {Char('s'), Char('i'), Char('z'), Char('e'), Char(':')};
+    return value.size() > 5 &&
+           value.substr(0, 5) == std::basic_string_view<Char>(prefix, 5);
+}
+template <typename Char>
+std::uint64_t synthetic_size_total(std::basic_string_view<Char> value) {
+    if (!is_synthetic_size_validator(value)) return 0;
+    std::uint64_t total = 0;
+    for (std::size_t i = 5; i < value.size(); ++i) {
+        const Char c = value[i];
+        if (c < Char('0') || c > Char('9')) return 0;
+        total = total * 10 + std::uint64_t(c - Char('0'));
+    }
+    return total;
+}
+template <typename Char>
+std::basic_string<Char> synthetic_size_validator(std::uint64_t total) {
+    const Char prefix[] = {Char('s'), Char('i'), Char('z'), Char('e'), Char(':')};
+    std::basic_string<Char> out(prefix, 5);
+    for (char digit : std::to_string(total)) out.push_back(Char(digit));
+    return out;
+}
+
 template <typename Char>
 bool matching_validator(const Validator<Char>& saved, const Validator<Char>& live) {
     return saved && live && saved.kind == live.kind && saved.value == live.value;
@@ -298,13 +327,19 @@ bool matching_validator(const Validator<Char>& saved,
 // representation could splice old bytes.
 template <typename Char>
 bool send_if_range(const Validator<Char>& saved, bool /*ignore_last_modified*/) {
-    return bool(saved);
+    // A synthetic size validator is not a real entity tag: If-Range with it
+    // would be meaningless (and could hide a changed representation).
+    return saved.kind == ValidatorKind::strong_etag ||
+           saved.kind == ValidatorKind::last_modified;
 }
 
 // Persist the validator kind alongside its value when possible. For legacy
 // native_jobs.validator fields, recognize a strong quoted ETag or valid date.
 template <typename Char>
 Validator<Char> saved_validator(std::basic_string_view<Char> value) {
+    if (is_synthetic_size_validator(value))
+        return {ValidatorKind::synthetic_size,
+                std::basic_string<Char>(value)};
     return select_validator(value, value);
 }
 
@@ -368,7 +403,11 @@ RangeDecision assess_response(
     if ((request.has_saved_bytes || request.start > 0) && !request.known_total)
         return RangeDecision::restart_zero;
     if ((request.has_saved_bytes || request.start > 0 || saved) &&
-        !matching_validator(saved, live, request.ignore_last_modified))
+        !matching_validator(saved, live, request.ignore_last_modified) &&
+        // A synthetic validator can only be re-confirmed by the total.
+        !(saved.kind == ValidatorKind::synthetic_size &&
+          synthetic_size_total(std::basic_string_view<Char>(saved.value)) ==
+              range->total))
         return RangeDecision::restart_zero;
     return RangeDecision::accept;
 }

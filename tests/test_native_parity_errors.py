@@ -135,7 +135,11 @@ class SourceInvariantTests(unittest.TestCase):
         self.assertIn("!stop &&", run)
         # Refresh happens at most once per attempt: one retry call, no loop.
         self.assertEqual(run.count("refresh_expired_link("), 1)
-        self.assertEqual(run.count("run_download_once("), 2)
+        # One hint fast path, one durable re-resolve after a dropped hint, and
+        # one refresh retry -- each bounded to a single call.
+        self.assertEqual(run.count("run_download_once("), 3)
+        self.assertEqual(run.count("run_download_once(app, id, stop, hint)"), 1)
+        self.assertEqual(run.count("if (refreshable_error(row))"), 1)
 
     def test_peer_progress_is_fresh_per_attempt_and_busy_retry_is_bounded(self):
         transfer = self.text[self.text.index("SegmentResult transfer_segment("):]
@@ -163,7 +167,10 @@ class SourceInvariantTests(unittest.TestCase):
         run = self.text[self.text.index("void run_download(App* app"):]
         run = run[:run.index("void download(App* app")]
         self.assertEqual(run.count("refresh_expired_link("), 1)
-        self.assertEqual(run.count("run_download_once("), 2)
+        self.assertEqual(run.count("run_download_once("), 3)
+        # The hint is tried once and, on a refreshable failure, dropped for a
+        # single durable re-resolve; no loop.
+        self.assertEqual(run.count("clear_signed_hint(db, id)"), 1)
         # The retry is the body of the refresh decision: a refreshed attempt
         # that fails again cannot re-enter the refresh path.
         self.assertRegex(

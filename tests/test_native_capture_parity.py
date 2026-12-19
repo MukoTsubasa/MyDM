@@ -94,6 +94,16 @@ int main() {
     assert(manifest_body_kind("  \xEF\xBB\xBF<MPD xmlns=\"x\">") == ManifestBodyKind::dash);
     assert(manifest_body_kind("<html><body>") == ManifestBodyKind::none);
     assert(manifest_body_kind("") == ManifestBodyKind::none);
+    // Signed-link hint: bounded freshness, stable keys, never future/zero.
+    const long long ttl = kSignedLinkHintTtlSeconds;
+    assert(ttl > 0);
+    assert(signed_hint_fresh(1000, 1000 + ttl));
+    assert(signed_hint_fresh(1000, 1000));
+    assert(!signed_hint_fresh(1000, 1000 + ttl + 1)); // expired
+    assert(!signed_hint_fresh(0, 5000));              // never captured
+    assert(!signed_hint_fresh(5000, 1000));           // future (clock skew)
+    assert(signed_hint_key(7) == "capture_final_url_7");
+    assert(signed_hint_time_key(7) == "capture_final_url_time_7");
     assert(probe_request_headers().find("Cookie") == std::string::npos);
     assert(probe_request_headers().find("Referer") == std::string::npos);
     assert(capture_ack("7", "42", "a.mp4") ==
@@ -255,13 +265,42 @@ class NativeCaptureParityTests(unittest.TestCase):
         text = (ROOT / "native" / "main.cpp").read_text(encoding="utf-8")
         self.assertIn("out.final_url = wide(captured.final_url);", text)
         self.assertIn("row.url = capture.url;", text)
-        self.assertIn("capture_final_url_", text)
+        self.assertIn("capture_parity::signed_hint_key(id)", text)
+        self.assertIn("capture_parity::signed_hint_time_key(id)", text)
         # The final URL is metadata only, never used as the stored job URL.
         self.assertNotIn("row.url = capture.final_url", text)
         enqueue = text[text.index("std::string enqueue_capture("):
                        text.index("std::string native_message(")]
         self.assertIn("find_capture(capture.capture_id, capture.url)", enqueue)
         self.assertIn("store.add_capture(row, capture.capture_id", enqueue)
+
+    def test_hint_is_bounded_and_never_bypasses_provenance(self):
+        text = (ROOT / "native" / "main.cpp").read_text(encoding="utf-8")
+        begin = text.index("void run_download(App* app")
+        run = text[begin:text.index("void download(App* app", begin)]
+        # Fresh hint tried first, then exactly one durable re-resolve, then the
+        # existing browser-assisted refresh.
+        self.assertIn("fresh_signed_hint(db, id)", run)
+        self.assertIn("run_download_once(app, id, stop, hint)", run)
+        self.assertIn("if (refreshable_error(row))", run)
+        self.assertIn("clear_signed_hint(db, id)", run)
+        self.assertEqual(run.count("refresh_expired_link("), 1)
+        self.assertEqual(run.count("run_download_once("), 3)
+        # The override is URL-only: provenance/route gates are untouched.
+        once = text[text.index("void run_download_once(App* app"):
+                    text.index("void prepare_transfer_metadata(",
+                               text.index("void run_download_once(App* app"))]
+        self.assertIn("if (!url_override.empty()) row.url = url_override;", once)
+        for forbidden in ("row.origin =", "allow_private_manual = true",
+                          "allow_private_validation_skip = true"):
+            self.assertNotIn(forbidden, once.split("url_override")[1][:400])
+
+    def test_signed_hint_ttl_and_keys(self):
+        text = (ROOT / "native" / "capture_parity.h").read_text(encoding="utf-8")
+        self.assertIn("kSignedLinkHintTtlSeconds", text)
+        self.assertIn('return "capture_final_url_" + std::to_string(id);', text)
+        self.assertIn('"capture_final_url_time_"', text)
+        self.assertIn("signed_hint_fresh", text)
 
 
 if __name__ == "__main__":

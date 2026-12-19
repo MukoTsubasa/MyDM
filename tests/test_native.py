@@ -2998,17 +2998,22 @@ class NativePreviewTests(unittest.TestCase):
         self.assertEqual(answers[1]["filename"], "café.bin")
         self.assertEqual(answers[3]["filename"], "café (1).bin")
         self.assertEqual(answers[4]["filename"], "browser.bin")
-        self.assertTrue(all(not answer["ok"] for answer in answers[5:]))
+        # answers[5] is the .m3u8 enqueue, now routed to media and accepted;
+        # an invalid URL and a non-manifest media action still fail.
+        self.assertTrue(answers[5]["ok"])
+        self.assertTrue(all(not answer["ok"] for answer in answers[6:]))
         db = pathlib.Path(env["LOCALAPPDATA"]) / "MyDM" / "native-preview.sqlite3"
         with closing(sqlite3.connect(db)) as conn:
             rows = conn.execute(
                 "SELECT capture_id,filename,path,status,headers "
                 "FROM native_jobs ORDER BY id"
             ).fetchall()
-        self.assertEqual(len(rows), 3)
+        self.assertEqual(len(rows), 4)
         self.assertEqual([row[0] for row in rows],
-                         ["capture-one", "capture-two", "capture-three"])
-        self.assertEqual([row[3] for row in rows], ["queued", "queued", "queued"])
+                         ["capture-one", "capture-two", "capture-three",
+                          "capture-four"])
+        self.assertEqual([row[3] for row in rows],
+                         ["queued", "queued", "queued", "queued"])
         # A Cookie header is not replayed; only the dedicated cookies field is.
         self.assertEqual(rows[2][4], "")
         self.assertTrue(all(not pathlib.Path(row[2]).exists() for row in rows))
@@ -3149,11 +3154,15 @@ class NativePreviewTests(unittest.TestCase):
         self.assertFalse(ask({"id": 4, "action": "enqueue",
                               "captureId": "bad-method", "url": "https://example.test/x",
                               "method": "PUT"})["ok"])
-        self.assertIn("manifest", ask({
+        # A manifest-looking enqueue is routed to the media action instead of
+        # being rejected, so it persists as a normal job.
+        manifest = ask({
             "id": 5, "action": "enqueue", "captureId": "manifest",
             "url": "https://example.test/list.m3u8",
             "manifestBody": "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1\nseg.ts",
-        })["error"])
+        })
+        self.assertTrue(manifest["ok"], manifest)
+        self.assertTrue(int(manifest["taskId"]) > 0)
 
         answer = ask({"id": 6, "action": "batch", "items": [
             {"captureId": "batch-ok", "url": "https://example.test/one.bin"},

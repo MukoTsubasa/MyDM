@@ -184,6 +184,37 @@ int main() {
         assert(retry_delay(1, 1, std::string_view(bad), now) == 1);
     }
     assert(retry_delay(999, 1, "0"sv, now) == 30);
+
+    // ---- Synthetic size validator (captured jobs with no ETag/date) ------
+    assert(synthetic_size_validator<wchar_t>(std::uint64_t(4687)) == L"size:4687");
+    assert(is_synthetic_size_validator(L"size:4687"sv));
+    assert(!is_synthetic_size_validator(L"\"size:4687\""sv));
+    assert(!is_synthetic_size_validator(L"size:"sv));
+    assert(synthetic_size_total(L"size:4687"sv) == 4687);
+    assert(synthetic_size_total(L"size:12x"sv) == 0);
+    auto synthetic = saved_validator(L"size:4687"sv);
+    assert(synthetic.kind == ValidatorKind::synthetic_size && bool(synthetic));
+    // A real ETag/date always takes precedence and stays If-Range-able.
+    assert(saved_validator(L"\"v1\""sv).kind == ValidatorKind::strong_etag);
+    assert(send_if_range(saved_validator(L"\"v1\""sv), false));
+    assert(!send_if_range(synthetic, false));           // never If-Range
+    assert(!send_if_range(saved_validator(L"size:1"sv), false));
+    // Resume is accepted when the total matches, refused when it changed.
+    RangeRequest synth_req{0, 9, 10, true, false, true};
+    auto synth_saved = saved_validator(L"size:10"sv);
+    assert(assess_response(206, synth_req, L"bytes 0-9/10"sv, L"10"sv,
+                           synth_saved, {}) == RangeDecision::accept);
+    assert(assess_response(206, synth_req, L"bytes 0-9/11"sv, L"10"sv,
+                           synth_saved, {}) == RangeDecision::protocol_error);
+    // A different saved total with the same served total restarts.
+    auto synth_old = saved_validator(L"size:9"sv);
+    RangeRequest synth_saved_req{5, 9, 10, true, false, true};
+    assert(assess_response(206, synth_saved_req, L"bytes 5-9/10"sv, L"5"sv,
+                           synth_old, {}) == RangeDecision::restart_zero);
+    // preserved only when both sides are the same synthetic total.
+    assert(may_preserve_partial(10, 10, synth_saved, synth_saved));
+    assert(!may_preserve_partial(10, 10, synth_saved, synth_old));
+    assert(!may_preserve_partial(10, 10, synth_saved, etag));
 }
 """
 
@@ -213,6 +244,21 @@ class NativeHttpParityTests(unittest.TestCase):
             )
             self.assertEqual(run_result.returncode, 0,
                              run_result.stdout + run_result.stderr)
+
+    def test_probe_replays_filtered_headers_and_synthesises_for_captures(self):
+        text = (ROOT / "native" / "main.cpp").read_text(encoding="utf-8")
+        begin = text.index("bool pinned_transfer_probe(")
+        probe = text[begin:text.index("bool probe_segment_source(", begin)]
+        # Cross-origin hops reuse the download path's filter (which removes
+        # Cookie/Authorization and reduces Referer) instead of dropping all.
+        self.assertIn("filter_headers_for_cross_origin_hop", probe)
+        self.assertIn("capture_parity::same_origin", probe)
+        self.assertIn("captured_referer", probe)
+        # The synthetic validator is only for captures, after a clean 206.
+        self.assertIn("synthetic_size_validator", probe)
+        self.assertIn('row.origin == L"captured"', probe)
+        # The probe's own Range is always set, never taken from the capture.
+        self.assertIn('req.headers = {{L"Range", L"bytes=0-0"}};', probe)
 
 
 if __name__ == "__main__":

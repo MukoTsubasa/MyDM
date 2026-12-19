@@ -93,7 +93,6 @@ The supplied example page's **480p** source is a direct MP4 of
 - `page_key` has minor divergences from Python for embedded whitespace and a
   lone trailing `?` (fail-safe rejections only).
 - Media jobs have no reachable Last-Modified source for `server_file_date`.
-- Cross-volume moves of a completed partial can still report IO.
 - Some COM contract details in the drag data object are minimal but tolerated.
 - The pre-S8 partial with no stored owner anywhere is inherently ambiguous.
 
@@ -136,3 +135,30 @@ Streaming follow-ups:
 - Not done: separate audio/video track download and mux (3.3). `AssemblyPlan`
   is a single byte stream with no track model, so this is a larger design
   change than the other items and was left out deliberately.
+
+## 20 December 2026 — cross-volume finish, captured resume, signed-link hint
+
+- Cross-volume completion: `file_relocation::move_across_volumes` keeps
+  `MoveFileExW(..., 0)` (atomic, no overwrite) and, on
+  `ERROR_NOT_SAME_DEVICE`, copies into a unique sibling `<dst>.mydm-tmp`,
+  verifies the size, flushes, renames (still refusing an existing target) and
+  deletes the source. Disk-full maps to `DISK`; other failures stay `IO` with a
+  bounded "(error N)" message (no paths). `publish_completed_partial` and the
+  finished-file routing/user-move sites use it. A partial that is already the
+  full expected size is republished on Resume instead of re-downloaded.
+  Remaining `MoveFileExW` on flag 0 are same-folder backup renames; the
+  partial-identity move keeps `MOVEFILE_REPLACE_EXISTING` on purpose.
+- Captured resume: the eligibility probe now replays the same filtered
+  cross-origin headers as the download path (Referer reduced to origin,
+  credentials dropped) and, for captured jobs after a clean one-byte 206 with
+  no ETag/Last-Modified, uses a synthetic `size:<total>` validator. It is never
+  sent as If-Range; `assess_response` re-confirms it by total; a changed total
+  restarts. Manual jobs still require a real validator.
+- Signed-link hint: the captured final URL is stored with its capture time and
+  a fixed 300 s TTL (`kSignedLinkHintTtlSeconds`). A fresh hint is tried once on
+  start/resume as a local URL override (never persisted, same route/DNS/
+  pinning/provenance gates); a refreshable failure (401/403/410) drops it for a
+  single durable re-resolve, then the existing browser-assisted refresh.
+- Verified: zig syntax check (no new warnings), 153-test broad batch and the
+  full Python discover suite. Windows-only EXE/bridge tests were skipped (no
+  isolated build); the real two-volume copy is a Windows-only manual check.

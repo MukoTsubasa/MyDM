@@ -124,6 +124,25 @@ inline std::string http_url(const std::string& raw) {
     return parse_url(raw, u) ? u.text : "";
 }
 
+// ---- Signed-link hint -----------------------------------------------------
+// A captured job keeps the pre-redirect URL as its durable URL; the signed
+// final URL is a short-lived hint (URL + capture time only, never a cookie or
+// credential). Provider-specific expiry parameters are deliberately not
+// parsed: a conservative fixed TTL is used instead.
+inline constexpr long long kSignedLinkHintTtlSeconds = 300; // easy to change
+inline std::string signed_hint_key(long long id) {
+    return "capture_final_url_" + std::to_string(id);
+}
+inline std::string signed_hint_time_key(long long id) {
+    return "capture_final_url_time_" + std::to_string(id);
+}
+// A hint is usable only when it was captured in the past and is within the
+// TTL. Missing (0), future or stale timestamps are never fresh.
+inline bool signed_hint_fresh(long long captured_at, long long now,
+                              long long ttl = kSignedLinkHintTtlSeconds) {
+    return captured_at > 0 && now >= captured_at && now - captured_at <= ttl;
+}
+
 inline bool safe_header(const std::string& name) {
     static const char* names[] = {
         "accept", "accept-language", "user-agent", "referer", "origin",
