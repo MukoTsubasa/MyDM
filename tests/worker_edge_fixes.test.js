@@ -104,6 +104,11 @@ function makeEnv(opts = {}) {
               ok(msg, { taskId: 'T' + (++state.taskSeq), filename: msg.filename || 'file.bin' });
             }
             break;
+          case 'media':
+            // Same persisted-job ack shape as enqueue: media is a real job.
+            ok(msg, { taskId: 'M' + (++state.taskSeq),
+                     filename: msg.filename || 'stream.m3u8' });
+            break;
           case 'batch':
             // Deliberately unindexed/uneven: skip every second item so a
             // results[] built from it would shift labels.
@@ -965,6 +970,24 @@ test('mediaDetected forwards the watcher originUrl', async () => {
   assert.ok(detected.length > 0, 'a media response must notify content.js');
   assert.equal(detected[0].msg.url, finalUrl);
   assert.equal(detected[0].msg.originUrl, originUrl);
+});
+
+test('manifest-looking captures are sent as media, never plain enqueue', async () => {
+  const env = makeEnv();
+  await env.tick();
+  const manifests = [
+    { url: 'https://site.test/master.m3u8', filename: 'master.m3u8' },
+    { url: 'https://site.test/stream', mimeType: 'application/dash+xml' },
+    { url: 'https://site.test/playlist', mimeType: 'application/vnd.apple.mpegurl' }
+  ];
+  const result = await env.context.bulkEnqueue(manifests,
+    'https://site.test/page', 'Page');
+  assert.equal(result.count, 3);
+  const sent = env.state.nativeRequests.filter((m) =>
+    m.action === 'media' || m.action === 'enqueue');
+  assert.equal(sent.length, 3);
+  assert.ok(sent.every((m) => m.action === 'media'),
+    'manifests must go straight to the media action');
 });
 
 test('content candidates merge by originUrl into one video entry', () => {

@@ -9867,6 +9867,41 @@ std::string enqueue_capture(Store& store, const Capture& capture,
     return "";
 }
 
+// One manifest predicate for the enqueue/media routing decision. The durable
+// (originalUrl) and signed (url/finalUrl) URLs are both inspected because the
+// .m3u8/.mpd suffix can live on either leg of a redirect.
+bool capture_looks_like_manifest(const Json& source) {
+    std::wstring url = wide(source.string("url"));
+    if (url.empty()) url = wide(source.string("finalUrl"));
+    std::wstring original = wide(source.string("originalUrl"));
+    if (original.empty()) original = wide(source.string("original_url"));
+    auto manifest_path = [](const std::wstring& value) {
+        std::wstring path = value.substr(0, value.find_first_of(L"?#"));
+        return ends_with_ci(path, L".m3u8") || ends_with_ci(path, L".mpd");
+    };
+    std::string mime = capture_parity::lower(source.string("mimeType"));
+    return manifest_path(url) || manifest_path(original) ||
+           !source.string("manifestBody").empty() ||
+           mime.find("mpegurl") != std::string::npos ||
+           mime.find("dash+xml") != std::string::npos;
+}
+
+// A manifest-looking capture must be enqueued through the media path: a plain
+// enqueue rejects manifests and loses the job entirely.
+std::string enqueue_manifest_capture(Store& store, const std::wstring& profile,
+                                     const Json& source, std::string& task,
+                                     std::string& filename) {
+    Capture capture;
+    std::string error = normalize_capture(source, capture, true);
+    if (!error.empty()) return error;
+    if (!ends_with_ci(capture.filename, L".m3u8") &&
+        !ends_with_ci(capture.filename, L".mpd")) {
+        std::wstring path = capture.url.substr(0, capture.url.find_first_of(L"?#"));
+        capture.filename += ends_with_ci(path, L".mpd") ? L".mpd" : L".m3u8";
+    }
+    return enqueue_capture(store, capture, profile, task, filename);
+}
+
 std::string native_message(const Json& request, const std::wstring& db_path,
                            const std::wstring& profile) {
     const Json* message_id = request.get("id");
@@ -9985,30 +10020,11 @@ std::string native_message(const Json& request, const std::wstring& db_path,
         const Json* data = request.get("data");
         if (data && data->type != Json::Type::object) return fail("invalid capture body");
         const Json& source = data && data->type == Json::Type::object ? *data : request;
-        {
-            std::wstring check_url = wide(source.string("url"));
-            std::wstring check_path = check_url.substr(
-                0, check_url.find_first_of(L"?#"));
-            std::string mime = source.string("mimeType");
-            for (char& ch : mime) ch = char(std::tolower(static_cast<unsigned char>(ch)));
-            bool manifestish = ends_with_ci(check_path, L".m3u8") ||
-                ends_with_ci(check_path, L".mpd") ||
-                !source.string("manifestBody").empty() ||
-                mime.find("mpegurl") != std::string::npos ||
-                mime.find("dash+xml") != std::string::npos;
-            if (!manifestish) return fail("media action requires a manifest URL");
-        }
-        Capture capture;
-        std::string error = normalize_capture(source, capture, true);
-        if (!error.empty()) return fail(error);
-        if (!ends_with_ci(capture.filename, L".m3u8") &&
-            !ends_with_ci(capture.filename, L".mpd")) {
-            std::wstring url_path = capture.url.substr(
-                0, capture.url.find_first_of(L"?#"));
-            capture.filename += ends_with_ci(url_path, L".mpd") ? L".mpd" : L".m3u8";
-        }
+        if (!capture_looks_like_manifest(source))
+            return fail("media action requires a manifest URL");
         std::string task, filename;
-        error = enqueue_capture(store, capture, profile, task, filename);
+        std::string error = enqueue_manifest_capture(store, profile, source,
+                                                     task, filename);
         if (!error.empty()) return fail(error);
         return prefix + "\"ok\":true,\"taskId\":" + json_quote(task) +
             ",\"filename\":" + json_quote(filename) + "}";
@@ -10243,10 +10259,18 @@ std::string native_message(const Json& request, const std::wstring& db_path,
         for (const Json& item : items->items) {
             if (result.size() > 200 * 1024) break;
             if (item.type != Json::Type::object) continue;
-            Capture capture;
-            if (!normalize_capture(item, capture).empty()) continue;
             std::string task, filename;
-            if (!enqueue_capture(store, capture, profile, task, filename).empty()) continue;
+            std::string batch_error = capture_looks_like_manifest(item)
+                ? enqueue_manifest_capture(store, profile, item, task, filename)
+                : [&] {
+                    Capture capture;
+                    std::string error = normalize_capture(item, capture);
+                    if (error.empty())
+                        error = enqueue_capture(store, capture, profile,
+                                                task, filename);
+                    return error;
+                }();
+            if (!batch_error.empty()) continue;
             if (!first) result += ",";
             first = false;
             result += "{\"id\":" + json_quote(task) + ",\"filename\":" +
@@ -10258,11 +10282,16 @@ std::string native_message(const Json& request, const std::wstring& db_path,
     const Json* data = request.get("data");
     if (data && data->type != Json::Type::object) return fail("invalid capture body");
     const Json& source = data && data->type == Json::Type::object ? *data : request;
-    Capture capture;
-    std::string error = normalize_capture(source, capture);
-    if (!error.empty()) return fail(error);
     std::string task, filename;
-    error = enqueue_capture(store, capture, profile, task, filename);
+    std::string error = capture_looks_like_manifest(source)
+        ? enqueue_manifest_capture(store, profile, source, task, filename)
+        : [&] {
+            Capture capture;
+            std::string result = normalize_capture(source, capture);
+            if (result.empty())
+                result = enqueue_capture(store, capture, profile, task, filename);
+            return result;
+        }();
     if (!error.empty()) return fail(error);
     return prefix + "\"ok\":true,\"taskId\":" + json_quote(task) +
         ",\"filename\":" + json_quote(filename) + "}";

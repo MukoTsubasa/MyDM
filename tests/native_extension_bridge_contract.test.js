@@ -44,6 +44,20 @@ test('mediaDetected includes the watcher originUrl', () => {
   assert.match(block, /originUrl: \(watched && watched\.originUrl\) \|\| details\.url/);
 });
 
+test('manifest captures route to media on both sides of the bridge', () => {
+  const bg = read('extension/background.js');
+  assert.match(bg, /function enqueueActionFor\(dto\)/);
+  assert.match(bg, /postToApp\(enqueueActionFor\(dto\), dto\)/);
+  assert.match(bg, /nativeRequest\(captureAction/);
+  const cpp = read('native/main.cpp');
+  const start = cpp.indexOf('bool capture_looks_like_manifest(');
+  const end = cpp.indexOf('int native_host()', start);
+  assert.ok(start >= 0 && end > start);
+  const dispatcher = cpp.slice(start, end);
+  assert.match(dispatcher, /capture_looks_like_manifest\(source\)\s*\n\s*\? enqueue_manifest_capture/);
+  assert.match(dispatcher, /capture_looks_like_manifest\(item\)/);
+});
+
 test('native normalizer keeps the durable URL and reduces the Referer', () => {
   const cpp = read('native/capture_parity.h');
   assert.match(cpp, /c\.url = c\.original_url\.empty\(\)/);

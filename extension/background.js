@@ -858,6 +858,20 @@ function buildCapture(o) {
   return dto;
 }
 
+// A manifest cannot go through `enqueue` (native rejects it). Route it to the
+// media action instead, which keeps the same captureId and job persistence.
+function isManifestCapture(dto) {
+  if (!dto) return false;
+  if (dto.manifestBody) return true;
+  const mime = String(dto.mimeType || '').toLowerCase();
+  if (mime.includes('mpegurl') || mime.includes('dash+xml')) return true;
+  try {
+    const u = new URL(dto.url || dto.originalUrl || '');
+    return /\.(m3u8|mpd)\/?$/i.test(u.pathname);
+  } catch (e) { return false; }
+}
+function enqueueActionFor(dto) { return isManifestCapture(dto) ? 'media' : 'enqueue'; }
+
 function manualHeaders(referer) {
   const h = {};
   try {
@@ -1119,7 +1133,9 @@ chrome.downloads.onDeterminingFilename.addListener((download, suggest) => {
       // was persisted (job id present, not a display-only/pending prompt).
       // HTTP fallback and unobserved metadata are never used here; on timeout
       // or failure the browser download is left completely alone.
-      const ack = await nativeRequest('enqueue', Object.assign({}, dto, { action: 'enqueue' }), 6000);
+      const captureAction = enqueueActionFor(dto);
+      const ack = await nativeRequest(captureAction,
+        Object.assign({}, dto, { action: captureAction }), 6000);
       if (!provesPersistedJob(ack)) {
         recordSkip(ack && ack.error === 'native timeout' ? 'TIMEOUT' : 'NATIVE_ERROR');
         return;
@@ -1530,7 +1546,8 @@ async function bulkEnqueue(items, tabUrl, tabTitle) {
       }
     }
     if (!perResult) {
-      const per = await mapLimited(valid, 6, (dto) => postToApp('enqueue', dto));
+      const per = await mapLimited(valid, 6,
+        (dto) => postToApp(enqueueActionFor(dto), dto));
       perResult = valid.map((dto, j) => {
         const r = per[j] || {};
         return { ok: NATIVE_PREVIEW ? provesPersistedJob(r) : !!(r && r.ok),
