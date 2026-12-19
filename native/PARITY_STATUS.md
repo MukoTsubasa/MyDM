@@ -96,3 +96,41 @@ The supplied example page's **480p** source is a direct MP4 of
 - Cross-volume moves of a completed partial can still report IO.
 - Some COM contract details in the drag data object are minimal but tolerated.
 - The pre-S8 partial with no stored owner anywhere is inherently ambiguous.
+
+## 19 December 2026 — KVS-style captures (Phase 1/2)
+
+- Cross-origin download hops now retain browser-neutral headers (UA, Accept,
+  Accept-Language, Origin, Sec-Fetch-*, Upgrade-Insecure-Requests) and reduce
+  the captured Referer to its origin; credentials/session fields and Range/
+  framing headers are still dropped. The ranged branch used the same blanket
+  clear via `keep_captured_headers` and now uses the shared filter too.
+- Captured jobs persist the pre-redirect (get_file) URL; a signed final URL is
+  carried only as a `finalUrl` hint. Dedup-by-capture-id and public-only/
+  provenance gates are unchanged. No 403 mapping change was needed: 403 is
+  already `NEEDS_REFRESH` (except with peer progress, where it is SERVER_BUSY).
+- Automatic names use one shared resolver (Content-Disposition, media-named
+  original URL path, decoded `file=`/`filename=`/`name=`, page title + MIME,
+  then legacy fallbacks) with a script-extension guard for video/audio MIME.
+  User-chosen names are untouched.
+- Extension: `media`/`xmlhttprequest` are watched, partial Range is never
+  replayed, bulk enqueue prefers observed evidence, `mediaDetected` carries
+  `originUrl`, and content candidates merge by that origin.
+- Verified: zig syntax check (no new warnings), Python C++-fixture suites and
+  all Node tests. Windows-only EXE/bridge tests were not runnable (no adjacent
+  `native/out/MyDM.exe`).
+
+Streaming follow-ups:
+
+- Manifest captures (by URL suffix or body prefix) now route to the `media`
+  action on both the native dispatcher and the extension, instead of being
+  rejected by plain `enqueue`.
+- Manifest bodies are classified by prefix (HLS `#EXTM3U`, DASH `<MPD>` after
+  an optional XML declaration) regardless of URL or MIME. The body bridge
+  carries DASH bodies too; oversized/truncated bodies are still dropped whole
+  within the unchanged 128/200/256 KiB budgets.
+- Multi-Period DASH selects the longest Period (live still refuses it).
+- An optional `max_resolution` setting caps the chosen HLS variant / DASH
+  Representation height; absent/0 keeps the old highest-bandwidth behaviour.
+- Not done: separate audio/video track download and mux (3.3). `AssemblyPlan`
+  is a single byte stream with no track model, so this is a larger design
+  change than the other items and was left out deliberately.
