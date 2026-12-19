@@ -8518,7 +8518,7 @@ LinkPreview inspect_link(const std::wstring& url,
     names.original_url = utf8(url);
     names.content_type = utf8(info.mime);
     names.first_bytes.assign(sample, sample + sample_size);
-    std::wstring resolved = wide(link_parity::resolve_filename(names));
+    std::wstring resolved = wide(link_parity::resolve_download_filename(names));
     if (!resolved.empty()) info.filename = safe_download_name(resolved);
     return info;
 }
@@ -8601,7 +8601,7 @@ bool probe_preparation_metadata(App* app, const Row& row,
     names.content_type = utf8(get("content-type"));
     names.first_bytes.assign(hop.body.begin(), hop.body.end());
     out.filename = safe_download_name(
-        wide(link_parity::resolve_filename(names)));
+        wide(link_parity::resolve_download_filename(names)));
     out.last_modified = get("last-modified");
     out.ok = true;
     return true;
@@ -9631,7 +9631,9 @@ std::string json_scalar(const Json& object, const char* key) {
 }
 
 struct Capture {
-    std::wstring url, filename, headers, referer, tab_url;
+    // `url` is the durable pre-redirect URL; `final_url` is a signed-link hint
+    // kept only as metadata (never the sole persisted job URL).
+    std::wstring url, final_url, filename, headers, referer, tab_url;
     // Facts surfaced for the File Info prompt (Task 4): captured source page,
     // description (explicit payload description, else tab title), category,
     // and the reported file size.
@@ -9736,6 +9738,7 @@ std::string normalize_capture(const Json& source, Capture& out,
         return error;
     out.url = wide(captured.url);
     if (!valid_url(out.url)) return "invalid HTTP URL";
+    out.final_url = wide(captured.final_url);
     out.capture_id = captured.capture_id;
     out.method = captured.method;
     out.cookies = captured.cookies;
@@ -9759,15 +9762,21 @@ std::string normalize_capture(const Json& source, Capture& out,
         captured.request_headers, captured.referer, captured.cookies));
     if (!captured.filename.empty() && wide(captured.filename).empty())
         return "invalid file name";
-    out.filename = captured.filename.empty() ? filename_from_url(out.url) :
-        safe_download_name(wide(captured.filename));
-    if (captured.filename.empty()) {
-        std::wstring extension = mime_extension(wide(captured.mime_type));
-        if (!extension.empty()) {
-            if (out.filename == L"download.bin") out.filename = L"download" + extension;
-            else if (out.filename.find(L'.', 1) == std::wstring::npos)
-                out.filename = safe_download_name(out.filename + extension);
-        }
+    if (!captured.filename.empty()) {
+        // User-chosen names are never re-derived.
+        out.filename = safe_download_name(wide(captured.filename));
+    } else {
+        // Same precedence as Add URL / preparation: CD, original URL, file=
+        // query, page title + MIME, then the existing fallbacks.
+        link_parity::FilenameInput names;
+        names.original_url = captured.url;
+        names.final_url = captured.final_url;
+        names.content_type = captured.mime_type;
+        auto disposition = captured.response_headers.find("content-disposition");
+        if (disposition != captured.response_headers.end())
+            names.content_disposition = disposition->second;
+        out.filename = safe_download_name(wide(
+            link_parity::resolve_download_filename(names, captured.tab_title)));
     }
     std::string mime = capture_parity::lower(captured.mime_type);
     std::wstring path_part = out.url.substr(0, out.url.find_first_of(L"?#"));
@@ -9841,6 +9850,12 @@ std::string enqueue_capture(Store& store, const Capture& capture,
         row.prompt_kind = awaiting_file_info ? L"file_info" : L"";
         id = store.add_capture(row, capture.capture_id,
                                awaiting_file_info ? L"awaiting" : L"queued");
+        // A signed/final URL is only a hint: persist it as job metadata, never
+        // as the job URL (row.url above stays the durable pre-redirect URL so
+        // Resume/Refresh re-resolves a fresh link).
+        if (id && !capture.final_url.empty())
+            store.set_setting(("capture_final_url_" + std::to_string(id)).c_str(),
+                              capture.final_url);
     }
     if (!id) return "could not persist capture";
     Row saved_row = store.find(id);

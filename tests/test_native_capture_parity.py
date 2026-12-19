@@ -119,6 +119,7 @@ int main() {
         std::cout << "{\"captureId\":" << json_quote(c.capture_id)
                   << ",\"method\":" << json_quote(c.method)
                   << ",\"url\":" << json_quote(c.url)
+                   << ",\"finalUrl\":" << json_quote(c.final_url)
                   << ",\"sourceUrl\":" << json_quote(c.source_url)
                   << ",\"referer\":" << json_quote(c.referer)
                   << ",\"filename\":" << json_quote(c.filename)
@@ -206,6 +207,12 @@ class NativeCaptureParityTests(unittest.TestCase):
             for key in ("captureId", "method", "url", "sourceUrl", "referer",
                         "filename", "mimeType", "tabTitle", "resourceType",
                         "manifestBody", "fileSize", "status", "observed", "manual"):
+                # Native keeps the durable pre-redirect URL as the job URL;
+                # the Python reference still prefers finalUrl there.
+                fields = item.get("data", item)
+                if key == "url" and ("original_url" in fields or "originalUrl" in fields):
+                    self.assertEqual(got["url"], "https://example.org/old")
+                    continue
                 self.assertEqual(got[key], canonical[key], key)
             self.assertEqual(
                 got["requestHeaders"],
@@ -223,6 +230,32 @@ class NativeCaptureParityTests(unittest.TestCase):
         self.assertNotIn("topsecret", json.dumps(reply["requestHeaders"]))
         self.assertNotIn("cookies", reply)
         self.assertEqual(reply["captureId"], "retry-1")
+
+
+    def test_job_url_is_durable_origin_and_final_url_is_only_a_hint(self):
+        reply, = self.call_fixture({
+            "captureId": "kvs-1",
+            "url": "https://vcdn1.site.test/remote_control.php?time=1&file=4687.mp4",
+            "originalUrl": "https://www.site.test/get_file/1/hash/4687/4687.mp4/",
+            "finalUrl": "https://vcdn1.site.test/remote_control.php?time=1&file=4687.mp4",
+            "tabUrl": "https://www.site.test/watch/4687",
+        })
+        self.assertEqual(reply["url"],
+                         "https://www.site.test/get_file/1/hash/4687/4687.mp4/")
+        self.assertEqual(reply["finalUrl"],
+                         "https://vcdn1.site.test/remote_control.php?time=1&file=4687.mp4")
+
+    def test_capture_enqueue_persists_durable_url_and_final_as_metadata(self):
+        text = (ROOT / "native" / "main.cpp").read_text(encoding="utf-8")
+        self.assertIn("out.final_url = wide(captured.final_url);", text)
+        self.assertIn("row.url = capture.url;", text)
+        self.assertIn("capture_final_url_", text)
+        # The final URL is metadata only, never used as the stored job URL.
+        self.assertNotIn("row.url = capture.final_url", text)
+        enqueue = text[text.index("std::string enqueue_capture("):
+                       text.index("std::string native_message(")]
+        self.assertIn("find_capture(capture.capture_id, capture.url)", enqueue)
+        self.assertIn("store.add_capture(row, capture.capture_id", enqueue)
 
 
 if __name__ == "__main__":

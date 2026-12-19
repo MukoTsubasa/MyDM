@@ -67,6 +67,15 @@ bool rejects_with(const DownloadRedirectDecision& d,
 int main() {
     assert(kMaxDownloadRedirectHops == capture_parity::kMaxRedirectHops);
     assert(kMaxDownloadRedirectHops == 10);
+    // A 403 (e.g. an expired signed CDN link) is already refreshable; only a
+    // peer making progress downgrades 403/410 to SERVER_BUSY. No mapping change
+    // was needed for the cross-origin KVS case.
+    assert(classify_http(403) == HttpDisposition::needs_refresh);
+    assert(error_code(classify_http(403)) == std::string_view("NEEDS_REFRESH"));
+    assert(classify_http(403, true) == HttpDisposition::server_busy);
+    assert(classify_http(410) == HttpDisposition::needs_refresh);
+    assert(classify_http(401) == HttpDisposition::auth_required);
+    assert(classify_http(404) == HttpDisposition::fatal);
     assert(download_redirect_action_name(
                DownloadRedirectAction::follow_reprobe) ==
            std::string_view("follow_reprobe"));
@@ -365,6 +374,12 @@ class NativeDownloadRedirectTests(unittest.TestCase):
         )
         self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
         self.assertEqual(run.stdout.strip(), "ok")
+
+    def test_403_is_needs_refresh_once_per_attempt(self):
+        text = (ROOT / "native" / "main.cpp").read_text(encoding="utf-8")
+        self.assertIn("row.error_code == L\"NEEDS_REFRESH\"", text)
+        self.assertIn("refresh_expired_link(app, row, db, stop)", text)
+        self.assertIn("run_download_once(app, id, stop);", text)
 
     def test_header_is_policy_only_with_integration_notes(self):
         text = (ROOT / "native" / "http_parity.h").read_text(encoding="utf-8")

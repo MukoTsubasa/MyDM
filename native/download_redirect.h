@@ -951,6 +951,16 @@ inline FetchResult fetch_download(const DownloadFetchRequest& request) {
             continue;
         headers.emplace_back(name, value);
     }
+    // The captured Referer (full page URL) is the source for the reduced
+    // origin-only Referer sent across origins. Snapshot it before any hop
+    // rewrites the list; no captured Referer means no Referer on that hop.
+    std::wstring original_page_referer;
+    for (const auto& [name, value] : headers) {
+        if (detail::ascii_lower(name) == L"referer") {
+            original_page_referer = value;
+            break;
+        }
+    }
 
     bool reset_used = false;
     bool retry_without_used = false;
@@ -1517,7 +1527,8 @@ inline FetchResult fetch_download(const DownloadFetchRequest& request) {
                     return finish(FetchOutcome::rejected, "too_many_redirects");
                 }
                 if (!capture_parity::same_origin(current_narrow, target_narrow))
-                    headers.clear();
+                    headers = capture_parity::filter_headers_for_cross_origin_hop(
+                        headers, original_page_referer);
                 current_url = target_wide;
                 ++result.redirect_count;
                 continue;
@@ -1543,7 +1554,9 @@ inline FetchResult fetch_download(const DownloadFetchRequest& request) {
                               std::string(http_parity::download_redirect_reason_name(
                                   phase1.reason)));
             }
-            if (!phase1.keep_captured_headers) headers.clear();
+            if (!phase1.keep_captured_headers)
+                headers = capture_parity::filter_headers_for_cross_origin_hop(
+                    headers, original_page_referer);
 
             const bool any_saved = effective.has_saved_bytes || effective.start > 0;
             ReprobeResult reprobed;
@@ -1602,7 +1615,9 @@ inline FetchResult fetch_download(const DownloadFetchRequest& request) {
                               std::string(http_parity::download_redirect_reason_name(
                                   phase2.reason)));
             }
-            if (!phase2.keep_captured_headers) headers.clear();
+            if (!phase2.keep_captured_headers)
+                headers = capture_parity::filter_headers_for_cross_origin_hop(
+                    headers, original_page_referer);
 
             if (phase2.restart_from_zero) {
                 result.redirect_reason = phase2.reason;

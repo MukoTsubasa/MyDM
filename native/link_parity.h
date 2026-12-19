@@ -517,6 +517,115 @@ inline std::string resolve_filename(const FilenameInput& input) {
     return safe_filename(name);
 }
 
+// ---- Shared download-name resolution (captures / Add URL / preparation) ---
+// Older `resolve_filename` above is the Python-reference pipeline and is kept
+// intact. Downloads use `resolve_download_filename` so all three paths agree.
+
+inline bool has_media_extension(std::string_view name) {
+    static const std::string_view media[] = {
+        ".mp4", ".m4v", ".webm", ".mkv", ".mov", ".avi", ".flv", ".ts",
+        ".m3u8", ".mpd", ".mp3", ".m4a", ".aac", ".ogg", ".flac", ".wav",
+        ".wma", ".3gp", ".mpeg", ".mpg"};
+    std::string lower = detail::lowercase(std::string(name));
+    for (std::string_view ext : media)
+        if (lower.size() >= ext.size() &&
+            lower.compare(lower.size() - ext.size(), ext.size(), ext) == 0)
+            return true;
+    return false;
+}
+
+inline bool has_script_extension(std::string_view name) {
+    static const std::string_view scripts[] = {
+        ".php", ".asp", ".aspx", ".jsp", ".cgi", ".cfm"};
+    std::string lower = detail::lowercase(std::string(name));
+    for (std::string_view ext : scripts)
+        if (lower.size() >= ext.size() &&
+            lower.compare(lower.size() - ext.size(), ext.size(), ext) == 0)
+            return true;
+    return false;
+}
+
+// KVS signed links end in remote_control.php?...&file=/storage/.../4687.mp4.
+// A server-side script extension must never win over a media MIME type.
+inline std::string replace_script_extension(std::string name,
+                                            std::string_view content_type) {
+    if (!has_script_extension(name)) return name;
+    std::string mime = detail::lowercase(detail::trim(
+        content_type.substr(0, content_type.find(';'))));
+    if (!detail::starts(mime, "video/") && !detail::starts(mime, "audio/"))
+        return name;
+    std::string ext = mime_extension(mime);
+    if (ext.empty()) ext = ".bin";
+    size_t dot = name.find_last_of('.');
+    return name.substr(0, dot) + ext;
+}
+
+// A basename from file=/filename=/name= in the query, URL-decoded first so an
+// encoded path (%2Fstorage%2F...%2F4687.mp4) still yields just 4687.mp4.
+inline std::string query_param_filename(std::string_view url) {
+    size_t q = url.find('?');
+    if (q == url.npos) return {};
+    std::string_view query = url.substr(q + 1);
+    if (auto hash = query.find('#'); hash != query.npos) query = query.substr(0, hash);
+    size_t pos = 0;
+    while (pos <= query.size()) {
+        size_t end = query.find('&', pos);
+        std::string_view item = query.substr(
+            pos, end == query.npos ? query.npos : end - pos);
+        size_t eq = item.find('=');
+        if (eq != item.npos) {
+            std::string key, val;
+            if (detail::percent_decode(item.substr(0, eq), key) &&
+                detail::percent_decode(item.substr(eq + 1), val)) {
+                std::string lower_key = detail::lowercase(key);
+                if ((lower_key == "file" || lower_key == "filename" ||
+                     lower_key == "name") && !val.empty()) {
+                    size_t slash = val.find_last_of("/\\");
+                    std::string base = slash == std::string::npos
+                        ? val : val.substr(slash + 1);
+                    std::string name = safe_filename(base);
+                    if (!name.empty() && name != "download") return name;
+                }
+            }
+        }
+        if (end == query.npos) break;
+        pos = end + 1;
+    }
+    return {};
+}
+
+// Automatic-name precedence:
+//   1. Content-Disposition (filename* then filename)
+//   2. media-extension last path segment of the ORIGINAL (pre-redirect) URL
+//   3. basename of file=/filename=/name= in the query (URL-decoded)
+//   4. page/tab title + MIME extension
+//   5. existing fallbacks (final URL, magic bytes, "download")
+// An explicit `preferred` (user-chosen) name is returned unchanged.
+inline std::string resolve_download_filename(
+        const FilenameInput& input, std::string_view page_title = {}) {
+    if (!input.preferred.empty()) return safe_filename(input.preferred);
+    std::string name = content_disposition_filename(input.content_disposition);
+    if (name.empty()) {
+        std::string original = filename_from_url(input.original_url);
+        if (has_media_extension(original)) name = original;
+    }
+    if (name.empty()) name = query_param_filename(input.original_url);
+    if (name.empty()) name = query_param_filename(input.final_url);
+    if (name.empty() && !page_title.empty()) {
+        std::string title = safe_filename(page_title);
+        if (!title.empty() && title != "download")
+            name = title + mime_extension(input.content_type);
+    }
+    if (name.empty()) name = filename_from_url(input.final_url);
+    if (name.empty()) name = "download";
+    if (name.find('.', 1) == name.npos) {
+        std::string ext = mime_extension(input.content_type);
+        if (ext.empty()) ext = magic_extension(input.first_bytes);
+        name += ext;
+    }
+    return replace_script_extension(safe_filename(name), input.content_type);
+}
+
 inline std::string decode_token(std::string_view url) {
     size_t question = url.find('?');
     if (question == url.npos) return {};

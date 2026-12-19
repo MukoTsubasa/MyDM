@@ -14,6 +14,7 @@
 #include <limits>
 #include <map>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace capture_parity {
@@ -126,7 +127,8 @@ inline std::string http_url(const std::string& raw) {
 inline bool safe_header(const std::string& name) {
     static const char* names[] = {
         "accept", "accept-language", "user-agent", "referer", "origin",
-        "content-type", "x-requested-with", "x-forwarded-for", "sec-fetch-site",
+        "content-type", "content-disposition", "x-requested-with",
+        "x-forwarded-for", "sec-fetch-site",
         "sec-fetch-mode", "sec-fetch-dest", "sec-ch-ua", "sec-ch-ua-mobile",
         "sec-ch-ua-platform", "upgrade-insecure-requests", "cache-control", "pragma"
     };
@@ -200,6 +202,9 @@ inline bool numeric(const Json* j, long long& output) {
 }
 struct Capture {
     std::string capture_id, method, url, original_url, source_url, referer;
+    // `final_url` is only a hint (the short-lived signed target). `url` is the
+    // durable pre-redirect URL a job must keep so Resume/Refresh re-resolves it.
+    std::string final_url;
     std::string tab_url, tab_title, filename, mime_type, resource_type;
     std::string cookies, manifest_body;
     long long file_size = 0, status = 0;
@@ -219,8 +224,13 @@ inline bool normalize_capture(const Json& message, Capture& out, std::string& er
     const Json* nested = message.get("data");
     const Json& source = nested && nested->type == Json::Type::object ? *nested : message;
     Capture c;
-    c.url = http_url(first(source, "url", "finalUrl"));
+    // Pre-redirect URL first: a signed/final target expires, so it must never
+    // become the persisted job URL. Keep it only as a hint in `final_url`.
+    c.original_url = http_url(first(source, "originalUrl", "original_url"));
+    c.url = c.original_url.empty() ? http_url(first(source, "url", "finalUrl"))
+                                   : c.original_url;
     if (c.url.empty()) { error = "invalid url"; return false; }
+    c.final_url = http_url(first(source, "finalUrl", "url"));
     c.capture_id = clip(first(source, "captureId", "capture_id"), 128);
     if (c.capture_id.find_first_of("\r\n\0", 0, 3) != std::string::npos) {
         error = "invalid capture id"; return false;
@@ -229,7 +239,6 @@ inline bool normalize_capture(const Json& message, Capture& out, std::string& er
     if (c.method == "head") c.method = "HEAD";
     else if (c.method == "post") c.method = "POST";
     else c.method = "GET"; // live normalize_capture falls back to GET
-    c.original_url = http_url(first(source, "originalUrl", "original_url"));
     c.tab_url = http_url(first(source, "tabUrl", "page_url"));
     c.source_url = http_url(first(source, "sourceUrl", "source_url"));
     if (c.source_url.empty()) c.source_url = c.original_url;
@@ -780,6 +789,99 @@ inline bool same_origin(const std::string& a, const std::string& b) {
     Url ua, ub;
     return parse_url(a, ua) && parse_url(b, ub) && ua.https == ub.https &&
            ua.host == ub.host && ua.port == ub.port;
+}
+
+// ---- Cross-origin replay filter (download redirect hops) -------------------
+// A captured download can hop from the page host to a signed CDN host. The
+// whole captured header list must NOT be dropped there: a browser-neutral
+// Accept/User-Agent/Sec-Fetch set and a reduced Referer are exactly what a
+// hotlink-protected CDN needs. Credentials and session-bearing fields never
+// cross an origin. This is pure policy -- no sockets, no DNS, no WinHTTP.
+namespace cross_origin_detail {
+inline std::string narrow_ascii(const std::wstring& s) {
+    std::string out;
+    out.reserve(s.size());
+    for (wchar_t c : s) out.push_back(c >= 0 && c <= 0x7f ? char(c) : '?');
+    return out;
+}
+inline std::wstring wide_ascii(const std::string& s) {
+    return std::wstring(s.begin(), s.end());
+}
+inline std::string origin_only(const std::string& url) {
+    Url u;
+    if (!parse_url(url, u)) return "";
+    std::string out = std::string(u.https ? "https://" : "http://") + u.host;
+    if (u.port != (u.https ? 443u : 80u)) out += ":" + std::to_string(u.port);
+    out += "/";
+    return out;
+}
+inline bool replayable_across_origin(const std::string& key) {
+    // Credentials / session state and proxy auth never leave their origin.
+    if (key.find("auth") != std::string::npos ||
+        key.find("token") != std::string::npos ||
+        key.find("session") != std::string::npos ||
+        key.find("csrf") != std::string::npos ||
+        key.find("cookie") != std::string::npos ||
+        key.find("proxy-") != std::string::npos)
+        return false;
+    // Framing, transport-generated and captured range fields (existing rules).
+    if (key == "range" || key == "if-range" || key == "host" ||
+        key == "content-length" || key == "transfer-encoding" ||
+        key == "connection" || key == "proxy-authorization" ||
+        key == "expect" || key == "te" || key == "trailer" ||
+        key == "keep-alive" || key == "upgrade" ||
+        key == "accept-encoding")
+        return false;
+    // Allow-list: browser-neutral fields the target may legitimately inspect.
+    return key == "user-agent" || key == "accept" || key == "accept-language" ||
+           key == "origin" || key == "upgrade-insecure-requests" ||
+           key.compare(0, 10, "sec-fetch-") == 0;
+}
+} // namespace cross_origin_detail
+
+// `original_page_origin` is the originally captured Referer (a full URL or an
+// already-reduced origin). Its ORIGIN ONLY is emitted as the new Referer, and
+// only when a Referer was captured at all -- never the full path/query, never
+// invented from the page URL when no Referer was present.
+inline std::vector<std::pair<std::string, std::string>>
+filter_headers_for_cross_origin_hop(
+        const std::vector<std::pair<std::string, std::string>>& headers,
+        const std::string& original_page_origin) {
+    const std::string referer_origin =
+        cross_origin_detail::origin_only(original_page_origin);
+    bool had_referer = false;
+    std::vector<std::pair<std::string, std::string>> out;
+    for (const auto& [name, text] : headers) {
+        const std::string key = lower(trim(name));
+        if (key == "referer") { had_referer = true; continue; }
+        if (!cross_origin_detail::replayable_across_origin(key)) continue;
+        if (text.find_first_of("\r\n") != std::string::npos ||
+            text.find('\0') != std::string::npos)
+            continue;
+        out.emplace_back(name, text);
+    }
+    if (had_referer && !referer_origin.empty())
+        out.emplace_back("Referer", referer_origin);
+    return out;
+}
+
+inline std::vector<std::pair<std::wstring, std::wstring>>
+filter_headers_for_cross_origin_hop(
+        const std::vector<std::pair<std::wstring, std::wstring>>& headers,
+        const std::wstring& original_page_origin) {
+    std::vector<std::pair<std::string, std::string>> narrow;
+    narrow.reserve(headers.size());
+    for (const auto& [name, value] : headers)
+        narrow.emplace_back(cross_origin_detail::narrow_ascii(name),
+                            cross_origin_detail::narrow_ascii(value));
+    auto filtered = filter_headers_for_cross_origin_hop(
+        narrow, cross_origin_detail::narrow_ascii(original_page_origin));
+    std::vector<std::pair<std::wstring, std::wstring>> out;
+    out.reserve(filtered.size());
+    for (const auto& [name, value] : filtered)
+        out.emplace_back(cross_origin_detail::wide_ascii(name),
+                         cross_origin_detail::wide_ascii(value));
+    return out;
 }
 // Captured headers are never inherited across origins, and credentials are
 // never inherited at all: Authorization/Cookie (and proxy credentials) are
