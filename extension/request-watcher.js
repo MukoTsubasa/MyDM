@@ -13,12 +13,18 @@ const RequestWatcher = (() => {
 
   const TTL_MS = 60000;
   const CAP = 200;
-  const DOWNLOAD_TYPES = new Set(['main_frame', 'sub_frame', 'other', 'object']);
+  // Media elements and XHR/fetch-delivered media are real downloads too.
+  // CAP/TTL below stay unchanged (bounded in-memory evidence only).
+  const DOWNLOAD_TYPES = new Set([
+    'main_frame', 'sub_frame', 'other', 'object', 'media', 'xmlhttprequest'
+  ]);
 
   // Only generic, non-credential headers are forwarded to the desktop app.
+  // Range is deliberately absent: a captured partial Range (bytes=N-) must
+  // never be replayed -- the native transfer generates its own range.
   const SAFE_REQUEST = new Set([
     'accept', 'accept-language', 'accept-encoding', 'content-type',
-    'user-agent', 'referer', 'origin', 'x-requested-with', 'range',
+    'user-agent', 'referer', 'origin', 'x-requested-with',
     'if-modified-since', 'if-none-match', 'cache-control', 'pragma',
     'upgrade-insecure-requests', 'sec-fetch-site', 'sec-fetch-mode',
     'sec-fetch-dest', 'sec-fetch-user'

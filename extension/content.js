@@ -20,6 +20,7 @@
   const CANDIDATE_CAP = 200;
 
   const candidates = new Map();          // url -> {url, title, mime, element, segment}
+  const originKeys = new Map();          // originUrl -> candidate key (one entry per video)
   const buttons = new Map();             // element -> button DOM node
   const SIZE_KINDS = ['EXACT', 'AVERAGE', 'PEAK', 'UNKNOWN'];
   const sizeInfo = new Map();            // url -> {size: positive bytes, kind: SIZE_KINDS}
@@ -128,7 +129,16 @@
     return isManifestUrl(candidate.url) || isManifestMime(candidate.mime);
   }
 
-  function addCandidate(rawUrl, title, mime, element) {
+  // A candidate is keyed by its durable URL; an observed final URL is only an
+  // alias so the same video is never listed twice.
+  function candidateKeyFor(url) {
+    if (!url) return '';
+    if (candidates.has(url)) return url;
+    const alias = originKeys.get(url);
+    return alias && candidates.has(alias) ? alias : '';
+  }
+
+  function addCandidate(rawUrl, title, mime, element, originUrl) {
     if (!detectEnabled) return;
     try {
       if (!rawUrl || /^(blob:|data:|about:|javascript:)/i.test(rawUrl)) return;
@@ -137,8 +147,17 @@
       if (!looksLikeMedia(u.href) &&
           !(mime && (/^(video|audio)\//.test(mime) || isManifestMime(mime)))) return;
       const key = u.href;
-      const existing = candidates.get(key);
+      // When the watcher supplies an origin, that pre-redirect URL is the
+      // durable key; the observed final URL is only a hint/alias.
+      const durableKey = originUrl || key;
+      const existingKey = candidateKeyFor(key) || candidateKeyFor(durableKey);
+      const existing = existingKey ? candidates.get(existingKey) : null;
       if (existing) {
+        if (originUrl) originKeys.set(originUrl, existingKey);
+        if (key !== existingKey) {
+          originKeys.set(key, existingKey);
+          existing.finalUrl = key; // signed target is a hint, not the row
+        }
         if (element && !existing.element) existing.element = element;
         // A later observation may carry the real playlist MIME for an
         // extensionless URL first guessed as direct media; upgrade the
@@ -148,16 +167,21 @@
         }
         return;
       }
-      candidates.set(key, {
-        url: key,
+      candidates.set(durableKey, {
+        url: durableKey,
+        originUrl: originUrl || durableKey,
+        finalUrl: originUrl && originUrl !== key ? key : '',
         title: title || docTitle(),
-        mime: mime || guessMime(key),
+        mime: mime || guessMime(durableKey),
         element: element || null,
-        segment: isSegmentUrl(key)
+        segment: isSegmentUrl(durableKey)
       });
+      if (key !== durableKey) originKeys.set(key, durableKey);
       if (candidates.size > CANDIDATE_CAP) {
         const oldest = candidates.keys().next().value;
         candidates.delete(oldest);
+        for (const [alias, target] of originKeys)
+          if (target === oldest) originKeys.delete(alias);
       }
       scheduleRender();
     } catch (e) { /* invalid URL */ }
@@ -841,7 +865,8 @@
           if (!detectEnabled) return;
           streamActive = true;
           addCandidate(message.url, message.title || docTitle(),
-                       message.contentType || guessMime(message.url), findPlayerElement());
+                       message.contentType || guessMime(message.url),
+                       findPlayerElement(), message.originUrl || message.url);
           scheduleRender();
         }
       });

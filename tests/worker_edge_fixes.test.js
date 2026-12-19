@@ -33,6 +33,7 @@ assert.ok(BG_PACKAGED.includes("const HOST_NAME = 'com.mydm.host';"),
 assert.ok(!BG_PACKAGED.includes('com.mydm.preview.host'),
   'packaged worker must not retain the preview host');
 const RW = fs.readFileSync(path.join(EXT, 'request-watcher.js'), 'utf8');
+const CONTENT = fs.readFileSync(path.join(EXT, 'content.js'), 'utf8');
 
 function event() {
   const listeners = [];
@@ -871,4 +872,140 @@ test('automatic capture honours wildcard blocked_urls and leaves the download al
   assert.equal(enqueues(env).length, 0);
   assert.equal(env.state.cancels.length, 0);
   assert.equal((env.stored.recentSkips || []).slice(-1)[0].reason, 'BLOCKED');
+});
+
+function observeChain(env, requestId, originUrl, finalUrl, type, headers, contentType) {
+  env.web.onSendHeaders.fire({ requestId, url: originUrl, method: 'GET', type,
+    tabId: 7, frameId: 0, requestHeaders: headers || [] });
+  env.web.onHeadersReceived.fire({ requestId, url: originUrl, method: 'GET', type,
+    tabId: 7, frameId: 0, statusCode: 302, responseHeaders: [] });
+  env.web.onSendHeaders.fire({ requestId, url: finalUrl, method: 'GET', type,
+    tabId: 7, frameId: 0, requestHeaders: headers || [] });
+  env.web.onHeadersReceived.fire({ requestId, url: finalUrl, method: 'GET', type,
+    tabId: 7, frameId: 0, statusCode: 200,
+    responseHeaders: [{ name: 'Content-Type', value: contentType || 'video/mp4' }] });
+}
+
+test('media and xmlhttprequest requests are observed; partial Range is never replayed', async () => {
+  const env = makeEnv();
+  await env.tick();
+  const watcher = vm.runInContext('RequestWatcher', env.context);
+  for (const type of ['media', 'xmlhttprequest']) {
+    const url = 'https://site.test/' + type + '/4687.mp4';
+    observeChain(env, 'w-' + type, url, url, type, [
+      { name: 'Range', value: 'bytes=5000000-' },
+      { name: 'User-Agent', value: 'Browser/1' },
+      { name: 'Referer', value: 'https://site.test/watch/4687' }
+    ]);
+    const rec = watcher.find(url);
+    assert.ok(rec, type + ' must be recorded by the watcher');
+    assert.equal(rec.requestHeaders.Range, undefined,
+      'a captured partial Range must never be replayed');
+    assert.equal(rec.requestHeaders['User-Agent'], 'Browser/1');
+    assert.equal(rec.requestHeaders.Referer, 'https://site.test/watch/4687');
+  }
+});
+
+test('observed DTO path strips Range before enqueue', async () => {
+  const env = makeEnv();
+  await env.tick();
+  const url = 'https://site.test/file.bin';
+  env.web.onSendHeaders.fire({ requestId: 'r-range', url, method: 'GET',
+    type: 'main_frame', tabId: 7, frameId: 0,
+    requestHeaders: [{ name: 'Range', value: 'bytes=5000000-' },
+                     { name: 'If-Range', value: '"v1"' },
+                     { name: 'User-Agent', value: 'Browser/1' }] });
+  env.web.onHeadersReceived.fire({ requestId: 'r-range', url, method: 'GET',
+    type: 'main_frame', tabId: 7, frameId: 0, statusCode: 200, responseHeaders: [] });
+  env.fireDownload({ url, finalUrl: url });
+  await env.tick(100);
+  const dto = enqueues(env)[0];
+  assert.ok(dto, 'observed capture must be enqueued');
+  assert.equal(dto.requestHeaders.Range, undefined);
+  assert.equal(dto.requestHeaders['If-Range'], undefined);
+  assert.equal(dto.requestHeaders['User-Agent'], 'Browser/1');
+});
+
+test('bulkEnqueue uses observed evidence and keeps the original URL durable', async () => {
+  const env = makeEnv();
+  await env.tick();
+  const originUrl = 'https://site.test/get_file/1/hash/4687/4687.mp4/';
+  const finalUrl = 'https://cdn.site.test/remote_control.php?time=1&file=4687.mp4';
+  observeChain(env, 'bulk-kvs', originUrl, finalUrl, 'media', [
+    { name: 'User-Agent', value: 'Browser/1' },
+    { name: 'Referer', value: 'https://site.test/watch/4687' },
+    { name: 'Cookie', value: 'session=abc' }
+  ]);
+  const result = await env.context.bulkEnqueue(
+    [{ url: originUrl, filename: '4687.mp4', fileSize: 1234 }],
+    'https://site.test/watch/4687', 'Watch 4687');
+  assert.equal(result.count, 1);
+  const dto = enqueues(env)[0];
+  assert.ok(dto);
+  assert.equal(dto.url, originUrl, 'durable get_file URL stays the job URL');
+  assert.equal(dto.finalUrl, finalUrl, 'signed URL is only a hint');
+  assert.equal(dto.observed, true);
+  assert.equal(dto.manual, false);
+  assert.equal(dto.cookies, 'session=abc');
+  assert.equal(dto.requestHeaders['User-Agent'], 'Browser/1');
+  assert.equal(dto.requestHeaders.Referer, 'https://site.test/watch/4687');
+});
+
+test('mediaDetected forwards the watcher originUrl', async () => {
+  const env = makeEnv();
+  await env.tick();
+  const sent = [];
+  env.chrome.tabs.sendMessage = async (tabId, msg) => { sent.push({ tabId, msg }); };
+  const originUrl = 'https://site.test/get_file/1/hash/4687/master.m3u8/';
+  const finalUrl = 'https://cdn.site.test/hls/master.m3u8';
+  observeChain(env, 'detect-kvs', originUrl, finalUrl, 'media', [],
+    'application/vnd.apple.mpegurl');
+  await env.tick(50);
+  const detected = sent.filter((s) => s.msg && s.msg.type === 'mediaDetected');
+  assert.ok(detected.length > 0, 'a media response must notify content.js');
+  assert.equal(detected[0].msg.url, finalUrl);
+  assert.equal(detected[0].msg.originUrl, originUrl);
+});
+
+test('content candidates merge by originUrl into one video entry', () => {
+  const start = CONTENT.indexOf('  // A candidate is keyed by its durable URL');
+  const end = CONTENT.indexOf('  /* IDM-style floating button', start);
+  assert.ok(start >= 0 && end > start, 'candidate helpers must be locatable');
+  const helpers = CONTENT.slice(start, end);
+  const makeCandidates = () => {
+    const ctx = vm.createContext({
+      URL,
+      location: { href: 'https://site.test/watch/4687' },
+      detectEnabled: true,
+      CANDIDATE_CAP: 200,
+      candidates: new Map(),
+      originKeys: new Map(),
+      scheduleRender() {},
+      looksLikeMedia: (u) => /\.(mp4|m3u8)(\/|\?|#|$)/i.test(u),
+      isManifestMime: (m) => /mpegurl|dash\+xml/i.test(String(m || '')),
+      guessMime: () => '',
+      isSegmentUrl: () => false,
+      docTitle: () => 'Page'
+    });
+    vm.runInContext(helpers, ctx, { filename: 'content-candidates.js' });
+    return ctx;
+  };
+  const originUrl = 'https://site.test/get_file/1/hash/4687/4687.mp4/';
+  const finalUrl = 'https://cdn.site.test/remote_control.php?file=4687.mp4';
+
+  // Observed final URL arrives first with its origin alias.
+  let ctx = makeCandidates();
+  ctx.addCandidate(finalUrl, 'Page', 'video/mp4', null, originUrl);
+  ctx.addCandidate(originUrl, 'Page', 'video/mp4', null, originUrl);
+  assert.equal(ctx.candidates.size, 1, 'one entry per video');
+  assert.deepEqual([...ctx.candidates.keys()], [originUrl]);
+  assert.equal(ctx.candidates.get(originUrl).finalUrl, finalUrl);
+
+  // DOM get_file URL arrives first, then the observed final URL.
+  ctx = makeCandidates();
+  ctx.addCandidate(originUrl, 'Page', 'video/mp4', null, originUrl);
+  ctx.addCandidate(finalUrl, 'Page', 'video/mp4', null, originUrl);
+  assert.equal(ctx.candidates.size, 1, 'one entry per video');
+  assert.deepEqual([...ctx.candidates.keys()], [originUrl]);
+  assert.equal(ctx.candidates.get(originUrl).finalUrl, finalUrl);
 });

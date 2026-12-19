@@ -817,6 +817,14 @@ function guessExtension(url, mime) {
 }
 
 function buildCapture(o) {
+  // Never replay a captured partial Range (bytes=N-); the native transfer
+  // generates its own ranges. Guard here as well as in the watcher/native.
+  const requestHeaders = {};
+  for (const key of Object.keys(o.requestHeaders || {})) {
+    const lower = key.toLowerCase();
+    if (lower === 'range' || lower === 'if-range') continue;
+    requestHeaders[key] = o.requestHeaders[key];
+  }
   const dto = {
     captureId: o.captureId || newCaptureId(),
     method: String(o.method || 'GET').toUpperCase(),
@@ -830,7 +838,7 @@ function buildCapture(o) {
     mimeType: o.mimeType || '',
     status: (typeof o.status === 'number') ? o.status : undefined,
     resourceType: o.resourceType || '',
-    requestHeaders: o.requestHeaders || {},
+    requestHeaders: requestHeaders,
     responseHeaders: o.responseHeaders || {},
     cookies: o.cookies || undefined,
     observed: !!o.observed,
@@ -841,6 +849,7 @@ function buildCapture(o) {
     dto.fileSize = sized;
     dto.sizeKind = exactKind(o.sizeKind);
   }
+  if (o.finalUrl) dto.finalUrl = o.finalUrl; // signed-link hint, never the job URL
   if (o.manifestBody) dto.manifestBody = o.manifestBody;
   if (o.frameUrl) dto.frameUrl = o.frameUrl;
   if (typeof o.frameId === 'number') dto.frameId = o.frameId;
@@ -1228,10 +1237,13 @@ try {
         if (!pair) return;
         if (!viableMedia(details.url, contentType)) return;
         if (seenMedia(details.tabId, details.url)) return;
+        const watched = typeof RequestWatcher.find === 'function'
+          ? RequestWatcher.find(details.url) : null;
         // No response body is ever forwarded to the content script.
         await chrome.tabs.sendMessage(details.tabId, {
           type: 'mediaDetected',
           url: details.url,
+          originUrl: (watched && watched.originUrl) || details.url,
           contentType,
           manifestUrl: pair.manifestUrl,
           segmentCount: pair.segments.size,
@@ -1419,6 +1431,41 @@ async function bulkEnqueue(items, tabUrl, tabTitle) {
     if (!u) return { dto: null, reason: 'unsupported URL' };
     if (hasNonPublicLiteralHost(u)) return { dto: null, reason: 'blocked non-public host' };
     if (isBlocked(u.href, pol)) return { dto: null, reason: 'blocked site' };
+    // Prefer real observed evidence over fabricated manual headers. The DOM
+    // (get_file) URL stays the durable job URL; the signed final URL is only a
+    // hint. No probing fetch here -- it could consume a one-time token.
+    const observed = typeof RequestWatcher.find === 'function'
+      ? RequestWatcher.find(u.href) : null;
+    if (observed) {
+      const hdrs = observed.requestHeaders || {};
+      const referer = (hdrs.Referer || hdrs.referer || '') || tabUrl || '';
+      return {
+        dto: buildCapture({
+          method: observed.method || 'GET',
+          url: u.href,
+          finalUrl: observed.url || '',
+          originalUrl: u.href,
+          sourceUrl: tabUrl || observed.initiator || observed.frameUrl || u.href,
+          referer: referer,
+          tabUrl: tabUrl || '',
+          tabTitle: tabTitle || '',
+          filename: item.filename || cleanFileName(item.title || '') ||
+            u.pathname.split('/').pop() || '',
+          mimeType: item.mimeType || observed.responseHeaders &&
+            (observed.responseHeaders['content-type'] ||
+             observed.responseHeaders['Content-Type']) || '',
+          fileSize: item.fileSize,
+          sizeKind: item.sizeKind,
+          status: observed.status,
+          resourceType: observed.resourceType,
+          requestHeaders: hdrs,
+          cookies: observed.cookies,
+          observed: true,
+          manual: false
+        }),
+        reason: ''
+      };
+    }
     return {
       dto: buildCapture({
         method: 'GET',
