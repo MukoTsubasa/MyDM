@@ -9897,7 +9897,11 @@ std::string enqueue_manifest_capture(Store& store, const std::wstring& profile,
     if (!ends_with_ci(capture.filename, L".m3u8") &&
         !ends_with_ci(capture.filename, L".mpd")) {
         std::wstring path = capture.url.substr(0, capture.url.find_first_of(L"?#"));
-        capture.filename += ends_with_ci(path, L".mpd") ? L".mpd" : L".m3u8";
+        // The sniffed body is authoritative over the URL suffix.
+        bool dash = capture_parity::manifest_body_kind(
+                        source.string("manifestBody")) ==
+                    capture_parity::ManifestBodyKind::dash;
+        capture.filename += (dash || ends_with_ci(path, L".mpd")) ? L".mpd" : L".m3u8";
     }
     return enqueue_capture(store, capture, profile, task, filename);
 }

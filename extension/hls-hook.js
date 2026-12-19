@@ -40,13 +40,29 @@
   function jsonUtf8ByteLength(value) {
     try { return utf8ByteLength(JSON.stringify(value)); } catch (e) { return Infinity; }
   }
-  const pathHasM3u8 = (url) => {
+  const pathHasManifest = (url) => {
     try {
       const u = new URL(url, location.href);
-      return /\.m3u8(?:\/)?(?:[?#]|$)/i.test(u.pathname);
+      return /\.(?:m3u8|mpd)(?:\/)?(?:[?#]|$)/i.test(u.pathname);
     } catch (e) { return false; }
   };
-  const isMpegUrl = (ct) => /mpegurl/i.test(String(ct || ''));
+  const isManifestType = (ct) => /mpegurl|dash\+xml/i.test(String(ct || ''));
+
+  // Classify by BODY prefix, regardless of URL extension or Content-Type.
+  // HLS starts with #EXTM3U; DASH is XML whose root is <MPD (an optional XML
+  // declaration and leading whitespace/BOM are skipped).
+  function manifestKind(body) {
+    const text = String(body || '').replace(/^\uFEFF/, '').trimStart();
+    if (text.startsWith('#EXTM3U')) return 'hls';
+    let rest = text;
+    if (rest.startsWith('<?xml')) {
+      const close = rest.indexOf('?>');
+      if (close < 0) return '';
+      rest = rest.slice(close + 2).trimStart();
+    }
+    if (rest.startsWith('<MPD')) return 'dash';
+    return '';
+  }
 
   function relay(rawUrl, body) {
     try {
@@ -57,11 +73,12 @@
       // never leave this hook (escape-heavy text inflates several-fold).
       if (jsonUtf8ByteLength(body) >= MAX_BYTES) return;
       const text = body;
-      if (!text.startsWith('#EXTM3U')) return;
+      const kind = manifestKind(text);
+      if (!kind) return;
       let absolute = '';
       try { absolute = new URL(rawUrl, location.href).href; } catch (e) { absolute = String(rawUrl); }
       window.dispatchEvent(new CustomEvent(EVENT, {
-        detail: JSON.stringify({ url: absolute, body: text })
+        detail: JSON.stringify({ url: absolute, body: text, kind })
       }));
     } catch (e) { /* never break the page */ }
   }
@@ -118,7 +135,7 @@
               if (!response || !response.ok) return;
               const ct = response.headers && response.headers.get ?
                 response.headers.get('content-type') : '';
-              if (!pathHasM3u8(raw) && !isMpegUrl(ct)) return;
+              if (!pathHasManifest(raw) && !isManifestType(ct)) return;
               // Reading a clone keeps the player's own response untouched.
               const clone = response.clone ? response.clone() : null;
               if (!clone) return;
@@ -161,7 +178,7 @@
                   ct = self.getResponseHeader('Content-Type') || '';
                 }
               } catch (e) { /* opaque response */ }
-              if (!pathHasM3u8(raw) && !isMpegUrl(ct)) return;
+              if (!pathHasManifest(raw) && !isManifestType(ct)) return;
               let text = '';
               try { text = String(self.responseText || ''); } catch (e) { return; }
               relay(raw, text);

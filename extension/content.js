@@ -873,8 +873,8 @@
     }
   } catch (e) { /* ignore */ }
 
-  // MAIN-world HLS hook -> isolated world -> background. detail is a JSON
-  // string; only small #EXTM3U bodies are relayed, and never logged here.
+  // MAIN-world manifest hook -> isolated world -> background. detail is a JSON
+  // string; only small #EXTM3U/<MPD bodies are relayed, and never logged here.
   try {
     window.addEventListener('mydm-hls-body', (event) => {
       try {

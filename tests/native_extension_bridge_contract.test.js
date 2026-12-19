@@ -58,6 +58,18 @@ test('manifest captures route to media on both sides of the bridge', () => {
   assert.match(dispatcher, /capture_looks_like_manifest\(item\)/);
 });
 
+test('manifest bodies are sniffed by prefix on both sides', () => {
+  const cpp = read('native/capture_parity.h');
+  assert.match(cpp, /enum class ManifestBodyKind \{ none, hls, dash \}/);
+  assert.match(cpp, /body\.compare\(start, 4, "<MPD"\) == 0/);
+  const hook = read('extension/hls-hook.js');
+  assert.match(hook, /rest\.startsWith\('<MPD'\)/);
+  assert.match(hook, /isManifestType/);
+  const bg = read('extension/background.js');
+  assert.match(bg, /function manifestKind\(body\)/);
+  assert.match(bg, /mimeType: manifestKind\(stored\.body\) === 'dash'/);
+});
+
 test('native normalizer keeps the durable URL and reduces the Referer', () => {
   const cpp = read('native/capture_parity.h');
   assert.match(cpp, /c\.url = c\.original_url\.empty\(\)/);

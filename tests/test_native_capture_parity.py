@@ -88,6 +88,12 @@ int main() {
     assert(probe_response_size(302, "bytes 0-0/2048", "2048") == 0);
     assert(probe_response_size(200, "", "999999999999999999999999") == 0);
     assert(probe_request_headers().find("bytes=0-0") != std::string::npos);
+    // Manifest bodies are classified by prefix, independent of URL/MIME.
+    assert(manifest_body_kind("#EXTM3U\n#EXTINF:4,") == ManifestBodyKind::hls);
+    assert(manifest_body_kind("<?xml version=\"1.0\"?>\n<MPD>") == ManifestBodyKind::dash);
+    assert(manifest_body_kind("  \xEF\xBB\xBF<MPD xmlns=\"x\">") == ManifestBodyKind::dash);
+    assert(manifest_body_kind("<html><body>") == ManifestBodyKind::none);
+    assert(manifest_body_kind("") == ManifestBodyKind::none);
     assert(probe_request_headers().find("Cookie") == std::string::npos);
     assert(probe_request_headers().find("Referer") == std::string::npos);
     assert(capture_ack("7", "42", "a.mp4") ==

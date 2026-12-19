@@ -1295,12 +1295,27 @@ function bodySignature(text) {
 // text inflates several-fold in JSON, so character counts are unsafe)
 // and REJECT oversized input outright: a truncated playlist is a
 // partial manifest and must never be relayed.
+// Same body-prefix classification as hls-hook.js: HLS (#EXTM3U) or DASH
+// (<MPD>, optionally after an XML declaration), independent of URL/MIME.
+function manifestKind(body) {
+  const text = String(body || '').replace(/^\uFEFF/, '').trimStart();
+  if (text.startsWith('#EXTM3U')) return 'hls';
+  let rest = text;
+  if (rest.startsWith('<?xml')) {
+    const close = rest.indexOf('?>');
+    if (close < 0) return '';
+    rest = rest.slice(close + 2).trimStart();
+  }
+  if (rest.startsWith('<MPD')) return 'dash';
+  return '';
+}
+
 function storeHlsBody(tabId, url, body) {
   const u = parseUrl(url);
   if (!u || typeof body !== 'string') return;
   if (jsonUtf8ByteLength(body) >= HLS_BODY_JSON_BUDGET_BYTES) return;
   const text = body;
-  if (!text.startsWith('#EXTM3U')) return;
+  if (!manifestKind(text)) return;
   const now = Date.now();
   for (const [key, value] of hlsBodies) {
     if (now - value.time > HLS_TTL || hlsBodies.size >= HLS_CAP) hlsBodies.delete(key);
@@ -1336,7 +1351,9 @@ async function tryPairHls(tabId, url) {
     tabUrl: ctx.tabUrl,
     tabTitle: ctx.tabTitle,
     filename: '',
-    mimeType: 'application/vnd.apple.mpegurl',
+    // The sniffed body decides the manifest type, not the URL.
+    mimeType: manifestKind(stored.body) === 'dash'
+      ? 'application/dash+xml' : 'application/vnd.apple.mpegurl',
     // No fileSize: observed.size here is the playlist response's own byte
     // count, not a complete media payload, and manifests never carry one.
     status: observed.status,

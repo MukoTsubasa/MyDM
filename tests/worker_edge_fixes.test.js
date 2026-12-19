@@ -684,6 +684,41 @@ test('HLS bridge rejects oversized playlists and keeps native frames under the l
   }
 });
 
+test('DASH bodies are sniffed by <MPD prefix regardless of URL or MIME', async () => {
+  const env = makeEnv();
+  await env.tick();
+  // Plain .php URL: only the body prefix identifies this as a manifest.
+  const url = 'https://site.test/stream.php?id=1';
+  env.observeGet({ url });
+  const mpd = '<?xml version="1.0"?>\n<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" ' +
+    'type="static"><Period><AdaptationSet mimeType="video/mp4">' +
+    '<Representation id="v" bandwidth="1000"><BaseURL>v.mp4</BaseURL>' +
+    '</Representation></AdaptationSet></Period></MPD>';
+  await env.fireMessage({ type: 'hlsBody', tabId: 7, url, body: mpd },
+    { tab: { id: 7 } });
+  await env.tick(120);
+  const media = env.state.nativeRequests.filter((m) => m.action === 'media');
+  assert.equal(media.length, 1, 'DASH body must reach the media action');
+  assert.equal(media[0].manifestBody, mpd);
+  assert.equal(media[0].mimeType, 'application/dash+xml');
+  assert.ok(Buffer.byteLength(JSON.stringify(media[0]), 'utf8') < 256 * 1024);
+});
+
+test('a truncated MPD body is never relayed', async () => {
+  const env = makeEnv();
+  await env.tick();
+  const url = 'https://site.test/manifest.mpd';
+  env.observeGet({ url });
+  const huge = '<MPD>' + '<Period>'.repeat(40 * 1024); // well over 128 KiB
+  assert.ok(Buffer.byteLength(JSON.stringify(huge), 'utf8') > 128 * 1024);
+  await env.fireMessage({ type: 'hlsBody', tabId: 7, url, body: huge },
+    { tab: { id: 7 } });
+  await env.tick(80);
+  assert.equal(
+    env.state.nativeRequests.filter((m) => m.action === 'media' || m.action === 'enqueue').length,
+    0, 'oversized MPD bodies are dropped whole, never truncated');
+});
+
 test('escape-heavy and multibyte HLS bodies are rejected by serialized byte budget', async () => {
   const cases = [
     { name: 'control-char escapes', filler: '\u0001'.repeat(40000) },

@@ -211,6 +211,23 @@ struct Capture {
     bool has_file_size = false, has_status = false, observed = false, manual = false;
     std::map<std::string, std::string> request_headers, response_headers;
 };
+// Sniff a manifest body by its prefix, independent of URL extension or MIME:
+// HLS starts with #EXTM3U; DASH is an XML document whose root is <MPD (an
+// optional XML declaration and leading whitespace/BOM are skipped).
+enum class ManifestBodyKind { none, hls, dash };
+inline ManifestBodyKind manifest_body_kind(const std::string& body) {
+    size_t start = body.find_first_not_of(" \t\r\n\xEF\xBB\xBF");
+    if (start == std::string::npos) return ManifestBodyKind::none;
+    if (body.compare(start, 7, "#EXTM3U") == 0) return ManifestBodyKind::hls;
+    if (body.compare(start, 5, "<?xml") == 0) {
+        size_t close = body.find("?>", start);
+        if (close == std::string::npos) return ManifestBodyKind::none;
+        start = body.find_first_not_of(" \t\r\n", close + 2);
+        if (start == std::string::npos) return ManifestBodyKind::none;
+    }
+    if (body.compare(start, 4, "<MPD") == 0) return ManifestBodyKind::dash;
+    return ManifestBodyKind::none;
+}
 inline bool truthy(const Json* j) {
     if (!j || j->type == Json::Type::null) return false;
     if (j->type == Json::Type::boolean) return j->text == "true";
@@ -261,8 +278,7 @@ inline bool normalize_capture(const Json& message, Capture& out, std::string& er
     c.observed = truthy(source.get("observed"));
     c.manual = truthy(source.get("manual"));
     c.manifest_body = clip(value(source, "manifestBody"), 262144);
-    size_t start = c.manifest_body.find_first_not_of(" \xEF\xBB\xBF");
-    if (start == std::string::npos || c.manifest_body.compare(start, 7, "#EXTM3U") != 0)
+    if (manifest_body_kind(c.manifest_body) == ManifestBodyKind::none)
         c.manifest_body.clear();
     out = std::move(c);
     return true;
