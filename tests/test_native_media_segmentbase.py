@@ -280,7 +280,7 @@ int main() {
         "</Representation></AdaptationSet></Period></MPD>", base); },
         "out of order");
 
-    // ---- Rejections: dynamic, DRM, multi-Period, A/V (still fail closed) ----
+    // ---- Rejections: dynamic, DRM, A/V (still fail closed); multi-Period selects ----
     const std::string dyn =
         "<MPD type=\"dynamic\" minimumUpdatePeriod=\"PT5S\"><Period>"
         "<AdaptationSet><Representation id=\"v\" bandwidth=\"1\">"
@@ -299,13 +299,15 @@ int main() {
         "<Initialization sourceURL=\"m.mp4\" range=\"0-99\"/>"
         "<SegmentTimeline><S d=\"10\"/></SegmentTimeline></SegmentBase>"
         "</Representation></AdaptationSet></Period></MPD>", base); }, "DRM");
-    rejects([&] { parse_dash(
+    // Multi-Period now selects the longest Period (empty second Period has
+    // no span, so the populated first Period wins) instead of refusing.
+    auto multi = parse_dash(
         "<MPD><Period><AdaptationSet><Representation id=\"v\" bandwidth=\"1\">"
         "<SegmentBase indexRange=\"100-109\">"
         "<Initialization sourceURL=\"m.mp4\" range=\"0-99\"/>"
         "<SegmentTimeline><S d=\"10\"/></SegmentTimeline></SegmentBase>"
-        "</Representation></AdaptationSet></Period><Period/></MPD>", base); },
-        "multi-Period");
+        "</Representation></AdaptationSet></Period><Period/></MPD>", base);
+    assert(multi.representation_id == "v");
     rejects([&] { parse_dash(
         "<MPD><Period><AdaptationSet><Representation id=\"v\" bandwidth=\"1\">"
         "<SegmentBase indexRange=\"100-109\">"

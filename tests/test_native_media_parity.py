@@ -208,10 +208,26 @@ int main() {
                             "<SegmentTimeline><S d=\"1\" r=\"10000\"/>"
                             "</SegmentTimeline></SegmentTemplate></Representation>"
                             "</AdaptationSet></Period></MPD>", base); }, "limit");
-    rejects([&]{ parse_dash("<MPD><Period><AdaptationSet><Representation>"
-                            "<SegmentTemplate media=\"x\" duration=\"1\"/>"
-                            "</Representation></AdaptationSet></Period><Period/></MPD>",
-                            base); }, "multi-Period");
+    // Multi-Period: the longest Period wins (a short ad Period must not).
+    auto multi = parse_dash(
+        "<MPD mediaPresentationDuration=\"PT12S\">"
+        "<Period duration=\"PT2S\"><AdaptationSet><Representation id=\"short\" "
+        "bandwidth=\"5\"><SegmentTemplate timescale=\"1\" duration=\"1\" "
+        "media=\"s-$Number$.m4s\"/></Representation></AdaptationSet></Period>"
+        "<Period duration=\"PT10S\"><AdaptationSet><Representation id=\"long\" "
+        "bandwidth=\"9\"><SegmentTemplate timescale=\"1\" duration=\"1\" "
+        "media=\"l-$Number$.m4s\"/></Representation></AdaptationSet></Period></MPD>",
+        base);
+    assert(multi.representation_id == "long" && multi.segments.size() == 10);
+    // Without durations the first Period is the deterministic fallback.
+    auto multi_no_span = parse_dash(
+        "<MPD><Period><AdaptationSet><Representation id=\"first\" "
+        "bandwidth=\"1\"><SegmentList><SegmentURL media=\"1.m4s\"/></SegmentList>"
+        "</Representation></AdaptationSet></Period>"
+        "<Period><AdaptationSet><Representation id=\"second\" "
+        "bandwidth=\"2\"><SegmentList><SegmentURL media=\"2.m4s\"/></SegmentList>"
+        "</Representation></AdaptationSet></Period></MPD>", base);
+    assert(multi_no_span.representation_id == "first");
     std::cout << "media_parity fixture checks passed\n";
 }
 '''

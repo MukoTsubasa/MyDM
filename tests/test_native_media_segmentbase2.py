@@ -341,7 +341,7 @@ int main() {
         "<SegmentTimeline><S d=\"10\"/></SegmentTimeline></SegmentBase>"
         "</Representation></AdaptationSet></Period></MPD>", base); }, "ambiguous");
 
-    // ---- Rejections: dynamic (both entry points), DRM, multi-Period ----
+    // ---- Rejections: dynamic (both entry points), DRM; multi-Period selects ----
     const std::string dyn =
         "<MPD type=\"dynamic\" minimumUpdatePeriod=\"PT5S\"><Period>"
         "<AdaptationSet><Representation id=\"v\" bandwidth=\"1\">"
@@ -362,14 +362,16 @@ int main() {
         "<Initialization sourceURL=\"init.mp4\"/>"
         "<SegmentTimeline><S d=\"10\"/></SegmentTimeline></SegmentBase>"
         "</Representation></AdaptationSet></Period></MPD>", base); }, "DRM");
-    rejects([&] { parse_dash(
+    // Multi-Period selects the longest Period; an empty trailing Period has
+    // no span, so the populated first Period wins instead of a refusal.
+    auto multi = parse_dash(
         "<MPD><Period><AdaptationSet><Representation id=\"v\" bandwidth=\"1\">"
         "<BaseURL>media.mp4</BaseURL>"
         "<SegmentBase indexRange=\"0-99\">"
         "<Initialization sourceURL=\"init.mp4\"/>"
         "<SegmentTimeline><S d=\"10\"/></SegmentTimeline></SegmentBase>"
-        "</Representation></AdaptationSet></Period><Period/></MPD>", base); },
-        "multi-Period");
+        "</Representation></AdaptationSet></Period><Period/></MPD>", base);
+    assert(multi.representation_id == "v");
 
     std::cout << "media segmentbase2 fixture checks passed\n";
 }

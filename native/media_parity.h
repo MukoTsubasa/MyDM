@@ -976,10 +976,40 @@ inline DashPlan parse_dash_impl(std::string_view text, const std::string& base,
         throw Error("unsupported MPD type for DASH live planning");
     size_t period = xml.child(root, "Period");
     if (!period) throw Error("MPD contains no Period");
-    size_t periods = 0;
-    for (size_t n : xml.nodes[root].children)
-        if (xml.nodes[n].name == "Period") ++periods;
-    if (periods != 1) throw Error("multi-Period DASH is not supported");
+    {
+        // Multi-Period MPDs (ads/prerolls around the main content) are no
+        // longer refused: the longest Period is selected. Span comes from
+        // Period@duration when present, else consecutive Period@start
+        // offsets (the last Period ends at mediaPresentationDuration).
+        std::vector<size_t> all;
+        for (size_t n : xml.nodes[root].children)
+            if (xml.nodes[n].name == "Period") all.push_back(n);
+        if (all.size() > 1 && allow_dynamic_live)
+            throw Error("multi-Period DASH is not supported for live");
+        if (all.size() > 1) {
+            auto seconds = [](const std::string& value) -> double {
+                if (value.empty()) return 0;
+                try { return detail::iso_seconds(value); }
+                catch (...) { return 0; } // unsupported subset: no span claim
+            };
+            auto span = [&](size_t index) -> double {
+                double duration = seconds(xml.get(all[index], "duration"));
+                if (duration > 0) return duration;
+                double begin = seconds(xml.get(all[index], "start"));
+                double end = index + 1 < all.size()
+                    ? seconds(xml.get(all[index + 1], "start"))
+                    : seconds(xml.get(root, "mediaPresentationDuration"));
+                return end > begin ? end - begin : 0;
+            };
+            size_t chosen = all.front();
+            double best_span = -1;
+            for (size_t index = 0; index < all.size(); ++index) {
+                double candidate = span(index);
+                if (candidate > best_span) { best_span = candidate; chosen = all[index]; }
+            }
+            period = chosen;
+        }
+    }
     for (const auto& n : xml.nodes)
         if (n.name == "ContentProtection")
             throw Error("DRM-protected DASH is not supported");
