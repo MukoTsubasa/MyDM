@@ -16,7 +16,8 @@ importScripts('request-watcher.js');
 
 RequestWatcher.start();
 
-const HOST_NAME = 'com.mydm.host';
+const NATIVE_PREVIEW = chrome.runtime.getManifest().short_name === 'MyDM Native';
+const HOST_NAME = NATIVE_PREVIEW ? 'com.mydm.preview.host' : 'com.mydm.host';
 const DEFAULT_APP_URL = 'http://127.0.0.1:20260';
 const EXT_VERSION = (function () {
   try { return chrome.runtime.getManifest().version || '0'; } catch (e) { return '0'; }
@@ -109,9 +110,142 @@ function hostOf(site) {
   return s;
 }
 
+/* Public-literal guard for browser-originated captures. The worker must
+ * never let an automatic browser download be cancelled/replaced by a MyDM
+ * job for a loopback/private/link-local literal, nor send explicit UI,
+ * bulk, probe or stream requests to one. This is literal-only: host names
+ * are NOT resolved here (no DNS in the worker), so names resolving to—or
+ * redirecting to—private addresses still depend on native enforcement.
+ * Manual LAN downloads inside the desktop app are unaffected. */
+function ipv4Octets(host) {
+  const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
+  if (!m) return null;
+  const o = [Number(m[1]), Number(m[2]), Number(m[3]), Number(m[4])];
+  return o.every((n) => n >= 0 && n <= 255) ? o : null;
+}
+
+function isNonPublicIPv4(o) {
+  const a = o[0], b = o[1];
+  if (a === 0) return true;                       // 0.0.0.0/8 "this host"
+  if (a === 10) return true;                      // RFC1918
+  if (a === 100 && b >= 64 && b <= 127) return true; // CGNAT 100.64/10
+  if (a === 127) return true;                     // loopback
+  if (a === 169 && b === 254) return true;        // link-local
+  if (a === 172 && b >= 16 && b <= 31) return true; // RFC1918
+  if (a === 192 && b === 0) return true;          // 192.0.0.0/24 + TEST-NET-1 (192.0.2.0/24)
+  if (a === 192 && b === 168) return true;        // RFC1918
+  if (a === 198 && (b === 18 || b === 19)) return true; // benchmarking
+  if (a === 198 && b === 51 && o[2] === 100) return true; // TEST-NET-2
+  if (a === 203 && b === 0 && o[2] === 113) return true;  // TEST-NET-3
+  if (a >= 224) return true;                      // multicast/reserved
+  return false;
+}
+
+function ipv6Groups(host) {
+  let s = String(host || '').trim().toLowerCase();
+  if (s.startsWith('[') && s.endsWith(']')) s = s.slice(1, -1);
+  if (s.includes('%')) return null; // zone-scoped literals are local-only
+  const halves = s.split('::');
+  if (halves.length > 2) return null;
+  const parsePart = (p) => {
+    if (p === '') return [];
+    const out = [];
+    for (const g of p.split(':')) {
+      if (!/^[0-9a-f]{1,4}$/.test(g)) return null;
+      out.push(parseInt(g, 16));
+    }
+    return out;
+  };
+  const left = parsePart(halves[0]);
+  if (left == null) return null;
+  if (halves.length === 1) return left.length === 8 ? left : null;
+  const right = parsePart(halves[1]);
+  if (right == null) return null;
+  const missing = 8 - left.length - right.length;
+  if (missing < 1) return null;
+  return left.concat(new Array(missing).fill(0), right);
+}
+
+function embeddedIPv4(g6, g7) {
+  return [g6 >> 8 & 255, g6 & 255, g7 >> 8 & 255, g7 & 255];
+}
+
+function isNonPublicIPv6(host) {
+  const g = ipv6Groups(host);
+  if (!g) return true; // unparseable colon literal: fail closed
+  if (g.slice(0, 5).every((x) => x === 0) && g[5] === 0xffff) {
+    return isNonPublicIPv4(embeddedIPv4(g[6], g[7])); // ::ffff:a.b.c.d
+  }
+  if (g.every((x) => x === 0)) return true;                    // ::
+  if (g[7] === 1 && g.slice(0, 7).every((x) => x === 0)) return true; // ::1
+  if ((g[0] & 0xffc0) === 0xfe80) return true;                 // fe80::/10 link-local
+  if ((g[0] & 0xfe00) === 0xfc00) return true;                 // fc00::/7 unique-local
+  if ((g[0] & 0xff00) === 0xff00) return true;                 // ff00::/8 multicast
+  if (g[0] === 0x0100 && g[1] === 0 && g[2] === 0 && g[3] === 0) return true; // 100::/64 discard
+  if (g[0] === 0x2001 && g[1] === 0x0db8) return true;         // documentation
+  if (g[0] === 0x2001 && g[1] === 0x0000) return true;         // Teredo (embeds IPv4)
+  if (g[0] === 0x2001 && g[1] === 0x0002) return true;         // benchmarking
+  if (g[0] === 0x2001 && ((g[1] & 0xfff0) === 0x0010 || (g[1] & 0xfff0) === 0x0020)) return true; // ORCHID
+  if (g[0] === 0x0064 && g[1] === 0xff9b && g[2] === 0x0001) return true; // local-use NAT64
+  if (g[0] === 0x0064 && g[1] === 0xff9b && g[2] === 0 && g[3] === 0 && g[4] === 0 && g[5] === 0) {
+    return isNonPublicIPv4(embeddedIPv4(g[6], g[7]));          // NAT64-embedded IPv4
+  }
+  if (g[0] === 0x2002) return isNonPublicIPv4(embeddedIPv4(g[1], g[2])); // 6to4-embedded IPv4
+  return false;
+}
+
+function isNonPublicLiteralHost(hostname) {
+  const host = String(hostname || '').trim().toLowerCase().replace(/\.$/, '');
+  if (!host) return true;
+  if (host.includes(':')) return isNonPublicIPv6(host);
+  const v4 = ipv4Octets(host);
+  if (v4) return isNonPublicIPv4(v4);
+  if (/^[\d.]+$/.test(host)) return true; // malformed numeric IPv4-ish literal
+  if (host === 'localhost' || host.endsWith('.localhost')) return true;
+  if (host === 'broadcasthost') return true;
+  if (/\.(local|internal|intranet|home|lan|corp|private)$/.test(host)) return true;
+  if (!host.includes('.')) return true; // single-label names are local/intranet
+  return false;
+}
+
+function hasNonPublicLiteralHost(urlOrParsed) {
+  const u = typeof urlOrParsed === 'string' ? parseUrl(urlOrParsed) : urlOrParsed;
+  if (!u) return true;
+  return isNonPublicLiteralHost(u.hostname);
+}
+
+/* Policy patterns may contain shell-style wildcards (`*`, `?`), as the
+ * legacy Python policy used fnmatch. Compile them to fully anchored,
+ * case-insensitive regexes with every other character escaped, so a
+ * pattern can never inject regex syntax and an empty pattern matches
+ * nothing. Patterns without wildcards keep their historical literal
+ * behavior (substring for URLs, exact for extensions). */
+function globToRegExp(pattern) {
+  const p = String(pattern == null ? '' : pattern);
+  if (!p) return null;
+  let source = '';
+  for (let i = 0; i < p.length; i++) {
+    const c = p[i];
+    if (c === '*') source += '.*';
+    else if (c === '?') source += '.';
+    else source += c.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  }
+  try { return new RegExp('^' + source + '$', 'i'); } catch (e) { return null; }
+}
+
+function hasGlob(pattern) {
+  return /[*?]/.test(String(pattern == null ? '' : pattern));
+}
+
+function matchesGlob(value, pattern) {
+  const re = globToRegExp(pattern);
+  return !!(re && re.test(String(value == null ? '' : value)));
+}
+
 function isBlocked(url, pol) {
   const u = parseUrl(url);
   if (!u) return true;
+  if (hasNonPublicLiteralHost(u)) return true;
   const host = u.hostname.toLowerCase();
   const sites = (pol && pol.blocked_sites) || [];
   for (const site of sites) {
@@ -120,7 +254,8 @@ function isBlocked(url, pol) {
   }
   const urls = (pol && pol.blocked_urls) || [];
   for (const pattern of urls) {
-    if (typeof pattern === 'string' && pattern && url.indexOf(pattern) !== -1) return true;
+    if (typeof pattern !== 'string' || !pattern) continue;
+    if (hasGlob(pattern) ? matchesGlob(url, pattern) : url.indexOf(pattern) !== -1) return true;
   }
   return false;
 }
@@ -133,9 +268,12 @@ function extensionOf(value) {
 
 function allowedByExtension(filename, url, allowed) {
   if (!Array.isArray(allowed) || !allowed.length) return true;
-  const list = allowed.map((a) => String(a).toLowerCase().replace(/^\./, ''));
+  const list = allowed.map((a) => String(a == null ? '' : a).toLowerCase().replace(/^\./, ''));
   const found = [extensionOf(filename), extensionOf(url)].filter(Boolean);
-  return found.some((ext) => list.indexOf(ext) !== -1);
+  // Wildcard tokens (R0*, R1*, ...) match the extension case-insensitively;
+  // plain tokens stay exact. An empty pattern never matches.
+  return found.some((ext) => list.some((pattern) =>
+    pattern && (hasGlob(pattern) ? matchesGlob(ext, pattern) : ext === pattern)));
 }
 
 /* ------------------------------------------------------------------ */
@@ -147,9 +285,56 @@ let nativeEnabled = true;
 let nativeDisabledUntil = 0;
 let nativeBackoffMs = 0;
 let nextNativeId = 1;
+let lastNativeError = '';
+let lastNativeErrorAt = 0;
 const pending = new Map();
+function noteNativeError(error) {
+  lastNativeError = String(error || 'native error').slice(0, 120);
+  lastNativeErrorAt = Date.now();
+}
 const NATIVE_BACKOFF_BASE = 1000;
 const NATIVE_BACKOFF_MAX = 30000;
+
+/* The native host rejects framed JSON over 256 KiB of UTF-8 BYTES.
+ * Character counts do not bound that: JSON escaping inflates control
+ * characters (\u0001 -> 6 bytes) and multibyte characters cost up to
+ * 4 UTF-8 bytes each. Measure the FULL serialized message before
+ * posting and refuse anything over a conservative budget (margin under
+ * the host limit for envelope/serialization variance). Oversized
+ * messages are rejected whole, never truncated. */
+const NATIVE_FRAME_LIMIT_BYTES = 256 * 1024;
+const NATIVE_FRAME_BUDGET_BYTES = 200 * 1024;
+const HLS_BODY_JSON_BUDGET_BYTES = 128 * 1024;
+let cachedTextEncoder = null;
+function utf8ByteLength(str) {
+  try {
+    if (!cachedTextEncoder) {
+      if (typeof TextEncoder === 'undefined') throw new Error('no TextEncoder');
+      cachedTextEncoder = new TextEncoder();
+    }
+    return cachedTextEncoder.encode(str).length;
+  } catch (e) {
+    // Fallback counter (exact on JSON-serialized text, whose lone
+    // surrogates have already been \uXXXX-escaped by JSON.stringify).
+    let n = 0;
+    const s = String(str);
+    for (let i = 0; i < s.length; i++) {
+      const c = s.charCodeAt(i);
+      if (c < 0x80) n += 1;
+      else if (c < 0x800) n += 2;
+      else if (c >= 0xd800 && c <= 0xdbff && i + 1 < s.length &&
+               s.charCodeAt(i + 1) >= 0xdc00 && s.charCodeAt(i + 1) <= 0xdfff) { n += 4; i++; }
+      else n += 3;
+    }
+    return n;
+  }
+}
+function jsonUtf8ByteLength(value) {
+  try { return utf8ByteLength(JSON.stringify(value)); } catch (e) { return Infinity; }
+}
+function exceedsNativeFrameBudget(fields) {
+  return !(jsonUtf8ByteLength(fields) <= NATIVE_FRAME_BUDGET_BYTES);
+}
 
 function armNativeBackoff() {
   const base = nativeBackoffMs
@@ -178,7 +363,12 @@ function connectNative() {
       if (entry) {
         pending.delete(id);
         clearTimeout(entry.timer);
-        entry.resolve(msg);
+        // The host echoes the messaging id on every reply. That is NOT a job
+        // id; strip it so a generic {ok:true} can never be mistaken for a
+        // persisted capture.
+        const reply = (msg && typeof msg === 'object') ? Object.assign({}, msg) : msg;
+        if (reply && reply.id === id) delete reply.id;
+        entry.resolve(reply);
       }
     });
     nativePort.onDisconnect.addListener(() => {
@@ -188,13 +378,17 @@ function connectNative() {
       }
       pending.clear();
       nativePort = null;
+      noteNativeError('native disconnected');
       nativeDisabledUntil = Date.now() + armNativeBackoff();
       void chrome.runtime.lastError;
     });
     return nativePort;
   } catch (e) {
-    nativeEnabled = false;
-    nativeDisabledUntil = now + NATIVE_BACKOFF_MAX;
+    // A synchronous connect failure must not permanently disable native
+    // transport: apply the same bounded backoff as a disconnect so the next
+    // request can retry.
+    nativeDisabledUntil = now + armNativeBackoff();
+    noteNativeError('native connect failed');
     return null;
   }
 }
@@ -202,23 +396,109 @@ function connectNative() {
 function nativeRequest(action, fields, timeoutMs) {
   const port = connectNative();
   if (!port) return Promise.resolve({ ok: false, error: 'native unavailable' });
+  const id = nextNativeId++;
+  const wire = Object.assign({}, fields, { id, action });
+  if (exceedsNativeFrameBudget(wire)) {
+    noteNativeError('native frame too large');
+    return Promise.resolve({ ok: false, error: 'native frame too large' });
+  }
   return new Promise((resolve) => {
-    const id = nextNativeId++;
     const timer = setTimeout(() => {
       if (pending.has(id)) {
         pending.delete(id);
+        noteNativeError('native timeout');
         resolve({ ok: false, error: 'native timeout' });
       }
     }, timeoutMs || 6000);
     pending.set(id, { resolve, timer });
     try {
-      port.postMessage(Object.assign({}, fields, { id, action }));
+      port.postMessage(wire);
     } catch (e) {
       clearTimeout(timer);
       pending.delete(id);
+      noteNativeError('native send failed');
       resolve({ ok: false, error: String((e && e.message) || e) });
     }
   });
+}
+
+/* Safe one-off native messaging. Each request gets a fresh, unique id so a
+ * repeated fileInfo/showFileInfo call can never collide with an earlier
+ * in-flight request or with a duplicate response id from the host. A short
+ * bounded grace collects a possible duplicate reply and prefers the response
+ * that actually proves a persisted job over a display-only acknowledgement. */
+function nativeOneOff(action, fields, timeoutMs) {
+  // Refuse oversized frames before even opening the dedicated port.
+  if (exceedsNativeFrameBudget(Object.assign({}, fields, { id: nextNativeId, action }))) {
+    noteNativeError('native frame too large');
+    return Promise.resolve({ ok: false, error: 'native frame too large' });
+  }
+  // A dedicated port per request: no other worker request shares it, so every
+  // reply on it belongs here even when the host rewrites/duplicates the id.
+  let port;
+  try {
+    port = chrome.runtime.connectNative(HOST_NAME);
+  } catch (e) {
+    noteNativeError('native connect failed');
+    return Promise.resolve({ ok: false, error: 'native unavailable' });
+  }
+  return new Promise((resolve) => {
+    const id = nextNativeId++;
+    let done = false;
+    let best = null;
+    let timer = null;
+    const cleanup = () => {
+      try {
+        if (port.onMessage.removeListener) port.onMessage.removeListener(observe);
+        if (port.onDisconnect.removeListener) port.onDisconnect.removeListener(onDisconnect);
+        if (typeof port.disconnect === 'function') port.disconnect();
+      } catch (e) { /* optional in shims */ }
+    };
+    const observe = (msg) => {
+      if (!msg || typeof msg !== 'object') return;
+      resetNativeBackoff();
+      lastNativeError = '';
+      // A duplicate id here is a repeated JSON key in ONE reply: JSON.parse
+      // keeps the last value, which may be the job id instead of the request
+      // id. The dedicated port means this reply belongs to us regardless.
+      if (!best || (provesPersistedJob(msg) && !provesPersistedJob(best))) best = msg;
+      finish();
+    };
+    const onDisconnect = () => {
+      if (!best) best = { ok: false, error: 'native disconnected' };
+      noteNativeError('native disconnected');
+      finish();
+    };
+    const finish = () => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      cleanup();
+      resolve(best || { ok: false, error: 'native timeout' });
+    };
+    timer = setTimeout(finish, timeoutMs || 6000);
+    try {
+      port.onMessage.addListener(observe);
+      port.onDisconnect.addListener(onDisconnect);
+      port.postMessage(Object.assign({}, fields, { id, action }));
+    } catch (e) {
+      clearTimeout(timer);
+      cleanup();
+      noteNativeError('native send failed');
+      resolve({ ok: false, error: String((e && e.message) || e) });
+    }
+  });
+}
+
+/* A native ack only proves a persisted job when it carries a job id and does
+ * not report a display-only/pending-prompt acknowledgement. */
+function provesPersistedJob(result) {
+  if (!result || result.ok !== true) return false;
+  if (result.download_persisted === false) return false;
+  if (result.accepted_for_display === true && result.download_persisted !== true) return false;
+  const id = result.taskId != null ? result.taskId
+    : (result.id != null ? result.id : result.task_id);
+  return id != null && String(id).trim() !== '';
 }
 
 /* ------------------------------------------------------------------ */
@@ -226,6 +506,7 @@ function nativeRequest(action, fields, timeoutMs) {
 /* ------------------------------------------------------------------ */
 
 async function httpRequest(path, options) {
+  if (NATIVE_PREVIEW) return { ok: false, error: 'Native host unavailable' };
   const opts = options || {};
   const method = opts.method || 'POST';
   const timeoutMs = opts.timeoutMs || 4000;
@@ -278,13 +559,37 @@ let activeTransport = 'none';
 const RECENT_CAP = 20;
 let recentChain = Promise.resolve();
 
+// Only a scheme+host origin is retained. Paths, queries and fragments can
+// carry signed tokens; the popup only needs a hostname fallback label.
+function safeSummaryUrl(url) {
+  try {
+    const u = new URL(String(url || ''));
+    if (u.protocol === 'http:' || u.protocol === 'https:') return u.origin + '/';
+  } catch (e) { /* ignore */ }
+  return '';
+}
+
+// Host-returned filenames bypass cleanFileName(), so reduce them to a
+// bare label here: no directories, query/fragment suffix (which can carry
+// signed tokens), control characters or runaway whitespace.
+function safeSummaryFilename(name) {
+  let s = String(name || '').split(/[\\/]/).pop() || '';
+  s = s.split(/[?#]/)[0];
+  return s.replace(/[\x00-\x1f\x7f]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 200);
+}
+
 function recordCapture(entry) {
   const clean = {
-    url: String((entry && entry.url) || '').slice(0, 2048),
-    filename: String((entry && entry.filename) || '').slice(0, 200),
+    url: safeSummaryUrl(entry && entry.url),
+    filename: safeSummaryFilename(entry && entry.filename),
     ok: !!(entry && entry.ok),
     time: (entry && typeof entry.time === 'number' && isFinite(entry.time)) ? entry.time : Date.now()
   };
+  const size = validSize(entry && entry.size);
+  if (size != null) {
+    clean.size = size;
+    clean.sizeKind = exactKind(entry && entry.sizeKind);
+  }
   recentChain = recentChain.then(async () => {
     try {
       const stored = await chrome.storage.local.get({ recentCaptures: [] });
@@ -297,16 +602,48 @@ function recordCapture(entry) {
   return recentChain;
 }
 
+/* Privacy-safe skip reasons: only fixed codes, timestamps and NO url, header,
+ * body or cookie data. Kept in a bounded ring for popup diagnostics. */
+// Reason codes whitelisted by native/BROWSER_EXTENSION.md; unknown codes are
+// never echoed by the popup, and no URL/header/body/cookie is ever stored.
+const SKIP_REASONS = new Set([
+  'MANIFEST', 'MANIFEST_UNSUPPORTED', 'STREAM_MANIFEST', 'HLS_MANIFEST',
+  'DASH_MANIFEST', 'SEGMENT', 'STREAM_SEGMENT', 'HLS_SEGMENT', 'DASH_SEGMENT',
+  'RANGE', 'PARTIAL', 'BLOB', 'EMPTY', 'UNSUPPORTED', 'DISABLED', 'BLOCKED',
+  'NO_EVIDENCE', 'NO_OBSERVED_REQUEST', 'NOT_OBSERVED', 'UNOBSERVED',
+  'NON_GET', 'HTTP_ERROR', 'TOO_LARGE', 'PRIVATE_HOST',
+  'NATIVE_ERROR', 'TIMEOUT', 'INFLIGHT'
+]);
+function recordSkip(reason) {
+  const code = SKIP_REASONS.has(reason) ? reason : 'NATIVE_ERROR';
+  recentChain = recentChain.then(async () => {
+    try {
+      const stored = await chrome.storage.local.get({ recentSkips: [] });
+      const list = Array.isArray(stored.recentSkips) ? stored.recentSkips.slice() : [];
+      list.push({ reason: code, time: Date.now() });
+      while (list.length > RECENT_CAP) list.shift();
+      await chrome.storage.local.set({ recentSkips: list });
+    } catch (e) { /* ignore */ }
+  });
+  return recentChain;
+}
+
 function recordCaptureResult(action, payload, result) {
   const ok = !!(result && result.ok);
   if (action === 'batch' && payload && Array.isArray(payload.items)) {
-    const detailed = (result && Array.isArray(result.results)) ? result.results : [];
+    const detailed = (result && Array.isArray(result.results) &&
+                      result.results.length === payload.items.length) ? result.results : null;
+    // Unindexed batch replies are handled by per-item enqueue, which records
+    // each item itself; don't duplicate those entries here.
+    if (!detailed) return;
     payload.items.slice(0, RECENT_CAP).forEach((item, i) => {
       const r = detailed[i];
       recordCapture({
         url: (item && item.url) || '',
         filename: (r && r.filename) || (item && item.filename) || '',
-        ok: r ? !!r.ok : ok
+        ok: r ? !!r.ok : ok,
+        size: (item && (item.fileSize != null ? item.fileSize : item.size)),
+        sizeKind: item && item.sizeKind
       });
     });
     return;
@@ -316,15 +653,28 @@ function recordCaptureResult(action, payload, result) {
     recordCapture({
       url: payload.url || '',
       filename: (result && result.filename) || payload.filename || '',
-      ok
+      ok,
+      size: payload.fileSize,
+      sizeKind: payload.sizeKind
     });
   }
 }
 
-function postToApp(action, payload) {
+// Probes carry a urls[] array rather than a url, so keying on payload.url
+// collapsed every concurrent probe into one in-flight request. Key on the
+// actual request contents instead; fileInfo/showFileInfo are always one-off.
+function stableKey(action, payload) {
+  const p = payload || {};
+  if (action === 'probe') return 'probe:' + JSON.stringify(p.urls || []);
+  if (action === 'fileInfo') return 'fileInfo:' + newCaptureId();
+  return String(p.url || p.manifestUrl || '');
+}
+
+function postToApp(action, payload, options) {
+  const opts = options || {};
   const captureId = payload && payload.captureId;
-  const key = captureId ? ('cap:' + captureId) :
-    ('act:' + action + ':' + ((payload && payload.url) || ''));
+  const key = opts.key || (captureId ? ('cap:' + captureId) :
+    ('act:' + action + ':' + stableKey(action, payload)));
   if (inflight.has(key)) {
     return inflightPromises.get(key) || Promise.resolve({ ok: false, error: 'inflight' });
   }
@@ -339,6 +689,11 @@ function postToApp(action, payload) {
     if (nativeResult && nativeResult.ok) {
       activeTransport = 'native';
       result = nativeResult;
+    } else if (opts.nativeOnly) {
+      // Never substitute HTTP or unobserved metadata for a native failure.
+      activeTransport = 'none';
+      noteNativeError((nativeResult && nativeResult.error) || 'native failed');
+      result = nativeResult || { ok: false, error: 'native unavailable' };
     } else if (action === 'sync') {
       const synced = await httpSync();
       if (synced && synced.ok !== false) {
@@ -357,6 +712,15 @@ function postToApp(action, payload) {
       });
       activeTransport = (result && result.ok) ? 'http' : 'none';
     }
+    // Packaged native path: a generic ok for enqueue does not prove a
+    // durable job was persisted. Normalise it to a failure here so the
+    // capture ring, manual/bulk callers and notifications can never
+    // render or count it as "added". Legacy (non-packaged) replies keep
+    // their historical ok semantics.
+    if (NATIVE_PREVIEW && action === 'enqueue' && result && result.ok &&
+        !provesPersistedJob(result)) {
+      result = { ok: false, error: 'native host did not confirm a persisted job' };
+    }
     recordCaptureResult(action, payload, result);
     return result;
   })();
@@ -373,6 +737,66 @@ function postToApp(action, payload) {
 
 function newCaptureId() {
   return 'mydm-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 10);
+}
+
+/* Size handoff. Chrome reports -1 when it does not know a size; manifests and
+ * range headers are exact, caller-provided values are only hints unless the
+ * caller explicitly marks them exact. Invalid/negative sizes are rejected. */
+function validSize(value) {
+  if (typeof value === 'string' && /^\d+$/.test(value.trim())) value = Number(value);
+  if (typeof value !== 'number' || !isFinite(value) || value <= 0) return null;
+  return Math.floor(value);
+}
+
+const SIZE_KINDS = ['EXACT', 'AVERAGE', 'PEAK', 'UNKNOWN'];
+function sizeKindOf(value) {
+  const k = String(value || '').trim().toUpperCase();
+  return SIZE_KINDS.indexOf(k) >= 0 ? k : '';
+}
+// Only an explicit EXACT is treated as exact; every other/absent hint stays
+// UNKNOWN. AVERAGE/PEAK are preserved as estimates, never upgraded.
+function exactKind(kind) {
+  return sizeKindOf(kind) || 'UNKNOWN';
+}
+
+function sizeFromRange(value) {
+  // Strict "bytes start-end/total": end must cover start and the total
+  // must cover the range (total >= end+1); "*" totals prove nothing.
+  const m = /^bytes\s+(\d+)\s*-\s*(\d+)\s*\/\s*(\d+|\*)$/i.exec(String(value || '').trim());
+  if (!m || m[3] === '*') return null;
+  const start = Number(m[1]), end = Number(m[2]), total = Number(m[3]);
+  if (!isFinite(start) || !isFinite(end) || !(total >= end + 1) || end < start) return null;
+  return validSize(total);
+}
+
+function sizeFromHeaders(headers, status) {
+  // Header names are case-insensitive; observed headers may preserve any
+  // casing from the browser, so normalise keys before lookup.
+  const h = {};
+  for (const key of Object.keys(headers || {})) h[key.toLowerCase()] = headers[key];
+  const ranged = sizeFromRange(h['content-range'] || '');
+  if (ranged != null) return { size: ranged, sizeKind: 'EXACT' };
+  // A 206 without a valid Content-Range total carries only a partial
+  // byte count in Content-Length; never present it as the file size.
+  if (status === 206) return null;
+  // A compressed Content-Length is the wire size, not the decoded file
+  // size. Do not mark it EXACT here; pickSize() can still prefer a
+  // reliable browser-reported totalBytes/fileSize when one exists.
+  const encoding = String(h['content-encoding'] || '').trim().toLowerCase();
+  if (encoding && encoding !== 'identity') return null;
+  const size = validSize(h['content-length'] || '');
+  if (size != null) return { size, sizeKind: 'EXACT' };
+  return null;
+}
+
+function pickSize(auto, headerSize, hintSize, hintKind) {
+  let autoSize = auto ? validSize(auto.totalBytes) : null;
+  if (autoSize == null && auto) autoSize = validSize(auto.fileSize);
+  if (autoSize != null) return { size: autoSize, sizeKind: 'EXACT' };
+  if (headerSize && headerSize.size != null) return headerSize;
+  const hint = validSize(hintSize);
+  if (hint != null) return { size: hint, sizeKind: exactKind(hintKind) };
+  return null;
 }
 
 function cleanFileName(name) {
@@ -404,7 +828,6 @@ function buildCapture(o) {
     tabTitle: o.tabTitle || '',
     filename: cleanFileName(o.filename || ''),
     mimeType: o.mimeType || '',
-    fileSize: (typeof o.fileSize === 'number' && isFinite(o.fileSize)) ? o.fileSize : undefined,
     status: (typeof o.status === 'number') ? o.status : undefined,
     resourceType: o.resourceType || '',
     requestHeaders: o.requestHeaders || {},
@@ -413,6 +836,11 @@ function buildCapture(o) {
     observed: !!o.observed,
     manual: !!o.manual
   };
+  const sized = validSize(o.fileSize);
+  if (sized != null) {
+    dto.fileSize = sized;
+    dto.sizeKind = exactKind(o.sizeKind);
+  }
   if (o.manifestBody) dto.manifestBody = o.manifestBody;
   if (o.frameUrl) dto.frameUrl = o.frameUrl;
   if (typeof o.frameId === 'number') dto.frameId = o.frameId;
@@ -514,6 +942,7 @@ async function tabContext(tabId, fallbackUrl) {
 async function enqueueManual(options) {
   const u = parseUrl(options.url);
   if (!u) return { ok: false, error: 'unsupported URL' };
+  if (hasNonPublicLiteralHost(u)) return { ok: false, error: 'blocked non-public host' };
   const ref = options.referer || options.pageUrl || options.tabUrl || '';
   const ctx = await tabContext(options.tabId, ref);
   const filename = options.filename ||
@@ -528,6 +957,8 @@ async function enqueueManual(options) {
     frameUrl: options.frameUrl || '',
     filename,
     mimeType: options.mime || '',
+    fileSize: options.fileSize,
+    sizeKind: options.sizeKind,
     requestHeaders: manualHeaders(options.frameUrl || ref),
     cookies: await cookieHeader(u.href),
     observed: false,
@@ -538,22 +969,42 @@ async function enqueueManual(options) {
   return result;
 }
 
-async function syncWithApp() {
-  await loadPolicy();
-  const native = await nativeRequest('sync', { action: 'sync' }, 2500);
-  let data = (native && native.ok) ? native : null;
-  if (data) {
-    activeTransport = 'native';
-  } else {
-    data = await httpSync();
-    activeTransport = (data && data.ok !== false) ? 'http' : 'none';
-  }
-  if (!data || data.ok === false) {
+// Bounded single-flight: startup, appUrl changes, popup status and a cold
+// download event can all ask for a sync at once. In the packaged worker the
+// sync is native-only, so "connected" always means the native host answered
+// (never a HTTP guess); legacy repo builds fall back to HTTP (see below).
+let syncInFlight = null;
+function syncWithApp() {
+  if (syncInFlight) return syncInFlight;
+  syncInFlight = (async () => {
+    await loadPolicy();
+    const native = await nativeRequest('sync', { action: 'sync' }, 2500);
+    if (native && native.ok) {
+      activeTransport = 'native';
+      lastNativeError = '';
+      await savePolicy(native);
+      return true;
+    }
+    noteNativeError((native && native.error) || 'native sync failed');
+    // Legacy repo builds (non-packaged) keep their HTTP fallback when no
+    // native host answers. The packaged worker is native-only: httpSync
+    // is never attempted there (httpRequest refuses it outright as a
+    // second guard), so packaged "connected" stays host-proven only.
+    if (!NATIVE_PREVIEW) {
+      const synced = await httpSync();
+      if (synced && synced.ok !== false) {
+        activeTransport = 'http';
+        await savePolicy(synced);
+        return true;
+      }
+    }
+    activeTransport = 'none';
     markDisconnected();
     return false;
-  }
-  await savePolicy(data);
-  return true;
+  })();
+  const clear = () => { syncInFlight = null; };
+  syncInFlight.then(clear, clear);
+  return syncInFlight;
 }
 
 /* ------------------------------------------------------------------ */
@@ -584,23 +1035,53 @@ chrome.downloads.onDeterminingFilename.addListener((download, suggest) => {
 
   (async () => {
     try {
-      const pol = await getPolicy();
+      // Cold-worker race: this event can fire before initialize()'s sync
+      // has replied, leaving pol.connected=false even though the host is
+      // fine. Honour an explicit user/policy opt-out first (no network),
+      // then join/start the bounded single-flight sync and re-read policy.
       const userEnabled = (await chrome.storage.local.get({ captureDownloads: true })).captureDownloads;
-      if (!userEnabled || !pol.enabled || !pol.connected) return;
+      if (!userEnabled) { recordSkip('DISABLED'); return; }
+      let pol = await getPolicy();
+      if (pol.enabled === false) { recordSkip('DISABLED'); return; }
+      if (!pol.connected) {
+        await syncWithApp();
+        pol = await getPolicy();
+      }
+      if (!pol.enabled || !pol.connected) { recordSkip('DISABLED'); return; }
 
       const url = download.finalUrl || download.url;
-      if (!parseUrl(url)) return;
-      if (isBlocked(url, pol)) return;
+      if (!parseUrl(url)) { recordSkip('UNSUPPORTED'); return; }
+      if (isBlocked(url, pol)) { recordSkip('BLOCKED'); return; }
 
-      const candidate = RequestWatcher.find(url) || RequestWatcher.find(download.url);
-      if (!candidate) return;
+      // Require real observed 2xx GET evidence; never fall back to bare
+      // download metadata. A short bounded correlation grace covers header
+      // timing without ever blocking the browser download.
+      const candidate = await RequestWatcher.findEventually(url) ||
+        RequestWatcher.find(download.url);
+      if (!candidate || candidate.status < 200 || candidate.status >= 300 ||
+          (candidate.method || 'GET').toUpperCase() !== 'GET') {
+        recordSkip('NO_EVIDENCE');
+        return;
+      }
+      // Defence in depth (the download URL is checked above): the observed
+      // candidate URL itself must be a public literal, e.g. after a
+      // redirect chain. The browser download is left untouched either way.
+      if (hasNonPublicLiteralHost(candidate.url || url)) {
+        recordSkip('BLOCKED');
+        return;
+      }
 
       const filename = cleanFileName(
         (download.filename || '').split(/[\\/]/).pop() || '');
-      if (!allowedByExtension(filename, url, pol.allowed_extensions)) return;
+      if (!allowedByExtension(filename, url, pol.allowed_extensions)) {
+        recordSkip('BLOCKED');
+        return;
+      }
 
       const frameUrl = candidate.frameUrl || '';
       const ctx = await tabContext(candidate.tabId, download.referrer || candidate.initiator);
+      const sizeInfo = pickSize(download,
+        sizeFromHeaders(candidate.responseHeaders, candidate.status), null, null);
       const dto = buildCapture({
         captureId: newCaptureId(),
         method: candidate.method || 'GET',
@@ -614,7 +1095,8 @@ chrome.downloads.onDeterminingFilename.addListener((download, suggest) => {
         frameId: candidate.frameId,
         filename,
         mimeType: download.mime || '',
-        fileSize: download.fileSize,
+        fileSize: sizeInfo ? sizeInfo.size : undefined,
+        sizeKind: sizeInfo ? sizeInfo.sizeKind : undefined,
         status: candidate.status,
         resourceType: candidate.resourceType,
         requestHeaders: candidate.requestHeaders || {},
@@ -624,8 +1106,18 @@ chrome.downloads.onDeterminingFilename.addListener((download, suggest) => {
         manual: false
       });
 
-      const result = await postToApp('enqueue', dto);
-      if (!result || !result.ok) return; // app offline: leave browser in control
+      // Native-only handoff. Cancellation requires a reply that proves the job
+      // was persisted (job id present, not a display-only/pending prompt).
+      // HTTP fallback and unobserved metadata are never used here; on timeout
+      // or failure the browser download is left completely alone.
+      const ack = await nativeRequest('enqueue', Object.assign({}, dto, { action: 'enqueue' }), 6000);
+      if (!provesPersistedJob(ack)) {
+        recordSkip(ack && ack.error === 'native timeout' ? 'TIMEOUT' : 'NATIVE_ERROR');
+        return;
+      }
+      recordCapture({ url: dto.url, filename: dto.filename, ok: true,
+                      size: sizeInfo ? sizeInfo.size : undefined,
+                      sizeKind: sizeInfo ? sizeInfo.sizeKind : undefined });
 
       // Surface incognito availability without dropping incognito captures.
       await checkIncognitoAccess();
@@ -726,10 +1218,12 @@ try {
       try {
         const pol = await getPolicy();
         if (isBlocked(details.url, pol)) return;
-        let contentType = '';
-        const h = (details.responseHeaders || []).find(
-          (x) => x && String(x.name).toLowerCase() === 'content-type');
-        if (h) contentType = String(h.value || '');
+        const hdrs = {};
+        for (const r of (details.responseHeaders || [])) {
+          if (r && r.name) hdrs[String(r.name).toLowerCase()] = String(r.value == null ? '' : r.value);
+        }
+        const contentType = hdrs['content-type'] || '';
+        const sized = sizeFromHeaders(hdrs, details.statusCode);
         const pair = noteMediaRequest(details.tabId, details.url, contentType);
         if (!pair) return;
         if (!viableMedia(details.url, contentType)) return;
@@ -741,6 +1235,8 @@ try {
           contentType,
           manifestUrl: pair.manifestUrl,
           segmentCount: pair.segments.size,
+          size: sized ? sized.size : undefined,
+          sizeKind: sized ? sized.sizeKind : undefined,
           observed: true
         });
       } catch (e) { /* tab may be gone */ }
@@ -765,10 +1261,17 @@ function bodySignature(text) {
   return h >>> 0;
 }
 
+// The native host rejects framed JSON over 256 KiB of UTF-8 bytes, and
+// the body must share that frame with JSON escaping plus
+// headers/cookies. Bound the SERIALIZED body well below it (escape-heavy
+// text inflates several-fold in JSON, so character counts are unsafe)
+// and REJECT oversized input outright: a truncated playlist is a
+// partial manifest and must never be relayed.
 function storeHlsBody(tabId, url, body) {
   const u = parseUrl(url);
   if (!u || typeof body !== 'string') return;
-  const text = body.slice(0, 256 * 1024);
+  if (jsonUtf8ByteLength(body) >= HLS_BODY_JSON_BUDGET_BYTES) return;
+  const text = body;
   if (!text.startsWith('#EXTM3U')) return;
   const now = Date.now();
   for (const [key, value] of hlsBodies) {
@@ -782,6 +1285,7 @@ function storeHlsBody(tabId, url, body) {
 async function tryPairHls(tabId, url) {
   const u = parseUrl(url);
   if (!u) return;
+  if (hasNonPublicLiteralHost(u)) return; // browser HLS captures are public-only too
   const key = tabId + '|' + u.href;
   const stored = hlsBodies.get(key);
   if (!stored) return;
@@ -805,6 +1309,8 @@ async function tryPairHls(tabId, url) {
     tabTitle: ctx.tabTitle,
     filename: '',
     mimeType: 'application/vnd.apple.mpegurl',
+    // No fileSize: observed.size here is the playlist response's own byte
+    // count, not a complete media payload, and manifests never carry one.
     status: observed.status,
     resourceType: observed.resourceType,
     requestHeaders: observed.requestHeaders || {},
@@ -814,6 +1320,11 @@ async function tryPairHls(tabId, url) {
     observed: true,
     manual: false
   });
+
+  // Final full-frame check on the exact wire shape (dto + action/id):
+  // covered by nativeRequest's guard too, but reject here first so an
+  // oversized playlist is dropped whole with no fallback attempt.
+  if (exceedsNativeFrameBudget(Object.assign({}, dto, { action: 'media', id: 0 }))) return;
 
   const mediaResult = await postToApp('media', dto);
   if (!mediaResult || !mediaResult.ok) {
@@ -901,39 +1412,100 @@ async function mapLimited(items, limit, fn) {
 
 async function bulkEnqueue(items, tabUrl, tabTitle) {
   const safeItems = (Array.isArray(items) ? items : []).slice(0, 200);
+  if (!safeItems.length) return { ok: false, results: [], count: 0 };
   const pol = await getPolicy();
-  const dtos = await mapLimited(safeItems, 8, async (item) => {
+  const mapped = await mapLimited(safeItems, 8, async (item) => {
     const u = parseUrl(item && item.url);
-    if (!u || isBlocked(u.href, pol)) return null;
-    return buildCapture({
-      method: 'GET',
-      url: u.href,
-      sourceUrl: tabUrl || u.href,
-      referer: tabUrl || '',
-      tabUrl: tabUrl || '',
-      tabTitle: tabTitle || '',
-      filename: item.filename || cleanFileName(item.title || '') ||
-        u.pathname.split('/').pop() || '',
-      mimeType: item.mimeType || '',
-      requestHeaders: manualHeaders(tabUrl),
-      cookies: await cookieHeader(u.href),
-      observed: false,
-      manual: true
+    if (!u) return { dto: null, reason: 'unsupported URL' };
+    if (hasNonPublicLiteralHost(u)) return { dto: null, reason: 'blocked non-public host' };
+    if (isBlocked(u.href, pol)) return { dto: null, reason: 'blocked site' };
+    return {
+      dto: buildCapture({
+        method: 'GET',
+        url: u.href,
+        sourceUrl: tabUrl || u.href,
+        referer: tabUrl || '',
+        tabUrl: tabUrl || '',
+        tabTitle: tabTitle || '',
+        filename: item.filename || cleanFileName(item.title || '') ||
+          u.pathname.split('/').pop() || '',
+        mimeType: item.mimeType || '',
+        fileSize: item.fileSize,
+        sizeKind: item.sizeKind,
+        requestHeaders: manualHeaders(tabUrl),
+        cookies: await cookieHeader(u.href),
+        observed: false,
+        manual: true
+      }),
+      reason: ''
+    };
+  });
+
+  // Results are indexed to the ORIGINAL selection, including blocked/invalid
+  // items, so the bulk page's per-row labels never shift.
+  const results = safeItems.map((item, i) => ({
+    ok: false,
+    url: (item && item.url) || '',
+    filename: (item && (item.filename || item.title)) || '',
+    error: (mapped[i] && mapped[i].reason) || 'not accepted by native host'
+  }));
+  const validIndices = [];
+  const valid = [];
+  mapped.forEach((m, i) => {
+    if (m && m.dto) { validIndices.push(i); valid.push(m.dto); }
+  });
+
+  if (valid.length) {
+    let perResult = null;
+    // Packaged path goes straight to bounded per-item enqueue. The
+    // installed native "batch" action returns only an unindexed "items"
+    // array (skipped entries shift indices), and one frame carrying up
+    // to 200 DTOs with cookies/headers can exceed the host's 256 KiB
+    // framed-input limit, dropping the port into backoff and losing the
+    // whole fallback. Per-item frames stay bounded, each DTO already
+    // carries a unique captureId, and postToApp enforces a durable
+    // persisted-job ack for packaged enqueue replies. The batch action
+    // is kept only for the legacy transport, where an aligned results
+    // array (same length) is the only batch reply trusted.
+    if (!NATIVE_PREVIEW) {
+      const result = await postToApp('batch', {
+        items: valid, tabUrl: tabUrl || '', tabTitle: tabTitle || ''
+      });
+      const detailed = (result && Array.isArray(result.results) &&
+                        result.results.length === valid.length) ? result.results : null;
+      if (detailed) {
+        perResult = valid.map((dto, j) => {
+          const r = detailed[j] || {};
+          return { ok: r.ok !== false,
+                   taskId: r.taskId != null ? r.taskId : r.id,
+                   filename: r.filename || dto.filename };
+        });
+      }
+    }
+    if (!perResult) {
+      const per = await mapLimited(valid, 6, (dto) => postToApp('enqueue', dto));
+      perResult = valid.map((dto, j) => {
+        const r = per[j] || {};
+        return { ok: NATIVE_PREVIEW ? provesPersistedJob(r) : !!(r && r.ok),
+                 taskId: r.taskId != null ? r.taskId : r.id,
+                 filename: r.filename || dto.filename };
+      });
+    }
+    validIndices.forEach((origIndex, j) => {
+      const r = perResult[j];
+      const dto = valid[j];
+      results[origIndex] = {
+        ok: r.ok,
+        url: dto.url,
+        filename: r.filename || dto.filename,
+        taskId: r.taskId
+      };
+      if (!r.ok) results[origIndex].error = 'not accepted by native host';
     });
-  });
-  const valid = dtos.filter(Boolean);
-  if (!valid.length) return { ok: false, results: [], count: 0 };
-  const result = await postToApp('batch', {
-    items: valid, tabUrl: tabUrl || '', tabTitle: tabTitle || ''
-  });
-  const detailed = (result && Array.isArray(result.results)) ? result.results : null;
-  const results = valid.map((dto, i) => detailed && detailed[i] ?
-    detailed[i] : { ok: !!(result && result.ok), url: dto.url });
-  return {
-    ok: !!(result && result.ok),
-    results,
-    count: valid.length
-  };
+  }
+
+  const accepted = results.filter((r) => r.ok).length;
+  return { ok: accepted > 0, results, count: accepted };
 }
 
 /* ------------------------------------------------------------------ */
@@ -956,6 +1528,8 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
             filename: message.filename,
             title: message.title,
             mime: message.mime,
+            fileSize: message.fileSize,
+            sizeKind: message.sizeKind,
             referer: senderTab && senderTab.url ? senderTab.url : pageUrl,
             pageUrl,
             tabId: senderTab && senderTab.id
@@ -966,9 +1540,15 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         case 'showFileInfo': {
           const u = parseUrl(message.url);
           if (!u) { sendResponse({ ok: false, error: 'unsupported URL' }); break; }
+          if (hasNonPublicLiteralHost(u)) {
+            sendResponse({ ok: false, error: 'blocked non-public host' }); break;
+          }
           const filename = cleanFileName(message.title || '') + '.' +
             guessExtension(u.href, message.mime);
-          const result = await postToApp('fileInfo', {
+          // One-off native request: a repeated showFileInfo must never share
+          // an id with an earlier request, and a duplicate host reply with the
+          // same id is resolved in favour of the persisted-job acknowledgement.
+          const fi = {
             url: u.href,
             title: message.title || '',
             filename,
@@ -977,11 +1557,17 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
             source_url: pageUrl,
             cookies: await cookieHeader(u.href),
             page_url: pageUrl
-          });
+          };
+          const fiSize = validSize(message.fileSize != null ? message.fileSize : message.size);
+          if (fiSize != null) { fi.fileSize = fiSize; fi.sizeKind = exactKind(message.sizeKind); }
+          const result = await nativeOneOff('fileInfo', fi, 6000);
           sendResponse(result);
           break;
         }
         case 'streamSizes': {
+          if (hasNonPublicLiteralHost(message.url)) {
+            sendResponse({ ok: false, error: 'blocked non-public host' }); break;
+          }
           const result = await postToApp('streamSizes', {
             url: message.url,
             referer: pageUrl
@@ -990,8 +1576,13 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           break;
         }
         case 'probeSizes': {
+          const urls = (Array.isArray(message.urls) ? message.urls.slice(0, 100) : [])
+            .filter((item) => !hasNonPublicLiteralHost(item));
+          if (!urls.length) {
+            sendResponse({ ok: false, error: 'blocked non-public host', sizes: {} }); break;
+          }
           const result = await postToApp('probe', {
-            urls: Array.isArray(message.urls) ? message.urls.slice(0, 100) : [],
+            urls,
             referer: pageUrl
           });
           sendResponse(result);
@@ -1002,7 +1593,9 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
             url: c.url,
             title: c.title,
             mimeType: c.mime,
-            filename: c.filename
+            filename: c.filename,
+            fileSize: c.fileSize != null ? c.fileSize : c.size,
+            sizeKind: c.sizeKind
           }));
           const result = await bulkEnqueue(items, pageUrl, senderTab && senderTab.title || '');
           sendResponse(result);
@@ -1028,9 +1621,10 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           break;
         }
         case 'status': {
-          // Refresh instead of trusting the last worker start, then read the
-          // queue counts from the host's status action.
-          const connected = await syncWithApp();
+          // Refresh instead of trusting the last worker start. Connectivity is
+          // measured against the native host only: the host cannot prove the
+          // GUI is running, so no "desktop running" claim is made here.
+          const hostConnected = !!(await syncWithApp());
           let counts = null;
           const info = await nativeRequest('status', { action: 'status' }, 2500);
           if (info && info.ok) {
@@ -1039,11 +1633,25 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           }
           const pol = await getPolicy();
           const local = await chrome.storage.local.get({ incognitoAllowed: false });
-          sendResponse({ ok: connected, connected: !!pol.connected,
-                         transport: activeTransport,
-                         appVersion: pol.appVersion || '',
-                         incognitoAllowed: !!local.incognitoAllowed,
-                         counts });
+          sendResponse({
+            ok: hostConnected,
+            connected: hostConnected,   // native host connectivity only
+            hostConnected,
+            scope: 'host',              // GUI/activation state is not observable
+            transport: activeTransport,
+            appVersion: pol.appVersion || '',
+            incognitoAllowed: !!local.incognitoAllowed,
+            counts,
+            error: lastNativeError || undefined
+          });
+          break;
+        }
+        case 'reconnect': {
+          // Explicit, bounded reconnection: clear backoff and try the native
+          // host once. No HTTP is attempted and errors are reported honestly.
+          resetNativeBackoff();
+          const ok = !!(await syncWithApp());
+          sendResponse({ ok, connected: ok, error: lastNativeError || undefined });
           break;
         }
         case 'getPolicy': {
@@ -1064,22 +1672,59 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 /* menus, commands, install/update, startup                            */
 /* ------------------------------------------------------------------ */
 
+let menusReady = false;
+let menusPromise = null;
+// removeAll() is asynchronous: creating the fixed IDs before removal
+// completes races the still-existing entries and surfaces duplicate-id
+// runtime.lastError noise. Sequence removal -> creation, support both
+// the callback and Promise shapes of the MV3 APIs, swallow lastError on
+// every path, and run at most once per worker instance (the flag resets
+// on worker restart, when initialize() calls this again).
 function ensureContextMenus() {
-  const menus = [
-    {
-      id: 'mydm-download',
-      title: 'Download with MyDM',
-      contexts: ['link', 'video', 'audio', 'selection', 'page', 'image']
-    },
-    {
-      id: 'mydm-grab-all',
-      title: 'Grab all links with MyDM',
-      contexts: ['page', 'link', 'selection']
+  if (menusReady) return menusPromise || Promise.resolve();
+  menusReady = true;
+  menusPromise = (async () => {
+    try {
+      if (chrome.contextMenus && typeof chrome.contextMenus.removeAll === 'function') {
+        await new Promise((resolve) => {
+          let settled = false;
+          const done = () => {
+            if (settled) return;
+            settled = true;
+            try { void chrome.runtime.lastError; } catch (e) { /* ignore */ }
+            resolve();
+          };
+          let maybe;
+          try { maybe = chrome.contextMenus.removeAll(done); } catch (e) { done(); return; }
+          if (maybe && typeof maybe.then === 'function') maybe.then(done, done);
+          else if (!settled) setTimeout(done, 250); // bounded grace for callback-style shims
+        });
+      }
+    } catch (e) { /* optional */ }
+    const menus = [
+      {
+        id: 'mydm-download',
+        title: 'Download with MyDM',
+        contexts: ['link', 'video', 'audio', 'selection', 'page', 'image']
+      },
+      {
+        id: 'mydm-grab-all',
+        title: 'Grab all links with MyDM',
+        contexts: ['page', 'link', 'selection']
+      }
+    ];
+    for (const menu of menus) {
+      try {
+        const created = chrome.contextMenus.create(menu);
+        if (created && typeof created.then === 'function') {
+          await created.catch(() => { try { void chrome.runtime.lastError; } catch (e) { /* ignore */ } });
+        } else {
+          try { void chrome.runtime.lastError; } catch (e) { /* ignore */ }
+        }
+      } catch (e) { /* already exists */ }
     }
-  ];
-  for (const menu of menus) {
-    try { chrome.contextMenus.create(menu); } catch (e) { /* already exists */ }
-  }
+  })();
+  return menusPromise;
 }
 
 chrome.runtime.onInstalled.addListener(async (details) => {

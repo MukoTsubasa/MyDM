@@ -1,5 +1,14 @@
 # MyDM
 
+> **Status update (18 December 2026):** This README describes the legacy
+> Python application and its Python browser extension (including its HTTP
+> fallback). For the current packaged native Edge/Chromium extension
+> (`com.mydm.host`, native-only packaged worker, durable-ack rules),
+> [`../native/BROWSER_EXTENSION.md`](../native/BROWSER_EXTENSION.md) is
+> authoritative; do not read the legacy fallback below as describing the
+> packaged build. Nothing here clears the parity gate or claims a native
+> rebuild.
+
 An experimental **C++/Win32 native preview** lives in [`native/`](native/README.md).
 It has separate state and is not yet a replacement for the installed Python
 1.0.2 Beta release; see its feature and safety limitations before testing it.

@@ -6,7 +6,10 @@ const vm = require('node:vm');
 const {spawn} = require('node:child_process');
 const {once} = require('node:events');
 
-const host = spawn(process.argv[2], ['--native-host'], {stdio: ['pipe', 'pipe', 'inherit']});
+const preview = process.argv[4] === 'preview';
+const args = preview ? ['chrome-extension://nihibmlkjbinhokgdnchoennmdihbije/', '--parent-window=0'] :
+                       ['--native-host'];
+const host = spawn(process.argv[2], args, {stdio: ['pipe', 'pipe', 'inherit']});
 const exited = once(host, 'exit');
 let receive, disconnect, onMessage, capture;
 let frames = Buffer.alloc(0);
@@ -44,8 +47,13 @@ const context = vm.createContext({
     runtime: {
       onMessage: {addListener(fn) {onMessage = fn;}},
       onStartup: noopEvent, onInstalled: noopEvent,
-      getManifest: () => ({version: '1.0'}),
-      connectNative(name) {assert.equal(name, 'com.mydm.host'); return port;},
+      getManifest: () => preview ? JSON.parse(fs.readFileSync(
+        require('node:path').join(require('node:path').dirname(process.argv[3]), 'manifest.json'),
+        'utf8')) : {version: '1.0'},
+      connectNative(name) {
+        assert.equal(name, 'com.mydm.host');
+        return port;
+      },
     },
     storage: {onChanged: noopEvent, local: {
       get: async defaults => {
@@ -98,6 +106,14 @@ async function run() {
   assert.equal(typeof status.counts.queued, 'number');
   const duplicate = await context.postToApp('enqueue', capture);
   assert.equal(duplicate.taskId, result.taskId);
+  if (preview) {
+    const failed = await context.postToApp('unsupported', {});
+    assert.equal(failed.ok, false);
+    // A dropped native host must not silently switch to HTTP.
+    disconnect?.();
+    const offline = await context.postToApp('ping', {});
+    assert.equal(offline.ok, false);
+  }
   assert.equal(fallbacks, 0);
   host.stdin.end();
   assert.equal((await exited)[0], 0);

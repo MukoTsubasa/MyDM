@@ -1,5 +1,14 @@
 # Live-Python → native-preview UI parity: non-theme work plan
 
+> **Status update (18 December 2026):** Retained as historical plan
+> evidence. For current packaged Edge/Chromium extension and native-host
+> claims (native-only `com.mydm.host`, popup status wording, size kinds,
+> manual/bulk durable-ack rules, cold-start sync and extension-only
+> staging), [`BROWSER_EXTENSION.md`](BROWSER_EXTENSION.md) is
+> authoritative; earlier extension statements below are superseded where
+> they conflict. Nothing here clears the parity gate or claims a native
+> rebuild.
+
 **Status: NOT visually equivalent. Replacement remains blocked.** This is a
 source audit, incorporating the reported live-window discrepancies; it is
 not a completed screenshot-by-screenshot measurement. The current preview is

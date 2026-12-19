@@ -141,3 +141,44 @@ class NativeResumeCheckpointTests(unittest.TestCase):
                 else:
                     self.assertEqual(rc, 0)
                     self.assertEqual(target.read_bytes(), BODY)
+
+    def _insert_paused_full_row(self, target, done, size):
+        with closing(sqlite3.connect(self.db)) as db:
+            job = db.execute(
+                "INSERT INTO native_jobs(url,path,filename,status,origin,"
+                "size,done) VALUES(?,?,?,'paused','manual',?,?)",
+                (self.base + "/full", str(target), target.name, size,
+                 done)).lastrowid
+            db.commit()
+        return job
+
+    def test_resume_with_complete_partial_and_existing_target_is_idempotent(self):
+        target = self.root / "already.bin"
+        target.write_bytes(BODY)
+        partial = self.root / "already.bin.part"
+        partial.write_bytes(BODY)
+        job = self._insert_paused_full_row(target, len(BODY), len(BODY))
+        self.assertEqual(self.invoke("--resume", job), 0)
+        self.assertEqual(target.read_bytes(), BODY)
+        self.assertFalse(partial.exists())
+        with closing(sqlite3.connect(self.db)) as db:
+            status, path = db.execute(
+                "SELECT status,path FROM native_jobs WHERE id=?",
+                (job,)).fetchone()
+        self.assertEqual(status, "completed")
+        self.assertEqual(pathlib.Path(path), target)
+
+    def test_resume_never_overwrites_a_different_existing_target(self):
+        target = self.root / "keep.bin"
+        target.write_bytes(b"unrelated")
+        partial = self.root / "keep.bin.part"
+        partial.write_bytes(BODY)
+        job = self._insert_paused_full_row(target, len(BODY), len(BODY))
+        self.assertEqual(self.invoke("--resume", job), 4)
+        self.assertEqual(target.read_bytes(), b"unrelated")
+        self.assertEqual(partial.read_bytes(), BODY)
+        with closing(sqlite3.connect(self.db)) as db:
+            status, code = db.execute(
+                "SELECT status,error_code FROM native_jobs WHERE id=?",
+                (job,)).fetchone()
+        self.assertEqual((status, code), ("error", "IO"))

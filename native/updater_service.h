@@ -838,12 +838,33 @@ inline ServiceResult rollback_after_failure(ServiceResult result,
                                             bool health_failed,
                                             bool install_failed);
 
+// The unsigned beta feed is restricted to regular files on a local disk.
+// A network share or a reparse point must not opt into this policy.
+inline bool local_beta_file(const std::wstring& path) {
+    if (path.size() < 4 || path[1] != L':' ||
+        (path[2] != L'\\' && path[2] != L'/') ||
+        path.find(L':', 2) != std::wstring::npos) return false;
+    std::wstring root = path.substr(0, 2) + L"\\";
+    if (GetDriveTypeW(root.c_str()) != DRIVE_FIXED) return false;
+    size_t pos = 3;
+    for (;;) {
+        size_t end = path.find_first_of(L"/\\", pos);
+        DWORD attr = GetFileAttributesW(path.substr(0, end).c_str());
+        if (attr == INVALID_FILE_ATTRIBUTES || (attr & FILE_ATTRIBUTE_REPARSE_POINT))
+            return false;
+        if (end == std::wstring::npos) return !(attr & FILE_ATTRIBUTE_DIRECTORY);
+        pos = end + 1;
+    }
+}
+
 inline FeedFetchFacts fetch_feed(const FeedSourceResolution& source,
                                  const UpdateServiceConfig& config) {
     FeedFetchFacts facts;
     if (source.kind == FeedSourceKind::local_file) {
-        facts.transport_ok = read_file_bounded(
-            utf8_to_wide(source.location), config.max_feed_bytes, facts.body);
+        auto path = utf8_to_wide(source.location);
+        facts.transport_ok = read_file_bounded(path, config.max_feed_bytes, facts.body);
+        facts.local_beta_source = facts.transport_ok && config.expected_publisher.empty() &&
+                                 local_beta_file(path);
         facts.http_status = facts.transport_ok ? 200 : 0;
         facts.content_type = "";
         return facts;
@@ -997,7 +1018,12 @@ inline ServiceResult run_update_check(const UpdateServiceConfig& config) {
     bool downloaded = false;
     std::int64_t measured = 0;
     int download_status = 0;
-    if (!config.local_package_path.empty()) {
+    if (prelim.local_beta) {
+        auto sibling = join_path_w(parent_dir_of(utf8_to_wide(source.location)),
+                                   utf8_to_wide(manifest.package));
+        downloaded = local_beta_file(sibling) &&
+                     copy_file_bounded(sibling, part_path, manifest.size, measured);
+    } else if (!config.local_package_path.empty()) {
         download_status = 200;
         downloaded = copy_file_bounded(config.local_package_path, part_path,
                                        manifest.size, measured);
@@ -1048,7 +1074,7 @@ inline ServiceResult run_update_check(const UpdateServiceConfig& config) {
         bool cb_ok = config.signature_callback(config.signature_ctx,
                                                staging_path, auth);
         if (!cb_ok) auth.checked = false;
-    } else {
+    } else if (!prelim.local_beta) {
         auth = verify_authenticode_file(staging_path, manifest.sha256,
                                         staged_hash,
                                         config.expected_publisher,
@@ -1241,6 +1267,11 @@ inline ServiceResult run_update_check(const UpdateServiceConfig& config) {
                           decision.missing_fact);
         }
     }
+    // The parent returns at app_not_exited. The detached helper still
+    // needs a non-empty --health-db argument for its post-swap self-test.
+    result.health_db_path = config.health_db_path.empty()
+        ? join_path_w(config.staging_dir, L"updater-health.sqlite3")
+        : config.health_db_path;
     // (estate.stage is now Stage::backed_up)
     // --- Install gate: elevation/wait decision + app-exited fact ---------
     ElevationWaitInput wait_in;
@@ -1301,10 +1332,7 @@ inline ServiceResult run_update_check(const UpdateServiceConfig& config) {
     facts.install_renamed = true;
     // (estate.stage is now Stage::health_check_pending)
     // --- Health check --------------------------------------------------------
-    std::wstring health_db = config.health_db_path.empty()
-        ? join_path_w(config.staging_dir, L"updater-health.sqlite3")
-        : config.health_db_path;
-    result.health_db_path = health_db;
+    const auto& health_db = result.health_db_path;
     delete_file_if_exists(health_db);
     ensure_parent_directory(health_db);
     DWORD health_exit = 0;

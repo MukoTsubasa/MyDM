@@ -167,6 +167,11 @@ struct FileInfoDialogInput {
     bool remember_visible = false; // legacy derivation kept for harness compat
     bool remember_checked = false;
     std::string size_display;      // caller-probed; "" -> em dash in dialog
+    // Optional nonblocking size probe polled by the dialog's timer. Return
+    // true once the worker finished and fill bytes (0 = unknown). Python
+    // probes inside the dialog (app/main.py:464-499); the caller owns the
+    // worker so this header never touches the network or blocks.
+    std::function<bool(std::int64_t& bytes)> poll_probed_size;
     bool has_dedicated_cookies = false;  // boolean only, by design
     // Python-faithful seams (app/main.py:369-374,383-390,421-448):
     // show_queue_panel is the config gate for the queue row (the legacy
@@ -524,6 +529,7 @@ constexpr int kInfoCancelBtn = 4211;
 constexpr int kInfoAddCategory = 4212;
 constexpr int kInfoPathHint = 4213;
 constexpr int kInfoSize = 4214;
+constexpr UINT_PTR kInfoProbeTimer = 2;
 
 struct FileInfoState {
     FileInfoDialogInput input;
@@ -534,6 +540,7 @@ struct FileInfoState {
     HWND path_hint = nullptr;
     HWND description = nullptr;
     HWND remember = nullptr;
+    HWND size_label = nullptr;
 };
 
 inline void collect_file_info(FileInfoState* state,
@@ -634,8 +641,10 @@ inline LRESULT CALLBACK file_info_proc(HWND hwnd, UINT msg, WPARAM wparam,
         std::wstring size_text = to_wide(in.size_display.empty()
                                              ? std::string("\xE2\x80\x94")
                                              : in.size_display);
-        add_control(L"STATIC", size_text.c_str(), SS_CENTER, 578, y_save + 2,
-                    88, 20, hwnd, kInfoSize, font);
+        state->size_label =
+            add_control(L"STATIC", size_text.c_str(), SS_CENTER, 578,
+                        y_save + 2, 88, 20, hwnd, kInfoSize, font);
+        if (in.poll_probed_size) SetTimer(hwnd, kInfoProbeTimer, 100, nullptr);
         const int y_rem = y_save + 34;
         state->remember = add_control(
             L"BUTTON",
@@ -662,6 +671,19 @@ inline LRESULT CALLBACK file_info_proc(HWND hwnd, UINT msg, WPARAM wparam,
                     28, hwnd, kInfoCancelBtn, font);
         update_file_info_path(state);
         if (state->save_as) SetFocus(state->save_as);
+        return 0;
+    }
+    if (msg == WM_TIMER && wparam == kInfoProbeTimer) {
+        std::int64_t bytes = 0;
+        if (!state->input.poll_probed_size ||
+            !state->input.poll_probed_size(bytes))
+            return 0;
+        KillTimer(hwnd, kInfoProbeTimer);
+        if (state->size_label)
+            SetWindowTextW(state->size_label,
+                           bytes > 0
+                               ? to_wide(format_size_display(bytes)).c_str()
+                               : L"\u2014");
         return 0;
     }
     if (msg == WM_COMMAND) {
@@ -742,6 +764,7 @@ inline LRESULT CALLBACK file_info_proc(HWND hwnd, UINT msg, WPARAM wparam,
         return 0;
     }
     if (msg == WM_DESTROY) {
+        KillTimer(hwnd, kInfoProbeTimer);
         PostQuitMessage(0);  // consumed by run_modal, like prompt_proc
         return 0;
     }

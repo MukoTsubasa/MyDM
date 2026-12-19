@@ -952,10 +952,43 @@ inline bool tls_handshake(SOCKET sock, TlsConnection& tls,
             set_result(res, Outcome::cancelled, "handshake");
             return false;
         }
+        // Hand Schannel only whole TLS records: a call spanning a partial
+        // record leaves the SSPI state machine mid-message and the next call
+        // (with a fresh buffer) fails with SEC_E_INVALID_PARAMETER. The
+        // record framing (type, version, uint16 length) is read here; the
+        // handshake itself is still entirely Schannel's.
+        std::size_t usable = 0;
+        while (inbuf.size() - usable >= 5) {
+            const std::size_t record_len =
+                (std::size_t(inbuf[usable + 3]) << 8) | inbuf[usable + 4];
+            if (inbuf.size() - usable - 5 < record_len) break;
+            usable += 5 + record_len;
+        }
+        if (usable == 0 && (tls.ctx.held || !inbuf.empty())) {
+            // Need more bytes before Schannel can make progress.
+            unsigned char chunk[16384];
+            int n = recv_raw(sock, chunk, sizeof(chunk), options, res, "handshake");
+            if (n < 0) {
+                if (res.outcome == Outcome::recv_failed)
+                    res.outcome = Outcome::tls_handshake_failed;
+                return false;
+            }
+            if (n == 0) {
+                set_result(res, Outcome::tls_handshake_failed, "handshake");
+                res.sc_error = SEC_E_ILLEGAL_MESSAGE;
+                return false;
+            }
+            inbuf.insert(inbuf.end(), chunk, chunk + n);
+            if (inbuf.size() > 256 * 1024) {
+                set_result(res, Outcome::tls_handshake_failed, "handshake");
+                return false;
+            }
+            continue;
+        }
         SecBuffer in_buffers[2] = {};
         SecBufferDesc in_desc{0, 0, nullptr};
-        if (!inbuf.empty()) {
-            in_buffers[0] = {static_cast<unsigned long>(inbuf.size()),
+        if (usable > 0) {
+            in_buffers[0] = {static_cast<unsigned long>(usable),
                              SECBUFFER_TOKEN, inbuf.data()};
             in_buffers[1] = {0, SECBUFFER_EMPTY, nullptr};
             in_desc = {SECBUFFER_VERSION, 2, in_buffers};
@@ -968,21 +1001,24 @@ inline bool tls_handshake(SOCKET sock, TlsConnection& tls,
         SECURITY_STATUS sc = InitializeSecurityContextA(
             &tls.cred.cred, tls.ctx.held ? &tls.ctx.ctx : nullptr,
             const_cast<char*>(server_name.c_str()), isc_flags, 0, SECURITY_NETWORK_DREP,
-            inbuf.empty() ? nullptr : &in_desc, 0,
+            usable == 0 ? nullptr : &in_desc, 0,
             &tls.ctx.ctx, &out_desc, &attrs, &expiry);
         tls.ctx.held = true;
         res.sc_error = sc;
 
-        // Leftover handshake bytes Schannel did not consume stay ours.
-        std::vector<unsigned char> leftover;
-        if (!inbuf.empty() && in_buffers[1].cbBuffer > 0 &&
-            in_buffers[1].pvBuffer) {
-            const unsigned char* left =
-                static_cast<const unsigned char*>(in_buffers[1].pvBuffer);
-            leftover.assign(left, left + in_buffers[1].cbBuffer);
-        }
-        if (out_buffer.cbBuffer > 0) {
-            if (!send_raw(sock, outbuf.data(), out_buffer.cbBuffer, options, res)) {
+        // SEC_I_INCOMPLETE_CREDENTIALS: the server requested a client
+        // certificate and none is configured. Retry with the same input;
+        // Schannel continues with an empty certificate. The output
+        // descriptor still holds its untouched capacity here, so nothing
+        // may be sent for this status (doing so corrupts the handshake).
+        if (sc == SEC_I_INCOMPLETE_CREDENTIALS) continue;
+
+        // Only a real token may be sent: the descriptor is caller-owned and
+        // still carries its capacity when Schannel produced nothing.
+        if (out_buffer.BufferType == SECBUFFER_TOKEN &&
+            out_buffer.cbBuffer > 0 && out_buffer.pvBuffer) {
+            if (!send_raw(sock, out_buffer.pvBuffer, out_buffer.cbBuffer,
+                          options, res)) {
                 res.failed_stage = "handshake";
                 if (res.outcome == Outcome::send_failed) res.outcome = Outcome::tls_handshake_failed;
                 return false;
@@ -998,6 +1034,17 @@ inline bool tls_handshake(SOCKET sock, TlsConnection& tls,
                                                  options.extra_root_store, res)) {
                     return false;
                 }
+            }
+            // Bytes Schannel did not consume (the EXTRA tail of the
+            // submitted records) plus any complete-record prefix held back
+            // above are post-handshake data for the stream reader.
+            std::vector<unsigned char> leftover;
+            if (!inbuf.empty()) {
+                std::size_t keep = 0;
+                if (in_buffers[1].BufferType == SECBUFFER_EXTRA)
+                    keep = in_buffers[1].cbBuffer;
+                if (keep > usable) keep = usable;
+                leftover.assign(inbuf.begin() + (usable - keep), inbuf.end());
             }
             tls.pending = leftover;
             return true;
@@ -1018,24 +1065,40 @@ inline bool tls_handshake(SOCKET sock, TlsConnection& tls,
             }
             return false;
         }
-        // Feed the next server flight (plus any leftover) back in.
-        unsigned char chunk[16384];
-        int n = recv_raw(sock, chunk, sizeof(chunk), options, res, "handshake");
-        if (n < 0) {
-            if (res.outcome == Outcome::recv_failed)
-                res.outcome = Outcome::tls_handshake_failed;
-            return false;
+        // Consume the input Schannel processed. SECBUFFER_EXTRA is the
+        // unconsumed tail of the submitted records (pvBuffer is unreliable:
+        // Schannel is observed to leave it NULL, so the length is
+        // authoritative, as in libcurl's Schannel backend).
+        // SECBUFFER_MISSING means nothing was consumed and the input must be
+        // resubmitted unchanged with more bytes appended. Bytes beyond the
+        // complete-record prefix are never dropped.
+        std::size_t keep = 0;
+        if (!inbuf.empty()) {
+            if (in_buffers[1].BufferType == SECBUFFER_EXTRA)
+                keep = in_buffers[1].cbBuffer;
+            else if (in_buffers[1].BufferType == SECBUFFER_MISSING)
+                keep = usable;
+            if (keep > usable) keep = usable;
         }
-        if (n == 0) {
-            set_result(res, Outcome::tls_handshake_failed, "handshake");
-            res.sc_error = SEC_E_ILLEGAL_MESSAGE;
-            return false;
-        }
-        inbuf = leftover;
-        inbuf.insert(inbuf.end(), chunk, chunk + n);
-        if (inbuf.size() > 256 * 1024) {
-            set_result(res, Outcome::tls_handshake_failed, "handshake");
-            return false;
+        inbuf.erase(inbuf.begin(), inbuf.begin() + (usable - keep));
+        {
+            unsigned char chunk[16384];
+            int n = recv_raw(sock, chunk, sizeof(chunk), options, res, "handshake");
+            if (n < 0) {
+                if (res.outcome == Outcome::recv_failed)
+                    res.outcome = Outcome::tls_handshake_failed;
+                return false;
+            }
+            if (n == 0) {
+                set_result(res, Outcome::tls_handshake_failed, "handshake");
+                res.sc_error = SEC_E_ILLEGAL_MESSAGE;
+                return false;
+            }
+            inbuf.insert(inbuf.end(), chunk, chunk + n);
+            if (inbuf.size() > 256 * 1024) {
+                set_result(res, Outcome::tls_handshake_failed, "handshake");
+                return false;
+            }
         }
     }
     set_result(res, Outcome::tls_handshake_failed, "handshake");

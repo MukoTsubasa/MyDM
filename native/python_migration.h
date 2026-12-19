@@ -71,8 +71,10 @@
 //    try_segmented): single-stream needs a known size, an exact checkpoint
 //    length and a strong ETag / valid HTTP date; segmented resume
 //    additionally requires a non-empty validator, segment_layout() validity
-//    (2..32 parts, contiguous idx 0..n-1 covering [0,size), current within
-//    [start,end+1]), a live probe matching size+validator, and a partial
+//    (2..32 parts forming a contiguous partition of [0,size) when sorted by
+//    start, unique non-negative idx values -- idx is a stable identity, not an
+//    ordering key, because a dynamic handoff appends a yielded tail -- current
+//    within [start,end+1]), a live probe matching size+validator, and a partial
 //    file whose length is exactly size (otherwise segments reset to 0).
 //
 // Segment policy (why Python segment rows are NEVER copied): Python

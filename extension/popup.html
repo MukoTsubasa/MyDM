@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <style>
-    body { width: 290px; font: 13px/1.4 system-ui, -apple-system, "Segoe UI", sans-serif;
+    body { width: 300px; font: 13px/1.4 system-ui, -apple-system, "Segoe UI", sans-serif;
            margin: 0; color: #e7ebf0; background: #171d26; }
     header { display: flex; align-items: center; gap: 9px; padding: 12px 14px;
              background: #222b38; border-bottom: 1px solid #354153; }
@@ -15,18 +15,21 @@
               background: #2a3341; margin-bottom: 6px; }
     .status.on { background: #173a29; color: #6ff0a6; }
     .status.off { background: #3a2020; color: #ff9b9b; }
-    .meta { color: #8d9aab; font-size: 11px; margin: 2px 0 10px; }
+    .meta { color: #8d9aab; font-size: 11px; margin: 2px 0 10px; min-height: 14px; }
     .counts { font-size: 12px; margin-bottom: 10px; color: #b9c4d2; }
     button { border: 0; border-radius: 7px; background: #3ddc84; color: #0b2a19;
              font-weight: 700; padding: 8px 10px; cursor: pointer; width: 100%;
              margin-bottom: 6px; }
     button:hover { background: #5ee89e; }
-    a { color: #7fb4ff; font-size: 12px; }
-    ul { list-style: none; padding: 0; margin: 8px 0; max-height: 120px; overflow: auto; }
+    .section { font-size: 10px; text-transform: uppercase; letter-spacing: .05em;
+               color: #8d9aab; margin: 10px 0 2px; }
+    ul { list-style: none; padding: 0; margin: 4px 0; max-height: 110px; overflow: auto; }
     li { font-size: 11px; color: #9fb0c4; border-top: 1px solid #2a3341;
          padding: 4px 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
     li.ok { color: #9fe8bf; }
-    small { color: #8d9aab; display: block; margin-top: 10px; line-height: 1.5; }
+    li.bad { color: #ffb3b3; }
+    li.skip { color: #d9c08a; }
+    small { color: #8d9aab; display: block; margin-top: 8px; line-height: 1.5; }
   </style>
 </head>
 <body>
@@ -35,17 +38,20 @@
     <b>MyDM</b>
   </header>
   <main>
-    <div id="status" class="status">Checking app…</div>
+    <div id="status" class="status" role="status" aria-live="polite">Checking native messaging host…</div>
     <div id="meta" class="meta"></div>
     <div id="counts" class="counts"></div>
     <label class="row"><input type="checkbox" id="capture"> Capture browser downloads</label>
     <label class="row"><input type="checkbox" id="detect"> Detect streaming video</label>
     <label class="row"><input type="checkbox" id="hls"> HLS playlist bridge (experimental)</label>
     <button id="bulk">Grab all links on this page…</button>
-    <button id="addpage">Download current page as file</button>
-    <ul id="recent"></ul>
-    <small id="appurl"></small>
-    <a href="#" id="openapp">Open app status page</a>
+    <button id="addpage">Add current page to MyDM</button>
+    <div class="section" id="recentHeading">Recent captures</div>
+    <ul id="recent" aria-labelledby="recentHeading"></ul>
+    <div class="section" id="skipHeading">Recent skips</div>
+    <ul id="recentSkips" aria-labelledby="skipHeading"></ul>
+    <small id="hostinfo"></small>
+    <small id="hostnote">Connected means the native messaging host (com.mydm.host) answered. The MyDM desktop window is separate and is not opened from this popup.</small>
   </main>
   <script src="popup.js"></script>
 </body>

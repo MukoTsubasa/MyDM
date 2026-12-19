@@ -39,7 +39,7 @@ try {
 & $Compiler c++ (Join-Path $root "main.cpp") $resource -target x86_64-windows-gnu `
     -std=c++20 -O2 -DNDEBUG @fixtureFlags `
     -municode "-Wl,--subsystem,windows" `
-    -lcomctl32 -lcomdlg32 -lwinhttp -lshell32 -lole32 -lgdi32 -lgdiplus -lws2_32 -lbcrypt -ldwmapi -luxtheme -lsecur32 -lcrypt32 -lwintrust -lwinmm -o $exe
+    -lcomctl32 -lcomdlg32 -lwinhttp -lshell32 -lole32 -lgdi32 -lgdiplus -lws2_32 -lbcrypt -ldwmapi -luxtheme -lsecur32 -lcrypt32 -lwintrust -lwinmm -ladvapi32 -o $exe
 if ($LASTEXITCODE -ne 0) { throw "Native build failed: $LASTEXITCODE" }
 # Detached updater (updater_service.h / detached_updater_main.cpp): exact
 # verified command from zip_extract.h docs, placed beside the output exe.

@@ -1,5 +1,6 @@
 param(
-    [string] $ExtensionId,
+    [string] $ExtensionId = "iomlkcbnpnamjpadiibpdkkkbfokcell",
+    [string] $HostExe = "$PSScriptRoot\out\release\staging\MyDMNative-1.0.2\MyDMHost.exe",
     [switch] $Unregister,
     [switch] $ManifestOnly
 )
@@ -8,7 +9,6 @@ $root = Split-Path -Parent $MyInvocation.MyCommand.Path
 $hostName = "com.mydm.preview.host"
 $configDir = Join-Path $env:APPDATA "MyDM"
 $manifestPath = Join-Path $configDir "$hostName.json"
-$hostExe = Join-Path $root "out\MyDMNative.exe"
 $keys = @(
     "Software\Google\Chrome\NativeMessagingHosts",
     "Software\Microsoft\Edge\NativeMessagingHosts",
@@ -18,7 +18,9 @@ $keys = @(
 if ($Unregister) {
     foreach ($base in $keys) {
         $path = "HKCU:\$base\$hostName"
-        if (Test-Path $path) { Remove-Item $path -Recurse -Force }
+        if ((Test-Path $path) -and (Get-Item $path).GetValue('') -eq $manifestPath) {
+            Remove-Item -LiteralPath $path -Force
+        }
     }
     if (Test-Path $manifestPath) { Remove-Item $manifestPath -Force }
     Write-Host "Removed the opt-in native preview host."
@@ -31,8 +33,16 @@ if (-not $ExtensionId) {
 if ($ExtensionId -notmatch '^[a-p]{32}$') {
     throw "Extension IDs are 32 characters using a-p only."
 }
-if (-not (Test-Path $hostExe)) {
-    throw "Build the preview first: powershell -File native\build.ps1"
+if ((Split-Path -Leaf $HostExe) -ne 'MyDMHost.exe' -or
+        -not (Test-Path -LiteralPath $HostExe -PathType Leaf) -or
+        -not (Test-Path -LiteralPath (Join-Path (Split-Path $HostExe) 'MyDM.exe') -PathType Leaf)) {
+    throw "Build the preview and run native\build_setup.ps1 first."
+}
+foreach ($base in $keys) {
+    $path = "HKCU:\$base\$hostName"
+    if (-not $ManifestOnly -and (Test-Path $path) -and (Get-Item $path).GetValue('') -ne $manifestPath) {
+        throw "Another native preview already owns $path"
+    }
 }
 
 New-Item -ItemType Directory -Force -Path $configDir | Out-Null
@@ -42,7 +52,7 @@ $manifest = [ordered]@{
     path = (Resolve-Path $hostExe).Path
     type = "stdio"
     allowed_origins = @("chrome-extension://$($ExtensionId.ToLower())/")
-    allowed_extensions = @("mydm@example.com")
+    allowed_extensions = @("mydm-preview@example.com")
 }
 # Write UTF-8 without a BOM; Chromium rejects a leading BOM in the manifest.
 $json = $manifest | ConvertTo-Json

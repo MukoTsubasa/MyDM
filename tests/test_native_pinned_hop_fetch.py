@@ -9,10 +9,12 @@ downgrade refusal, wrong TLS name before any HTTP byte, and the body cap.
 """
 import pathlib
 import shutil
+import socket
 import ssl
 import subprocess
 import tempfile
 import threading
+import time
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -171,6 +173,78 @@ class _HopServer:
             return [dict(e) for e in self.httpd.entries]
 
 
+class _FragmentingRelay:
+    """TCP relay that forwards the server->client direction in tiny chunks.
+
+    A real CDN/TCP flight arrives split across recv() calls. The pinned
+    transport must feed Schannel whole TLS records and retain the unconsumed
+    tail; without that, the second InitializeSecurityContext call starts
+    mid-record and fails with SEC_E_INVALID_PARAMETER.
+    """
+
+    def __init__(self, target_port, fragment=100, delay=0.001):
+        self.target_port = target_port
+        self.fragment = fragment
+        self.delay = delay
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.sock.bind(("127.0.0.1", 0))
+        self.sock.listen(4)
+        self.port = self.sock.getsockname()[1]
+        self.stopping = threading.Event()
+        self.conns = []
+        self.thread = threading.Thread(target=self._serve, daemon=True)
+
+    def start(self):
+        self.thread.start()
+        return self
+
+    def _serve(self):
+        while not self.stopping.is_set():
+            try:
+                client, _ = self.sock.accept()
+            except OSError:
+                return
+            upstream = socket.create_connection(("127.0.0.1", self.target_port))
+            self.conns += [client, upstream]
+            threading.Thread(target=self._pump, args=(client, upstream, False),
+                             daemon=True).start()
+            threading.Thread(target=self._pump, args=(upstream, client, True),
+                             daemon=True).start()
+
+    def _pump(self, src, dst, fragment):
+        try:
+            while True:
+                data = src.recv(4096)
+                if not data:
+                    break
+                if fragment:
+                    for index in range(0, len(data), self.fragment):
+                        dst.sendall(data[index:index + self.fragment])
+                        time.sleep(self.delay)
+                else:
+                    dst.sendall(data)
+        except OSError:
+            pass
+        finally:
+            try:
+                dst.shutdown(socket.SHUT_WR)
+            except OSError:
+                pass
+
+    def stop(self):
+        self.stopping.set()
+        try:
+            self.sock.close()
+        except OSError:
+            pass
+        for conn in self.conns:
+            try:
+                conn.close()
+            except OSError:
+                pass
+
+
 class PinnedHopFetchTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -262,6 +336,16 @@ class PinnedHopFetchTests(unittest.TestCase):
         self.assertEqual(len(second.entries), 1)
         self.assertEqual(second.entries[0]["peer_ip"], "127.0.0.1")
         self.assertIsNone(second.entries[0]["referer"])
+
+    def test_fragmented_tls_server_flight(self):
+        # The real CDN flight arrives split across recv() calls; the pinned
+        # handshake must reassemble it instead of dropping the pending input.
+        secure = self.server(tls=True, cert=self.cert, key=self.key)
+        relay = _FragmentingRelay(secure.port).start()
+        self.addCleanup(relay.stop)
+        data = self.run_hop("https", relay, self.der)
+        self.assertEqual(data["outcome"], "ok")
+        self.assertEqual(data["body"], MARKER.decode())
 
     def test_https_sni_and_wrong_name_before_http(self):
         good = self.server(tls=True, cert=self.cert, key=self.key)

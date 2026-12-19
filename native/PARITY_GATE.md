@@ -1,5 +1,21 @@
 # Native replacement gate — audit
 
+> **Status update (19 December 2026):** The functional engine-parity stages
+> are complete; `native/PARITY_STATUS.md` is the current status register.
+> `ui_parity` and `download_dns_pinning` remain deferred at the user's
+> request, so this gate still reports BLOCKED on those two. The audit below
+> is retained as history, not as the current verdict.
+
+> **Status update (18 December 2026):** Retained as historical audit
+> evidence; the gate verdict is whatever `native/parity_gate.py` reports
+> and is **not** cleared by the extension work. For current packaged
+> Edge/Chromium extension and native-host claims (native-only
+> `com.mydm.host`, popup status wording, size kinds, durable-ack
+> manual/bulk rules, cold-start sync and extension-only staging),
+> [`BROWSER_EXTENSION.md`](BROWSER_EXTENSION.md) is authoritative;
+> earlier extension/desktop-window/HTTP-fallback statements below are
+> superseded where they conflict. No native rebuild is implied.
+
 > **Stage AQ note:** The historical audit below predates the current wiring.
 > Run `python native/parity_gate.py --json` for the present verdict (currently
 > 16 inventory gates, two blocking). After Stage AO's 562-test run,

@@ -1,152 +1,80 @@
-param(
-    [string] $RegistryRoot = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\MyDMBetaNative",
-    [switch] $StopProcesses,
-    [switch] $Full,
-    [switch] $WhatIf
-)
+# Native-only uninstall wrapper.
+# It never launches the legacy Python uninstaller through a shared path:
+# the native Apps registration, the registered UninstallString, matching
+# local/external helper hashes and the installed MyDM.exe embedded native
+# identity are all required before the helper is started.
+[CmdletBinding(SupportsShouldProcess)]
+param([switch] $Full)
 $ErrorActionPreference = "Stop"
-
-function Invoke-Step {
-    param([string] $Description, [scriptblock] $Action)
-    if ($WhatIf) { Write-Host "What if: $Description" } else { & $Action }
+$key = 'HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\MyDMBeta'
+$entry = Get-ItemProperty -LiteralPath $key -ErrorAction Stop
+$install = $entry.InstallLocation
+if (-not $install) { throw "No native MyDM registration was found. Use Settings > Apps." }
+$local = Join-Path $install 'MyDMUninstall.exe'
+$external = Join-Path $env:LOCALAPPDATA 'MyDM\uninstaller\MyDMUninstall.exe'
+$expected = '"' + $external + '"'
+if ($entry.UninstallString -ne $expected) {
+    throw "The registered uninstall command does not match the native helper."
 }
-
-$appData = if ($env:APPDATA) { $env:APPDATA } else { Join-Path $env:USERPROFILE "AppData\Roaming" }
-$localData = if ($env:LOCALAPPDATA) { $env:LOCALAPPDATA } else { Join-Path $env:USERPROFILE "AppData\Local" }
-$userProfile = if ($env:USERPROFILE) { $env:USERPROFILE } else { [Environment]::GetFolderPath("UserProfile") }
-
-if (-not (Test-Path -LiteralPath $RegistryRoot)) {
-    Write-Host "No MyDM entry at $RegistryRoot; nothing to uninstall."
-    exit 0
-}
-$recorded = (Get-ItemProperty -LiteralPath $RegistryRoot -Name "InstallLocation" `
-    -ErrorAction SilentlyContinue).InstallLocation
-if (-not $recorded) { throw "Registry entry has no InstallLocation: $RegistryRoot" }
-$installFull = [IO.Path]::GetFullPath($recorded)
-$driveRoot = [IO.Path]::GetPathRoot($installFull)
-if ($installFull -eq $driveRoot) { throw "Refusing to remove a drive root: $installFull" }
-# Only ever delete the recorded install directory, never a user-data/protected root.
-$protected = @(
-    [IO.Path]::GetFullPath($appData),
-    [IO.Path]::GetFullPath($localData),
-    [IO.Path]::GetFullPath($userProfile),
-    [IO.Path]::GetFullPath((Join-Path $appData "MyDM")),
-    [IO.Path]::GetFullPath((Join-Path $localData "MyDM"))
-)
-if ($protected -contains $installFull) {
-    throw "Refusing to remove a protected folder: $installFull"
-}
-$exe = Join-Path $installFull "MyDM.exe"
-$configDir = Join-Path $appData "MyDM"
-$nativeDb = Join-Path (Join-Path $localData "MyDM") "native-preview.sqlite3"
-$myPath = [IO.Path]::GetFullPath($MyInvocation.MyCommand.Path)
-$uninstallCopy = [IO.Path]::GetFullPath(
-    (Join-Path (Join-Path $localData "MyDM") "uninstaller\uninstall.ps1"))
-
-if ($StopProcesses) {
-    Invoke-Step "stop MyDM/MyDMHost processes" {
-        foreach ($name in @("MyDM", "MyDMHost")) {
-            Get-Process -Name $name -ErrorAction SilentlyContinue |
-                Stop-Process -Force -ErrorAction SilentlyContinue
-        }
-        Start-Sleep -Milliseconds 300
+foreach ($file in $local, $external) {
+    if (-not (Test-Path -LiteralPath $file -PathType Leaf)) {
+        throw "Native uninstall helper not found: $file"
+    }
+    if ((Get-Item -LiteralPath $file).Attributes -band [IO.FileAttributes]::ReparsePoint) {
+        throw "Refusing a linked uninstall helper: $file"
     }
 }
-
-# Find only the manifests that point at this installed exe; remove their host
-# keys too. Other JSON files in %APPDATA%\MyDM are user data and stay.
-$hostNames = @()
-if (Test-Path -LiteralPath $configDir -PathType Container) {
-    foreach ($file in Get-ChildItem -LiteralPath $configDir -Filter "*.json" -File `
-            -ErrorAction SilentlyContinue) {
-        try {
-            $data = Get-Content -LiteralPath $file.FullName -Raw -Encoding UTF8 |
-                ConvertFrom-Json
-            if ($data.type -eq "stdio" -and $data.path -and
-                    [IO.Path]::GetFullPath([string]$data.path) -ieq $exe) {
-                $hostNames += [string]$data.name
-            }
-        } catch { }
-    }
+if ((Get-FileHash -LiteralPath $local).Hash -ne (Get-FileHash -LiteralPath $external).Hash) {
+    throw "The external uninstall helper does not match the installed copy."
 }
-foreach ($hostName in $hostNames) {
-    if (-not $hostName) { continue }
-    $manifestPath = Join-Path $configDir "$hostName.json"
-    Invoke-Step "remove native messaging manifest $manifestPath" {
-        if (Test-Path -LiteralPath $manifestPath) { Remove-Item -LiteralPath $manifestPath -Force }
-    }
-    foreach ($base in @(
-            "Software\Google\Chrome\NativeMessagingHosts",
-            "Software\Microsoft\Edge\NativeMessagingHosts",
-            "Software\Mozilla\NativeMessagingHosts")) {
-        $keyPath = "HKCU:\$base\$hostName"
-        Invoke-Step "remove native host key $keyPath" {
-            if (Test-Path -LiteralPath $keyPath) {
-                Remove-Item -LiteralPath $keyPath -Recurse -Force
-            }
-        }
-    }
+$appExe = Join-Path $install 'MyDM.exe'
+if (-not (Test-Path -LiteralPath $appExe -PathType Leaf)) {
+    throw "Installed MyDM.exe not found: $appExe"
 }
-
-$shortcutName = (Get-ItemProperty -LiteralPath $RegistryRoot -Name "ShortcutName" `
-    -ErrorAction SilentlyContinue).ShortcutName
-if (-not $shortcutName) { $shortcutName = "MyDM" }
-$desktopLnk = Join-Path $userProfile "Desktop\$shortcutName.lnk"
-$startMenuDir = Join-Path $appData "Microsoft\Windows\Start Menu\Programs\$shortcutName"
-Invoke-Step "remove MyDM shortcuts" {
-    foreach ($path in @($desktopLnk,
-            (Join-Path $startMenuDir "$shortcutName.lnk"),
-            (Join-Path $startMenuDir "Uninstall $shortcutName.lnk"))) {
-        if (Test-Path -LiteralPath $path) { Remove-Item -LiteralPath $path -Force }
-    }
-    if (Test-Path -LiteralPath $startMenuDir -PathType Container) {
-        $left = Get-ChildItem -LiteralPath $startMenuDir -Force -ErrorAction SilentlyContinue
-        if (-not $left) { Remove-Item -LiteralPath $startMenuDir -Force }
-    }
+if (-not ("MyDmIdentityProbe" -as [type])) {
+    Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+public static class MyDmIdentityProbe {
+    [DllImport("kernel32", SetLastError = true, CharSet = CharSet.Unicode)]
+    public static extern IntPtr LoadLibraryEx(string file, IntPtr reserved, uint flags);
+    [DllImport("kernel32", SetLastError = true)]
+    public static extern IntPtr FindResource(IntPtr module, IntPtr name, IntPtr type);
+    [DllImport("kernel32", SetLastError = true)]
+    public static extern IntPtr LoadResource(IntPtr module, IntPtr resource);
+    [DllImport("kernel32", SetLastError = true)]
+    public static extern IntPtr LockResource(IntPtr resource);
+    [DllImport("kernel32", SetLastError = true)]
+    public static extern uint SizeofResource(IntPtr module, IntPtr resource);
+    [DllImport("kernel32")]
+    public static extern bool FreeLibrary(IntPtr module);
 }
-
-$runKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run"
-Invoke-Step "remove MyDM autostart entry when owned by this install" {
-    if (Test-Path -LiteralPath $runKey) {
-        $value = (Get-ItemProperty -LiteralPath $runKey -Name "MyDM" `
-            -ErrorAction SilentlyContinue).MyDM
-        if ($value -and $value.ToString() -like "*$installFull*") {
-            Remove-ItemProperty -LiteralPath $runKey -Name "MyDM" -ErrorAction SilentlyContinue
-        }
+"@
+}
+$module = [MyDmIdentityProbe]::LoadLibraryEx($appExe, [IntPtr]::Zero, 0x22)
+if ($module -eq [IntPtr]::Zero) { throw "Cannot read the installed MyDM identity." }
+try {
+    $resource = [MyDmIdentityProbe]::FindResource($module, [IntPtr]4200, [IntPtr]10)
+    if ($resource -eq [IntPtr]::Zero) { throw "The installed MyDM has no embedded identity." }
+    $pointer = [MyDmIdentityProbe]::LockResource(
+        [MyDmIdentityProbe]::LoadResource($module, $resource))
+    $size = [MyDmIdentityProbe]::SizeofResource($module, $resource)
+    if ($pointer -eq [IntPtr]::Zero -or $size -eq 0 -or $size -gt 8192) {
+        throw "The installed MyDM identity is malformed."
     }
+    $bytes = New-Object byte[] $size
+    [Runtime.InteropServices.Marshal]::Copy($pointer, $bytes, 0, $size)
+    $identity = [Text.Encoding]::UTF8.GetString($bytes) | ConvertFrom-Json
+} finally {
+    [MyDmIdentityProbe]::FreeLibrary($module) | Out-Null
 }
-
-Invoke-Step "remove Apps/Uninstall entry $RegistryRoot" {
-    if (Test-Path -LiteralPath $RegistryRoot) {
-        Remove-Item -LiteralPath $RegistryRoot -Recurse -Force
-    }
+if ($identity.product -ne 'MyDM' -or $identity.edition -ne 'native-preview' -or
+        $identity.channel -ne 'beta') {
+    throw "The installed MyDM identity is not a native MyDM Beta record."
 }
-
-Invoke-Step "delete recorded install folder $installFull" {
-    if (Test-Path -LiteralPath $installFull) {
-        Remove-Item -LiteralPath $installFull -Recurse -Force
-    }
+$options = @('--yes')
+if ($Full) { $options += '--full' }
+if ($PSCmdlet.ShouldProcess($external, 'Uninstall MyDM Beta (native identity required)')) {
+    $p = Start-Process -FilePath $external -ArgumentList $options -Wait -PassThru
+    if ($p.ExitCode) { throw "Native uninstall failed ($($p.ExitCode))." }
 }
-
-if ($Full) {
-    Invoke-Step "remove user data (full uninstall)" {
-        if (Test-Path -LiteralPath $configDir) {
-            Remove-Item -LiteralPath $configDir -Recurse -Force
-        }
-        foreach ($path in @($nativeDb, "$nativeDb-wal", "$nativeDb-shm")) {
-            if (Test-Path -LiteralPath $path) { Remove-Item -LiteralPath $path -Force }
-        }
-    }
-}
-
-# The registered uninstaller lives outside the install tree; delete that copy
-# after this process exits (it cannot remove itself while running).
-if (-not $WhatIf -and $myPath -ieq $uninstallCopy) {
-    $uninstallerDir = Split-Path -Parent $uninstallCopy
-    $cleanup = 'ping -n 3 127.0.0.1 >nul & del /f /q "' + $myPath +
-               '" & rmdir /q "' + $uninstallerDir + '" 2>nul'
-    Start-Process -WindowStyle Hidden -FilePath $env:ComSpec `
-        -ArgumentList "/c", $cleanup
-}
-
-Write-Host "Uninstalled MyDM from $installFull"

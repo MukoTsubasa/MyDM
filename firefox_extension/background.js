@@ -1,6 +1,7 @@
 /* Firefox WebExtension background script. Uses the promise-based browser.* API. */
 
-const HOST_NAME = 'com.mydm.host';
+const NATIVE_PREVIEW = browser.runtime.getManifest().short_name === 'MyDM Native';
+const HOST_NAME = NATIVE_PREVIEW ? 'com.mydm.preview.host' : 'com.mydm.host';
 const DEFAULT_APP_URL = 'http://127.0.0.1:20260';
 
 browser.storage.local.get({
@@ -66,7 +67,7 @@ async function postToApp(path, payload) {
     });
     if (result && result.ok) return result;
   }
-  return httpPost(path, payload);
+  return NATIVE_PREVIEW ? { ok: false, error: 'Native host unavailable' } : httpPost(path, payload);
 }
 
 async function sendToApp(payload) {
@@ -74,6 +75,7 @@ async function sendToApp(payload) {
 }
 
 async function pingApp() {
+  if (NATIVE_PREVIEW) return postToApp('/ping', { action: 'ping' });
   const { appUrl } = await browser.storage.local.get({ appUrl: DEFAULT_APP_URL });
   try {
     const response = await fetch((appUrl || DEFAULT_APP_URL) + '/ping', { cache: 'no-store' });
@@ -99,6 +101,7 @@ async function enqueue({ url, filename, referer, source }) {
   if (!/^https?:\/\//i.test(url || '')) return { ok: false };
   const result = await sendToApp({
     action: 'enqueue',
+    captureId: crypto.randomUUID(),
     url,
     filename: clean(filename),
     referer: referer || '',
@@ -106,7 +109,7 @@ async function enqueue({ url, filename, referer, source }) {
     cookies: await cookiesFor(url),
     media: false
   });
-  if (result && result.ok) {
+  if (result && result.ok && browser.notifications) {
     browser.notifications.create({
       type: 'basic', iconUrl: browser.runtime.getURL('icons/icon48.png'),
       title: 'MyDM', message: `Queued: ${clean(filename) || new URL(url).hostname}`

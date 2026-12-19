@@ -1,5 +1,15 @@
 # XDM source review: improvements to MyDM browser capture
 
+> **Status update (18 December 2026):** Retained as historical review
+> evidence. For current packaged Edge/Chromium extension and native-host
+> claims (native-only `com.mydm.host`, popup status wording, observed-GET
+> evidence rules, size kinds, durable-ack manual/bulk rules, cold-start
+> sync and extension-only staging),
+> [`native/BROWSER_EXTENSION.md`](native/BROWSER_EXTENSION.md) is
+> authoritative; earlier capture/HTTP-fallback statements below are
+> superseded where they conflict. Nothing here clears the parity gate or
+> claims a native rebuild.
+
 **Review only; no capture code changed.** Examined
 [`subhra74/xdm`](https://github.com/subhra74/xdm) at
 [`6803fec37c1530ccad0d69be31eccbffad98da3b`](https://github.com/subhra74/xdm/commit/6803fec37c1530ccad0d69be31eccbffad98da3b)

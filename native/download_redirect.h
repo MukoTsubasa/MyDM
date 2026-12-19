@@ -391,6 +391,7 @@ struct DownloadFetchRequest {
     // redirect branch is only safe when nothing anywhere is committed.
     http_parity::RangeRequest range{};
     std::wstring saved_validator; // row.validator-shaped selected value
+    bool ignore_last_modified = false; // S8: date-only changes keep bytes
     // Captured headers to replay, already caller-filtered. Range / If-Range /
     // Host / Content-Length / Transfer-Encoding / Connection /
     // Proxy-Authorization entries are dropped defensively, as are entries
@@ -679,6 +680,7 @@ struct SegmentTransferRequest {
     std::uint64_t known_total = 0;            // row.size (0 = unknown)
     bool has_saved_bytes = true; // other segments may hold committed bytes
     std::wstring saved_validator;
+    bool ignore_last_modified = false; // S8: date-only changes keep bytes
     std::vector<std::pair<std::wstring, std::wstring>> headers;
     std::wstring user_agent = L"MyDM Native/0.1";
     DWORD access_type = WINHTTP_ACCESS_TYPE_DEFAULT_PROXY;
@@ -713,6 +715,7 @@ struct SingleStreamTransferRequest {
     std::uint64_t known_total = 0; // row.size (0 = unknown)
     bool has_saved_bytes = false;  // defaults to done_offset > 0 in caller
     std::wstring saved_validator;
+    bool ignore_last_modified = false; // S8: date-only changes keep bytes
     std::vector<std::pair<std::wstring, std::wstring>> headers;
     std::wstring user_agent = L"MyDM Native/0.1";
     DWORD access_type = WINHTTP_ACCESS_TYPE_DEFAULT_PROXY;
@@ -768,9 +771,14 @@ inline std::wstring ascii_lower(std::wstring text) {
 
 inline bool droppable_header(const std::wstring& name) {
     std::wstring key = ascii_lower(name);
+    // Framing and hop-by-hop fields are never replayed from a capture: the
+    // transport generates its own. Range/If-Range stay listed because probes
+    // generate their own range too.
     return key == L"range" || key == L"if-range" || key == L"host" ||
            key == L"content-length" || key == L"transfer-encoding" ||
-           key == L"connection" || key == L"proxy-authorization";
+           key == L"connection" || key == L"proxy-authorization" ||
+           key == L"expect" || key == L"te" || key == L"trailer" ||
+           key == L"keep-alive" || key == L"upgrade";
 }
 
 inline bool header_token_ok(const std::wstring& name, const std::wstring& value) {
@@ -927,12 +935,15 @@ inline FetchResult fetch_download(const DownloadFetchRequest& request) {
 #endif
 
     http_parity::RangeRequest effective = request.range;
+
+    effective.ignore_last_modified = request.ignore_last_modified;
     http_parity::Validator<wchar_t> saved =
         http_parity::saved_validator(std::wstring_view(request.saved_validator));
     std::wstring current_url = request.url;
     std::uint64_t write_offset = effective.ranged ? effective.start : 0;
     bool include_range = effective.ranged;
-    bool include_if_range = effective.ranged && bool(saved);
+    bool include_if_range = effective.ranged &&
+        http_parity::send_if_range(saved, request.ignore_last_modified);
     std::vector<std::pair<std::wstring, std::wstring>> headers;
     for (const auto& [name, value] : request.headers) {
         if (detail::droppable_header(name) ||
@@ -1522,6 +1533,7 @@ inline FetchResult fetch_download(const DownloadFetchRequest& request) {
             input.hops_followed = result.redirect_count;
             input.max_hops = request.max_hops;
             input.saved_validator = saved;
+    input.ignore_last_modified = request.ignore_last_modified;
             http_parity::DownloadRedirectDecision phase1 =
                 http_parity::assess_download_redirect(input);
             if (phase1.action == http_parity::DownloadRedirectAction::reject) {
@@ -1620,7 +1632,8 @@ inline FetchResult fetch_download(const DownloadFetchRequest& request) {
                 } else {
                     effective.ranged = true;
                     include_range = true;
-                    include_if_range = request.preserve_segment_bounds && bool(saved);
+                    include_if_range = request.preserve_segment_bounds &&
+        http_parity::send_if_range(saved, request.ignore_last_modified);
                 }
                 current_url = target_wide;
                 ++result.redirect_count;
@@ -1637,7 +1650,8 @@ inline FetchResult fetch_download(const DownloadFetchRequest& request) {
                 effective.has_saved_bytes = false;
             }
             include_range = true;
-            include_if_range = phase2.keep_range_if_range && bool(saved);
+            include_if_range = phase2.keep_range_if_range &&
+        http_parity::send_if_range(saved, request.ignore_last_modified);
             current_url = target_wide;
             ++result.redirect_count;
             continue;
@@ -2108,6 +2122,7 @@ inline TransferOutcome fetch_for_segment(const SegmentTransferRequest& req) {
     core.range.known_total = req.known_total;
     core.range.ranged = true;
     core.range.has_saved_bytes = req.has_saved_bytes;
+    core.range.ignore_last_modified = req.ignore_last_modified;
     core.saved_validator = req.saved_validator;
     core.headers = req.headers;
     core.user_agent = req.user_agent;
@@ -2139,6 +2154,7 @@ inline TransferOutcome fetch_for_single_stream(
     core.range.known_total = req.known_total;
     core.range.ranged = req.done_offset > 0;
     core.range.has_saved_bytes = req.has_saved_bytes || req.done_offset > 0;
+    core.range.ignore_last_modified = req.ignore_last_modified;
     core.saved_validator = req.saved_validator;
     core.headers = req.headers;
     core.user_agent = req.user_agent;

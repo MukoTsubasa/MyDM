@@ -1,5 +1,15 @@
 # MyDM — Complete Project Guide & Source Archive
 
+> **Status update (18 December 2026):** Retained as a historical snapshot,
+> including embedded source. For current packaged Edge/Chromium extension
+> and native-host claims (native-only `com.mydm.host`, packaged extension
+> ID, popup status wording, size kinds, durable-ack manual/bulk rules,
+> cold-start sync and extension-only staging),
+> [`native/BROWSER_EXTENSION.md`](native/BROWSER_EXTENSION.md) is
+> authoritative; earlier extension/desktop-window/HTTP-fallback statements
+> below are superseded where they conflict. Nothing here clears the parity
+> gate or claims a native rebuild.
+
 > **Maintenance note (20 November 2026):** This document's embedded source is
 > a historical snapshot, not the live code. The current source is in `app/`
 > and `core/`. Subsequent work added XDM-inspired controls and a completion

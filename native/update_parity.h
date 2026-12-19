@@ -20,9 +20,8 @@
 // This is deliberately stricter than the legacy Python local-feed checker
 // (app/updater.py), which accepts a local package name, zeroes malformed
 // version parts, and treats bad size/hash as hard errors only after a
-// version/channel match. A native manifest must carry an HTTPS
-// download_url, architecture, non-placeholder signature fields when a
-// signature is required, and strictly numeric versions.
+// version/channel match. Only a local native beta feed may name a sibling
+// ZIP without an HTTPS URL. Network feeds always require HTTPS.
 
 #include "json.h"
 
@@ -224,7 +223,7 @@ struct Manifest {
     std::string channel;
     std::string architecture;
     std::string package;      // bare .zip basename
-    std::string download_url; // required https:// URL (native-only requirement)
+    std::string download_url;
     std::string sha256;
     std::int64_t size = 0;
     bool has_size = false;
@@ -232,6 +231,7 @@ struct Manifest {
     std::string signature_key_id;
     std::string notes;
     std::string published;
+    bool local_beta = false; // transport fact, never parsed from the manifest
 };
 
 struct Expected {
@@ -267,10 +267,20 @@ enum class RejectReason {
     hash_mismatch,
 };
 
+inline bool local_beta_package(const Manifest& m, const Expected& e) {
+    return m.local_beta && m.channel == "beta" && e.channel == "beta" &&
+           !e.signature_required && e.trusted_key_id.empty() &&
+           m.signature.empty() && m.signature_key_id.empty() &&
+           m.download_url.empty() && version_token_valid(m.version) &&
+           m.package == "MyDMNative-" + m.version + ".zip";
+}
+
 inline RejectReason signature_reject(const Manifest& m, const Expected& e,
                                      SignatureVerification v) {
     if (v == SignatureVerification::failed)
         return RejectReason::signature_failed;
+    if (v == SignatureVerification::not_checked && local_beta_package(m, e))
+        return RejectReason::none;
     if (v == SignatureVerification::placeholder_key ||
         is_placeholder_token(m.signature_key_id) ||
         is_placeholder_token(m.signature))
@@ -331,7 +341,7 @@ inline ManifestDecision validate_manifest(
         d.reason = RejectReason::same_version;
         return d;
     }
-    if (!valid_https_url(m.download_url))
+    if (!valid_https_url(m.download_url) && !local_beta_package(m, e))
         return reject(RejectReason::invalid_download_url);
     if (!valid_package_name(m.package))
         return reject(RejectReason::invalid_package_name);
@@ -873,6 +883,7 @@ struct StagedPlanInput {
 };
 struct StagedPlan {
     bool allowed = false;
+    bool local_beta = false;
     PlanRejectReason reason = PlanRejectReason::manifest_rejected;
     RejectReason manifest_reason = RejectReason::invalid_version;
     InstallRejectReason install_reason = InstallRejectReason::wrong_stage;
@@ -902,6 +913,7 @@ inline StagedPlan build_staged_plan(const StagedPlanInput& in) {
     p.candidate_version = in.manifest.version;
     p.projected_backup = in.backup;
     auto md = validate_manifest(in.manifest, eff, in.signature_verification);
+    p.local_beta = local_beta_package(in.manifest, eff);
     p.manifest_reason = md.reason;
     if (!md.accepted()) { p.reason = PlanRejectReason::manifest_rejected; return p; }
     p.package_sha256 = md.normalized_sha256;
@@ -949,17 +961,19 @@ inline StagedPlan build_staged_plan(const StagedPlanInput& in) {
     step(PlanStepKind::download_to_staging, S::manifest_validated,
          E::download_complete, p.staging_path,
          {"stage:manifest_validated", "manifest_accepted",
-          "https_download_url", "staging_target_not_running_exe"});
+          p.local_beta ? "local_beta_sibling" : "https_download_url",
+          "staging_target_not_running_exe"});
     step(PlanStepKind::verify_size, S::downloaded, std::nullopt, p.staging_path,
          {"stage:downloaded", "staged_package_exists"});
     step(PlanStepKind::verify_hash, S::downloaded, std::nullopt, p.staging_path,
          {"stage:downloaded", "size_verified"});
     step(PlanStepKind::verify_signature, S::downloaded, E::verification_passed,
          p.staging_path,
-         {"stage:downloaded", "hash_verified", "signature_not_placeholder"});
+          {"stage:downloaded", "hash_verified",
+           p.local_beta ? "local_beta_policy" : "signature_not_placeholder"});
     step(PlanStepKind::stage_verified_package, S::verified, E::staging_copied,
          p.staging_path,
-         {"stage:verified", "size_hash_signature_verified"});
+          {"stage:verified", p.local_beta ? "size_hash_verified" : "size_hash_signature_verified"});
     step(PlanStepKind::backup_current_exe, S::staged, std::nullopt,
          p.backup_exe_filename,
          {"stage:staged", "current_exe_known_good", "no_registration_switch"});
@@ -1242,6 +1256,7 @@ struct FeedFetchFacts {
     std::string body;
     SignatureVerification signature_verification =
         SignatureVerification::not_checked;
+    bool local_beta_source = false;
 };
 enum class FeedFetchReject {
     none, unreachable_feed, http_status_not_200, non_json_body,
@@ -1291,6 +1306,9 @@ inline FeedFetchDecision evaluate_feed_fetch(const FeedFetchFacts& f,
         return d;
     }
     d.has_manifest = true;
+    d.manifest.local_beta = f.local_beta_source && !root.get("download_url") &&
+                            !root.get("url") && !root.get("signature") &&
+                            !root.get("signature_key_id") && !root.get("key_id");
     d.manifest_decision = validate_manifest(d.manifest, e, f.signature_verification);
     d.outcome = d.manifest_decision.outcome;
     d.manifest_reason = d.manifest_decision.reason;
@@ -1396,6 +1414,7 @@ struct ExecutorStep {
 };
 struct ExecutorChecklist {
     bool allowed = false;
+    bool local_beta = false;
     PlanRejectReason reason = PlanRejectReason::manifest_rejected;
     std::vector<ExecutorStep> steps; // empty unless allowed
     std::string staging_path;
@@ -1412,6 +1431,7 @@ inline ExecutorChecklist build_executor_checklist(const StagedPlan& plan) {
     c.candidate_version = plan.candidate_version;
     c.package_sha256 = plan.package_sha256;
     c.package_size = plan.package_size;
+    c.local_beta = plan.local_beta;
     if (!plan.allowed || plan.steps.empty()) return c;
     for (const PlanStep& s : plan.steps) {
         ExecutorStep step;
@@ -1421,6 +1441,15 @@ inline ExecutorChecklist build_executor_checklist(const StagedPlan& plan) {
         step.completion_event = s.completion_event;
         step.target = s.target;
         step.required_facts = required_facts_for_step(s.kind);
+        if (plan.local_beta) {
+            if (s.kind == PlanStepKind::download_to_staging)
+                step.required_facts = {"stage:manifest_validated", "local_beta_sibling",
+                                       "staging_target_not_running_exe"};
+            if (s.kind == PlanStepKind::verify_signature)
+                step.required_facts = {"stage:downloaded", "hash_verified", "local_beta_policy"};
+            if (s.kind == PlanStepKind::stage_verified_package)
+                step.required_facts = {"stage:verified", "size_hash_verified"};
+        }
         step.preconditions = s.preconditions;
         step.overwrite_running_exe = s.overwrite_running_exe;
         step.switches_registration = s.switches_registration;
@@ -1476,7 +1505,7 @@ inline ExecutorAdvanceDecision advance_executor(
     std::optional<HealthDecision> health;
     switch (step.kind) {
         case K::download_to_staging:
-            break; // the plan already validated the https download URL
+            break; // the plan already validated the package source
         case K::verify_size:
             if (!facts.downloaded_bytes_measured)
                 return refuse(ExecutorAdvanceReject::missing_required_fact,
@@ -1497,6 +1526,8 @@ inline ExecutorAdvanceDecision advance_executor(
             break;
         }
         case K::verify_signature:
+            if (checklist.local_beta && facts.signature == SignatureVerification::not_checked)
+                break;
             if (facts.signature != SignatureVerification::verified)
                 return refuse(ExecutorAdvanceReject::missing_required_fact,
                               "signature_verified_by_caller");

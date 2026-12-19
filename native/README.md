@@ -3,6 +3,8 @@
 An **experimental, separate** C++/Win32 implementation aimed at a small idle
 working set. It does not replace the installed 1.0.2 Beta application.
 
+Current engine parity status: [`PARITY_STATUS.md`](PARITY_STATUS.md).
+
 ## Native preview milestones
 
 - Native Win32 toolbar, file-type/status sidebar, task table, details and status
@@ -20,7 +22,8 @@ working set. It does not replace the installed 1.0.2 Beta application.
    Stop all ends every active transfer. Options > Advanced selects 1–8
    parallel files (default 3). Window size and position are remembered
    across restarts. Ctrl+F and F3 walk matches in the displayed rows.
-   A restart does not silently start queued jobs. The global and per-job
+   On restart, queues left running resume and scheduled queues are
+   re-evaluated; manually stopped queues stay stopped. The global and per-job
    speed limits use token buckets (unlimited by default, an 8 MiB burst
    ceiling and 256 KiB minimum capacity). Named queues have independent
    active-job limits and running states; newly created queues remain stopped
@@ -38,9 +41,9 @@ working set. It does not replace the installed 1.0.2 Beta application.
    window cannot become inaccessible.
 - Native download worker (no Python runtime). For eligible HTTP(S) files
   (at least 512 KiB, a strong
-  ETag or Last-Modified validator, and verified byte ranges), up to four
-  native threads download disjoint ranges in parallel. Other files keep the
-  single-stream path.
+  ETag or Last-Modified validator, and verified byte ranges), up to 32
+  native segment workers download disjoint ranges in parallel, rebalanced
+  dynamically as workers finish. Other files keep the single-stream path.
 - Downloads created here persist in `%LOCALAPPDATA%\MyDM\native-preview.sqlite3`
    with per-segment checkpoints and can be paused/resumed after a restart.
    Manual creation explicitly permits LAN downloads. Browser captures and
@@ -51,7 +54,9 @@ working set. It does not replace the installed 1.0.2 Beta application.
   a changed version leaves the partial file untouched and marks the job as
   errored. A refreshed signed link preserves old bytes only when its validator
   and known size match; otherwise it discards the native partial and resets
-  segment checkpoints before retrying. If the partial file disappears or
+  segment checkpoints before retrying. Refresh Address instead opens the
+  source page, waits for a matching browser capture or Add URL replacement,
+  and updates the existing job after confirmation. If the partial file disappears or
   changes size, all segment offsets are reset. Single-stream resume requires a
   known total size, a saved strong ETag or Last-Modified date, and a partial
   whose length equals the saved checkpoint exactly; otherwise the old bytes
@@ -62,22 +67,29 @@ working set. It does not replace the installed 1.0.2 Beta application.
   explicit `--migrate-python-config` command copies them (see below), and it
   never modifies the source database or config. Do not use it as a replacement
   for active Python downloads.
-- An **opt-in** native messaging host (`--native-host`, or the manifest-path
-  launch shape) persists simple GET captures before acknowledging them,
+- The native `MyDMHost.exe` accepts browser launch arguments and forwards
+  framed standard input/output to the adjacent `MyDM.exe --native-host`.
+  The engine persists simple GET captures before acknowledging them,
   deduplicates by capture ID, and replays allowlisted request headers plus the
   dedicated `cookies` field and referer. `accept-encoding` is deliberately not
   replayed because WinHTTP would store compressed bytes; Cookie and
   Authorization headers are ignored in favour of the dedicated cookies field.
   It also accepts HEAD/POST captures, `finalUrl`/`capture_id` aliases, and the
    batch, globalSpeed, queues, control, status and config actions. `sync`
-   returns the real policy from native settings — `enabled` follows the
-   persisted `show_file_info` setting and the allowed/blocked lists are the
+   returns the real policy from native settings — capture `enabled` is
+   independent of `show_file_info`, and the allowed/blocked lists are the
    stored settings tokenized like Python's `_sync_payload`.
    Stream manifests on the direct enqueue path and unsupported methods are
-   rejected, and the host registers under `com.mydm.preview.host` only
-  when you run `native\register-preview-host.ps1 -ExtensionId <id>`. The
-   installed extension continues to use `com.mydm.host`. Add `-ManifestOnly`
-   to write and validate the manifest without touching the registry.
+   rejected. The wizard's browser option registers `com.mydm.host`.
+   The packaged extensions use that name without falling back to the Python
+   HTTP service. The packaged native extensions use `com.mydm.host` and never fall back to HTTP; the legacy Python extension keeps its HTTP fallback.
+   `native\register-preview-host.ps1 -ManifestOnly` writes a developer manifest
+   for the staged native launcher without writing registry keys.
+   See [`BROWSER_EXTENSION.md`](BROWSER_EXTENSION.md) for the packaged
+   Chromium/Edge extension (installed ID, UI contract, limits and
+   extension-only staging against the installed host with no native rebuild or
+   Program Files changes). Staging starts from a copy of the installed
+   `extension` package, not the unkeyed repository folder.
    Host size/stream probes send no captured Referer, resolve once per hop,
    validate every answer, and dial the validated IP with the original
    hostname as SNI/Host (`pinned_probe.h`); proxied probe configurations are
@@ -188,6 +200,52 @@ For an isolated idle-memory comparison, run
 `python native\benchmark.py --python-exe "C:\Program Files\MyDM\MyDM.exe"`.
 Both processes get disposable empty profile directories; the real database is
 not opened by the benchmark.
+
+### Build and test the native setup wizard
+
+From the repository root, run `powershell -File native\build.ps1` followed
+by `powershell -File native\build_setup.ps1`. For an alternate app build,
+pass `-Exe <path>` and optionally `-UpdaterExe <path>` to the second command.
+`native\out\release\MyDMNative-Setup-1.0.2.exe` is the standalone wizard.
+The developer ZIP, staging directory and `latest.json` are not required to
+run it. Windows provides the runtime libraries, including `winsqlite3.dll`;
+optional media remuxing still uses FFmpeg.
+
+Setup defaults to `%ProgramFiles%\MyDM`. It registers the original MyDM
+Apps entry, startup value and shortcut names. Recognized MyDM.exe and
+MyDMHost.exe processes in the installation are stopped automatically before
+repair. A same-version or older package requires
+**Overwrite / repair**. Backups of replaced files are under
+`%LOCALAPPDATA%\MyDM\backups`. The registered uninstaller runs from
+`%LOCALAPPDATA%\MyDM\uninstaller`. Keep settings is on by default; full
+uninstall removes the native DB and its journals, not Python data or downloads.
+
+The browser option registers the host, not a browser extension. Load the
+installed `extension` folder unpacked in a disposable Chromium profile, or
+load `firefox_extension\manifest.json` as a temporary Firefox add-on.
+The packaged Chromium ID is derived from the bundled key (currently
+`iomlkcbnpnamjpadiibpdkkkbfokcell`; the original
+`nihibmlkjbinhokgdnchoennmdihbije` is also allowed), and Firefox uses
+`mydm@example.com`. See [`BROWSER_EXTENSION.md`](BROWSER_EXTENSION.md): host
+connection is not the desktop window running, there is no desktop launch
+command, current limits apply, and extension UI changes are staged
+extension-only (no native rebuild or Program Files changes).
+
+The standalone CLI accepts `--install-dir <folder>` for unattended install
+with `--no-launch`, `--no-shortcut`, `--no-start-menu`, `--no-host`,
+`--extension-id <id>`, `--startup` and `--replace`. The uninstaller accepts
+`--yes` and `--full`. The PowerShell install/uninstall scripts are optional
+CLI wrappers. For isolated tests:
+
+```powershell
+$test = (Resolve-Path native\out\test).Path
+$stage = "$test\staging\MyDMNative-1.0.2"
+$env:MYDM_SETUP_EXE = "$test\MyDMNative-TestSetup-1.0.2.exe"   # asInvoker, NOT elevated
+$env:MYDM_HOST_LAUNCHER_EXE = "$stage\MyDMHost.exe"
+$env:MYDM_NATIVE_TEST_EXE = "$stage\MyDM.exe"
+$env:MYDM_HOST_TEST_ENGINE = "$stage\MyDM.exe"
+python -B -m unittest tests.test_native_host_launcher tests.test_native_installer tests.test_native_extension_bridge -v
+```
 The preview does far less work at idle than the full Python release, so this
 comparison is a baseline, not a feature-parity performance claim.
 
@@ -210,7 +268,9 @@ size under the same workload, and consider switching the installer.
   and the GUI resolves it through the File Info dialog (start this job only /
   later paused / cancel deletes). Capture probes are IP-pinned with original
   SNI/Host and fail closed on certificate errors or a configured proxy.
-  The installed extension keeps using `com.mydm.host`.
+  The installed extension keeps using `com.mydm.host`. See
+  [`BROWSER_EXTENSION.md`](BROWSER_EXTENSION.md) for its UI contract and
+  current native limits (no desktop auto-launch, no persisted capture sizes).
 - Scheduling: named queues, per-queue active limits, per-queue retry limits,
   global/per-job token bucket caps, extension-based category routing, per-host
   connection limits (`host_threads` JSON setting or Downloads > Per-host
@@ -276,6 +336,36 @@ size under the same workload, and consider switching the installer.
   only a completed row keeps its byte count as history.
   Help > Check for updates... runs the updater service (feed offer dialog,
   staged download, hash verification, zip extraction, exe/db backups) and
-  launches `MyDMDetachedUpdater.exe` elevated to finish the install after
-  exit; update/rollback and installer behavior are still untested against
-  a signed production feed before any opt-in switch.
+  launches `MyDMUpdater.exe` after exit (the internal compiler output name may
+  remain `MyDMDetachedUpdater.exe`). The detached updater performs whole-package
+  updates by default (validated ZIP, sibling swap, health self-test, rollback);
+  its legacy exe-only mode remains available through the core flags. Use the
+  setup wizard for changes to the browser extensions, host launcher, updater or
+  uninstaller.
+
+### Local beta update feed
+
+Keep `latest.json` beside `MyDMNative-<version>.zip` on a local fixed disk.
+Point the native `update_feed` setting at the absolute path to `latest.json`
+in an isolated test profile. The default is
+`%LOCALAPPDATA%\MyDM\releases\latest.json`; avoid replacing an existing
+Python release feed there. A newer numeric version is required. The manifest
+uses schema `1`, channel `beta`, architecture `x64`, `package` (the exact ZIP
+basename), `size` (bytes) and `sha256` (hex). ZIP entries use `/` separators.
+
+Only this local beta layout can omit both a download URL and signing fields.
+Its size and SHA-256 checks verify integrity, not publisher identity. It does
+not request elevation; use setup for a protected destination. A network feed
+cannot select this local policy. Signed production updates remain unverified.
+## Native Beta installer notes
+
+- The production `MyDMNative-Setup-<version>.exe` and `MyDMUninstall.exe` are elevated (`requireAdministrator`), PerMonitorV2 DPI aware and long-path aware. Ordinary `MyDM.exe` and `MyDMHost.exe` stay asInvoker.
+- Default install is `%ProgramFiles%\MyDM`. The installed top level is exactly `MyDM.exe`, `MyDMHost.exe`, `MyDMUpdater.exe`, `MyDMUninstall.exe`, `extension\`, `firefox_extension\` - no loose `mydm-install.json`.
+- Identity (product, version, channel, edition, extension ID) is embedded in `MyDM.exe` as RT_RCDATA 4200. A loose `mydm-install.json` is read only to recognize Python or previously issued native installs during upgrade.
+- Older embedded-native installs preselect Update. Legacy/Python installs require an explicit Overwrite choice; same, older or unknown versions always require Overwrite.
+- Whole-package updates use `%LOCALAPPDATA%\MyDM\updater\MyDMUpdater.exe`; the old install tree is renamed to a unique sibling backup and kept after success. Setup keeps per-file backups in `%LOCALAPPDATA%\MyDM\backups\installer-<id>\app`; whole-package updates keep the renamed old tree in a unique `install.backup-*` sibling.
+- The host is `com.mydm.host`. Packaged Chromium builds allow the original ID `nihibmlkjbinhokgdnchoennmdihbije` and the staged packaged ID; Firefox uses `mydm@example.com`. Packaged workers are native-only and never fall back to HTTP; the unmodified legacy Python extension keeps its fallback.
+- Protected or unsigned Program Files updates are manual: use the elevated setup wizard. The detached helper is user-writable and is never launched with `runas`.
+- `native\install.ps1` / `uninstall.ps1` are optional CLI wrappers around native setup and the Apps registration; the uninstall wrapper never invokes the Python uninstaller.
+- Isolated tests: `native\build_setup.ps1 -TestBuild ...` creates clearly named asInvoker wizards requiring a sentinel-validated `MYDM_SETUP_TEST_ROOT`/`MYDM_SETUP_TEST_ID` sandbox; HKLM/HKCU are mapped below HKCU test keys. Never run them elevated or against live data.
+- Limits: local packages are hash-checked, not publisher-signed; protected unsigned installs must use the wizard manually.

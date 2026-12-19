@@ -1,55 +1,54 @@
 param(
-    [Parameter(Mandatory = $true)]
-    [string] $PayloadDir,
-    [string] $Version = "1.0.2",
+    [string] $Exe = "$PSScriptRoot\out\MyDMNative.exe",
+    [string] $UpdaterExe = "",
     [string] $OutputDir = "",
-    [string] $SevenZip = "",
-    [string] $ShortcutName = "MyDMNativeBeta"
+    [ValidatePattern('^\d{1,9}\.\d{1,9}\.\d{1,9}$')]
+    [string] $Version = "1.0.2",
+    [string] $Compiler = "zig",
+    # Builds clearly named, asInvoker test wizards that refuse to run without
+    # an isolated MYDM_SETUP_TEST_ID namespace. Never ship these.
+    [switch] $TestBuild
 )
-# Wrap a release payload (see release.ps1) into a single self-extracting
-# MyDMNative-Setup-<version>.exe that runs install.ps1 after extraction.
 $ErrorActionPreference = "Stop"
-$root = Split-Path -Parent $MyInvocation.MyCommand.Path
-if (-not $OutputDir) { $OutputDir = Join-Path $root "out" }
+$root = $PSScriptRoot
+$Exe = (Resolve-Path -LiteralPath $Exe).Path
+if (-not $UpdaterExe) { $UpdaterExe = Join-Path (Split-Path $Exe) 'MyDMDetachedUpdater.exe' }
+$UpdaterExe = (Resolve-Path -LiteralPath $UpdaterExe).Path
+if (-not $OutputDir) {
+    $OutputDir = Join-Path $root $(if ($TestBuild) { 'out\test' } else { 'out\release' })
+}
 $OutputDir = [IO.Path]::GetFullPath($OutputDir)
-
-if (-not $SevenZip) {
-    $SevenZip = (Get-Command 7z -ErrorAction SilentlyContinue).Source
-    if (-not $SevenZip) { $SevenZip = "C:\Program Files\7-Zip\7z.exe" }
+$work = Join-Path $OutputDir ("build-" + [guid]::NewGuid().ToString("N"))
+New-Item -ItemType Directory -Force -Path $work | Out-Null
+$flags = @('-target','x86_64-windows-gnu','-O2','-std=c++20','-DNDEBUG')
+if ($TestBuild) { $flags += '-DMYDM_SETUP_TEST_BUILD' }
+$manifest = (Join-Path $root $(if ($TestBuild) { 'setup_test.manifest' } else { 'setup.manifest' })).Replace('\','/')
+function Link-Wizard([string]$Name, [string]$Zip) {
+    $rc = Join-Path $work 'setup.rc'
+    $res = Join-Path $work 'setup.res'
+    $contents = "#include `"setup_dialog.rc`"`r`n1 RT_MANIFEST `"$manifest`"`r`nSTRINGTABLE`r`nBEGIN`r`n  300 `"$Version`"`r`nEND`r`n"
+    if ($Zip) { $contents += "200 RCDATA `"$($Zip.Replace('\','/'))`"`r`n" }
+    [IO.File]::WriteAllText($rc,$contents)
+    & $Compiler rc /I "$root" $rc $res
+    if ($LASTEXITCODE) { throw "Resource compilation failed for $Name" }
+    & $Compiler c++ "$work\setup.o" $res @flags -municode "-Wl,--subsystem,windows" `
+        -lcomctl32 -lshell32 -lole32 -luuid -ladvapi32 -luser32 -lgdi32 -lversion -o $Name
+    if ($LASTEXITCODE) { throw "Link failed for $Name" }
 }
-if (-not (Test-Path -LiteralPath $SevenZip)) { throw "7-Zip not found: $SevenZip" }
-$sfx = Join-Path (Split-Path -Parent $SevenZip) "7zCon.sfx"
-if (-not (Test-Path -LiteralPath $sfx)) { throw "7zCon.sfx not found next to $SevenZip" }
-
-$payloadFull = [IO.Path]::GetFullPath($PayloadDir)
-if (-not (Test-Path -LiteralPath (Join-Path $payloadFull "MyDM.exe"))) {
-    throw "Payload has no MyDM.exe: $payloadFull"
+Push-Location $root
+try {
+    & $Compiler c++ 'host_launcher.cpp' @flags -municode -o "$work\MyDMHost.exe"
+    if ($LASTEXITCODE) { throw "Host compilation failed" }
+    & $Compiler c++ -c 'setup_main.cpp' @flags -o "$work\setup.o"
+    if ($LASTEXITCODE) { throw "Setup compilation failed" }
+    Link-Wizard "$work\MyDMUninstall.exe" ""
+    & "$root\release.ps1" -Exe $Exe -UpdaterExe $UpdaterExe -OutputDir $OutputDir `
+        -Version $Version -HelperDir $work
+    $base = if ($TestBuild) { "MyDMNative-TestSetup" } else { "MyDMNative-Setup" }
+    $setup = Join-Path $OutputDir "$base-$Version.exe"
+    Link-Wizard $setup "$OutputDir\MyDMNative-$Version.zip"
+    Write-Host "Installer: $setup"
+} finally {
+    Pop-Location
+    Remove-Item -LiteralPath $work -Recurse -Force
 }
-if (Get-ChildItem -LiteralPath $payloadFull -Filter "*PrivateHostFixtures*") {
-    throw "Refusing to package the private-host test fixture."
-}
-
-$work = Join-Path $OutputDir "setup-staging"
-if (Test-Path -LiteralPath $work) { Remove-Item -LiteralPath $work -Recurse -Force }
-New-Item -ItemType Directory -Force -Path (Join-Path $work "payload") | Out-Null
-Copy-Item -LiteralPath (Join-Path $root "install.ps1") -Destination $work
-Copy-Item -LiteralPath (Join-Path $root "uninstall.ps1") -Destination $work
-Copy-Item -Path (Join-Path $payloadFull "*") -Destination (Join-Path $work "payload") -Recurse -Force
-
-$config = @"
-;!@Install@!UTF-8!
-Title="MyDM Native Beta $Version"
-InstallPath="%%T"
-RunProgram="powershell.exe -NoProfile -ExecutionPolicy Bypass -File install.ps1 -PayloadDir payload -ShortcutName $ShortcutName"
-;!@InstallEnd@!
-"@
-# The SFX module expects config.txt at the archive root, without a BOM.
-[IO.File]::WriteAllText((Join-Path $work "config.txt"), $config,
-    (New-Object System.Text.UTF8Encoding($false)))
-
-New-Item -ItemType Directory -Force -Path $OutputDir | Out-Null
-$exe = Join-Path $OutputDir "MyDMNative-Setup-$Version.exe"
-if (Test-Path -LiteralPath $exe) { Remove-Item -LiteralPath $exe -Force }
-& $SevenZip a -sfx"$sfx" $exe (Join-Path $work "*") | Out-Null
-if ($LASTEXITCODE) { throw "7-Zip SFX build failed: $LASTEXITCODE" }
-Write-Host "Installer: $exe"

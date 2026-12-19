@@ -34,7 +34,7 @@ function formatBytes(bytes) {
 function collectLinks() {
   const MAX = 10000;
   const out = [];
-  const seen = new Set();
+  const seen = new Map(); // href -> collected item (for late hint upgrades)
   const SEG = /\.(ts|m4s|seg|ismt|cmfv|cmfa|cmft|vtt)(?:[?#]|$)/i;
   const NOISE = /(?:^|\/)(api|ajax|rest|graphql|xhr|telemetry|analytics|beacon|pixel)(?:\/|$)/i;
   const IGNORE_EXT = /\.(js|mjs|css|map|json|xml|woff2?|ttf|eot)(?:[?#]|$)/i;
@@ -69,20 +69,36 @@ function collectLinks() {
     try { u = new URL(String(raw), location.href); } catch (e) { return; }
     if (u.protocol !== 'http:' && u.protocol !== 'https:') return;
     const href = u.href;
-    if (seen.has(href)) return;
+    // A Resource Timing byte count is an observed page-load hint, not a
+    // verified complete file size, so it is carried as kind UNKNOWN.
+    const hint = Number(size);
+    const knownHint = isFinite(hint) && hint > 0 ? Math.round(hint) : 0;
+    if (seen.has(href)) {
+      // DOM walks run before Resource Timing entries: upgrade the first
+      // sighting with a later hint instead of dropping the byte count.
+      const existing = seen.get(href);
+      if (existing && !existing.size && knownHint) {
+        existing.size = knownHint;
+        existing.sizeKind = 'UNKNOWN';
+      }
+      return;
+    }
     if (SEG.test(u.pathname)) return;
     if (NOISE.test(u.pathname)) return;
     // Keep ordinary web assets out unless they are real media/documents.
     if (IGNORE_EXT.test(u.pathname) && !VIDEO.test(u.pathname) && !AUDIO.test(u.pathname)) return;
-    seen.add(href);
     const info = classify(href, mime);
-    out.push({
+    const item = {
       url: href,
       category: info[0],
       ext: info[1],
-      size: Number(size) || 0,
+      size: knownHint,
+      sizeKind: knownHint ? 'UNKNOWN' : '',
+      manifest: /\.(m3u8|mpd)(?:[?#]|$)/i.test(href),
       source: source || 'link'
-    });
+    };
+    seen.set(href, item);
+    out.push(item);
   }
 
   function backgroundUrls(css) {
@@ -134,7 +150,8 @@ function collectLinks() {
     try {
       const entries = performance.getEntriesByType('resource') || [];
       for (let i = 0; i < entries.length && out.length < MAX; i++) {
-        add(entries[i].name, 'resource', '', entries[i].transferSize || entries[i].encodedBodySize || 0);
+        add(entries[i].name, 'resource', '',
+            entries[i].decodedBodySize || entries[i].encodedBodySize || 0);
         if (i % 150 === 149) await yieldSlice();
       }
     } catch (e) { /* ignore */ }
@@ -225,7 +242,11 @@ function renderList() {
     name.title = '';
     const tag = document.createElement('span');
     tag.className = 'tag';
-    tag.textContent = [item.ext, formatBytes(item.size)].filter(Boolean).join(' · ');
+    tag.textContent = [
+      item.ext,
+      item.size > 0 ? '~' + formatBytes(item.size) + ' (page hint)' : '',
+      item.manifest ? 'stream manifest' : ''
+    ].filter(Boolean).join(' \u00b7 ');
     row.appendChild(box);
     row.appendChild(cat);
     row.appendChild(name);
@@ -272,40 +293,76 @@ async function downloadSelected() {
   try {
     const response = await chrome.runtime.sendMessage({
       type: 'bulkDownload',
-      items: chosen.map((i) => ({
-        url: i.url,
-        title: shortLabel(i),
-        filename: shortLabel(i),
-        mimeType: ''
-      })),
+      // Page size hints are carried through with their kind preserved
+      // (UNKNOWN for Resource Timing hints); they are never presented as a
+      // verified complete size.
+      items: chosen.map((i) => {
+        const item = {
+          url: i.url,
+          title: shortLabel(i),
+          filename: shortLabel(i),
+          mimeType: ''
+        };
+        if (i.size > 0) {
+          item.size = i.size;
+          item.fileSize = i.size;
+          item.sizeKind = 'UNKNOWN';
+        }
+        return item;
+      }),
       tabUrl,
       tabTitle
     });
-    if (!response || !response.ok) {
-      resultsEl.textContent = '';
+    resultsEl.textContent = '';
+    if (!response || (!response.ok && !Array.isArray(response.results))) {
+      const line = document.createElement('div');
+      line.className = 'bad';
+      line.textContent = 'Nothing was added: the MyDM native messaging host did not accept the batch (it may not be connected).';
+      resultsEl.appendChild(line);
+      return;
     }
-    const results = (response && response.results) || [];
+    const results = Array.isArray(response.results) ? response.results : [];
     const okCount = results.filter((r) => r && r.ok).length;
     const badCount = results.length - okCount;
-    resultsEl.textContent = '';
+    const unconfirmed = Math.max(0, chosen.length - results.length);
     const summary = document.createElement('div');
-    summary.textContent = `Added ${okCount} file(s)${badCount ? ', ' + badCount + ' failed' : ''}.`;
+    summary.textContent = `MyDM host accepted ${okCount} of ${chosen.length} file(s)` +
+      (badCount ? `, ${badCount} failed` : '') +
+      (unconfirmed ? `, ${unconfirmed} without a per-item result` : '') + '.';
     resultsEl.appendChild(summary);
+    if (chosen.some((i) => i.manifest)) {
+      const note = document.createElement('div');
+      note.className = 'bad';
+      note.textContent = 'Streaming playlists (M3U8/MPD) are sent as links only; MyDM does not download them as complete streams from this picker.';
+      resultsEl.appendChild(note);
+    }
     results.slice(0, 30).forEach((r, index) => {
       const line = document.createElement('div');
       line.className = r && r.ok ? 'ok' : 'bad';
       const label = chosen[index] ? shortLabel(chosen[index]) : 'item ' + (index + 1);
-      line.textContent = (r && r.ok ? '✓ ' : '✗ ') + label;
+      let reason = '';
+      if (r && !r.ok && r.error) {
+        reason = ' \u2014 ' + String(r.error)
+          .replace(/https?:\/\/\S+/gi, '[link]')
+          .replace(/[\x00-\x1f\x7f]/g, ' ')
+          .replace(/\s+/g, ' ')
+          .trim()
+          .slice(0, 80);
+      }
+      line.textContent = (r && r.ok ? '\u2713 ' : '\u2717 ') + label + reason;
       resultsEl.appendChild(line);
     });
     if (results.length > 30) {
       const more = document.createElement('div');
-      more.className = 'bad';
-      more.textContent = '…and ' + (results.length - 30) + ' more';
+      more.textContent = '\u2026and ' + (results.length - 30) + ' more';
       resultsEl.appendChild(more);
     }
   } catch (e) {
     resultsEl.textContent = '';
+    const line = document.createElement('div');
+    line.className = 'bad';
+    line.textContent = 'Could not send the batch: the MyDM native messaging host did not answer.';
+    resultsEl.appendChild(line);
   } finally {
     $('download').disabled = false;
   }

@@ -1,0 +1,874 @@
+/* Focused tests of the actual Edge/Chromium MV3 worker event paths.
+ *
+ * Loads extension/request-watcher.js and extension/background.js into a Node
+ * VM with a disposable Chromium + native-Port shim. By default the worker
+ * source is transformed with the exact release.ps1 rewrite strings (the
+ * staged packaged Edge worker: NATIVE_PREVIEW=true, HOST_NAME
+ * 'com.mydm.host', manifest short_name 'MyDM'), so these tests exercise the
+ * packaged native-only path the installed Edge extension runs. One legacy
+ * test opts out of the transform to cover the repo build's HTTP fallback.
+ * No browser, no installed host, no HTTP/fetch on the packaged path.
+ */
+'use strict';
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const vm = require('node:vm');
+
+const EXT = path.join(__dirname, '..', 'extension');
+const BG_RAW = fs.readFileSync(path.join(EXT, 'background.js'), 'utf8');
+// Exact release.ps1 substitution strings (test-only transform; the
+// production packaging step itself is unchanged and not run here).
+const BG_PACKAGED = BG_RAW
+  .replace("const NATIVE_PREVIEW = chrome.runtime.getManifest().short_name === 'MyDM Native';",
+           "const NATIVE_PREVIEW = true; /* native-only production package */")
+  .replace("const HOST_NAME = NATIVE_PREVIEW ? 'com.mydm.preview.host' : 'com.mydm.host';",
+           "const HOST_NAME = 'com.mydm.host';");
+assert.ok(BG_PACKAGED.includes("const NATIVE_PREVIEW = true; /* native-only production package */"),
+  'packaged transform must apply the native-only marker');
+assert.ok(BG_PACKAGED.includes("const HOST_NAME = 'com.mydm.host';"),
+  'packaged transform must pin the production host');
+assert.ok(!BG_PACKAGED.includes('com.mydm.preview.host'),
+  'packaged worker must not retain the preview host');
+const RW = fs.readFileSync(path.join(EXT, 'request-watcher.js'), 'utf8');
+
+function event() {
+  const listeners = [];
+  return {
+    addListener(fn) { listeners.push(fn); },
+    removeListener(fn) {
+      const i = listeners.indexOf(fn);
+      if (i >= 0) listeners.splice(i, 1);
+    },
+    fire(...args) { for (const fn of listeners.slice()) fn(...args); },
+    get length() { return listeners.length; }
+  };
+}
+
+function makeEnv(opts = {}) {
+  const state = {
+    nativeRequests: [], cancels: [], erases: [], menusCreated: [], createErrors: [],
+    existingMenuIds: new Set(opts.existingMenuIds || []),
+    menuRemoveAll: 0, removeAllDone: false, fetchCalls: 0, sent: [], taskSeq: 0,
+    enqueueMode: opts.enqueueMode || 'persisted',
+    syncMode: opts.syncMode || 'ok',
+    syncDelayMs: opts.syncDelayMs || 0,
+    connectFailures: opts.connectFailures || 0,
+    fileInfoMode: opts.fileInfoMode || 'duplicate'
+  };
+  const stored = Object.assign({}, opts.stored || {});
+  const storageChanges = event();
+  const web = {
+    onSendHeaders: event(), onHeadersReceived: event(),
+    onCompleted: event(), onErrorOccurred: event()
+  };
+  const runtime = {
+    onMessage: event(), onStartup: event(), onInstalled: event(),
+    // Packaged manifest identity (short_name 'MyDM'); the packaged
+    // transform above, not the manifest, pins the native-only constants.
+    getManifest: () => ({ version: '9.9.9', short_name: opts.shortName || 'MyDM' }),
+    connectNative(name) {
+      assert.equal(name, 'com.mydm.host');
+      if (state.connectFailures > 0) {
+        state.connectFailures--;
+        throw new Error('synchronous native connect failure');
+      }
+      const onMessage = event();
+      const onDisconnect = event();
+      const emit = (msg) => onMessage.fire(msg);
+      const ok = (msg, extra) => emit(Object.assign({ id: msg.id, ok: true }, extra));
+      const reply = (msg) => setTimeout(() => {
+        switch (msg.action) {
+          case 'sync':
+            if (state.syncMode === 'fail') {
+              emit({ id: msg.id, ok: false, error: 'native sync failed' });
+            } else {
+              ok(msg, { enabled: true, allowed_extensions: [], blocked_sites: [],
+                        blocked_urls: [], appVersion: '1.0.2', policyVersion: 1 });
+            }
+            break;
+          case 'status': ok(msg, { queued: 2, active: 1, completed: 3 }); break;
+          case 'ping': ok(msg, { name: 'MyDM Native Preview' }); break;
+          case 'enqueue':
+            if (state.enqueueMode === 'timeout') return; // no reply at all
+            if (state.enqueueMode === 'fail') {
+              emit({ id: msg.id, ok: false, error: 'native enqueue failed' });
+            } else if (state.enqueueMode === 'generic') {
+              ok(msg, {}); // generic ok proves no persisted job
+            } else if (state.enqueueMode === 'displayOnly') {
+              ok(msg, { accepted_for_display: true, download_persisted: false });
+            } else {
+              ok(msg, { taskId: 'T' + (++state.taskSeq), filename: msg.filename || 'file.bin' });
+            }
+            break;
+          case 'batch':
+            // Deliberately unindexed/uneven: skip every second item so a
+            // results[] built from it would shift labels.
+            ok(msg, { items: (msg.items || []).filter((_, i) => i % 2 === 0)
+                        .map((it, i) => ({ id: 'B' + i, filename: it.filename })) });
+            break;
+          case 'probe': {
+            const sizes = {};
+            for (const u of (msg.urls || [])) sizes[u] = 1234 + String(u).length;
+            ok(msg, { sizes }); // no sizeKinds: never fabricate estimates
+            break;
+          }
+          case 'fileInfo':
+            // Simulates a duplicated JSON `id` key: after JSON.parse the id
+            // is the job id, not the messaging id echoed by the host.
+            ok(msg, { id: 'persist-1', accepted_for_display: false,
+                      download_persisted: true, filename: msg.filename });
+            break;
+          default: ok(msg, {});
+        }
+      }, msg.action === 'sync' ? state.syncDelayMs : 0);
+      const port = {
+        onMessage, onDisconnect,
+        disconnect() {},
+        postMessage(msg) {
+          state.nativeRequests.push(JSON.parse(JSON.stringify(msg)));
+          reply(msg);
+        }
+      };
+      return port;
+    }
+  };
+  const chrome = {
+    runtime,
+    storage: {
+      onChanged: storageChanges,
+      local: {
+        get: async (keys) => {
+          if (Array.isArray(keys)) {
+            const out = {};
+            for (const k of keys) if (k in stored) out[k] = stored[k];
+            return out;
+          }
+          const out = Object.assign({}, keys || {});
+          for (const k of Object.keys(out)) if (k in stored) out[k] = stored[k];
+          return out;
+        },
+        set: async (data) => {
+          const changes = {};
+          for (const k of Object.keys(data || {})) {
+            changes[k] = { newValue: data[k] };
+            stored[k] = data[k];
+          }
+          setTimeout(() => storageChanges.fire(changes, 'local'), 0);
+        }
+      }
+    },
+    downloads: {
+      onCreated: event(), onDeterminingFilename: event(),
+      ui: { setUiOptions: async () => {} },
+      cancel: async (id) => { state.cancels.push(id); },
+      erase: async (q) => { state.erases.push(q); },
+      search: async (q) => [{ id: q.id, state: 'in_progress' }]
+    },
+    action: { setBadgeText: (o) => state.sent.push(o) },
+    cookies: {
+      getAll: async () => opts.largeCookieBytes
+        ? [{ name: 'sid', value: 'c'.repeat(opts.largeCookieBytes) }] : []
+    },
+    extension: { isAllowedIncognitoAccess: async () => false },
+    permissions: { request: (p, cb) => { if (cb) cb(false); return Promise.resolve(false); } },
+    webNavigation: { getFrame: async () => null },
+    tabs: {
+      sendMessage: async () => {},
+      query: async () => [{ id: 7, url: 'https://site.test/page' }],
+      create: async () => {},
+      get: async (id) => ({ id, url: 'https://site.test/page', title: 'Page' })
+    },
+    contextMenus: {
+      onClicked: event(),
+      create: (m) => {
+        state.menusCreated.push(m.id);
+        if (state.existingMenuIds.has(m.id)) {
+          state.createErrors.push(m.id);
+          throw new Error('duplicate context menu id');
+        }
+        state.existingMenuIds.add(m.id);
+      },
+      // Callback-style with a controllable completion delay: removal only
+      // takes effect (existing IDs cleared) when the callback fires.
+      removeAll: (cb) => {
+        state.menuRemoveAll++;
+        setTimeout(() => {
+          state.existingMenuIds.clear();
+          state.removeAllDone = true;
+          if (cb) cb();
+        }, opts.removeAllDelayMs || 0);
+      }
+    },
+    scripting: {
+      getRegisteredContentScripts: async () => [],
+      registerContentScripts: async () => {},
+      unregisterContentScripts: async () => {}
+    },
+    commands: { onCommand: event() },
+    notifications: { create: async () => {} },
+    webRequest: web
+  };
+
+  let context;
+  context = vm.createContext({
+    console, URL, setTimeout, clearTimeout, AbortController,
+    navigator: { userAgent: 'worker-test' },
+    fetch() {
+      state.fetchCalls++;
+      if (opts.httpSyncOk) {
+        return Promise.resolve({
+          ok: true,
+          json: async () => ({ enabled: true, allowed_extensions: [], blocked_sites: [],
+                               blocked_urls: [], appVersion: '0.9.0', policyVersion: 1 })
+        });
+      }
+      throw new Error('HTTP fallback prohibited');
+    },
+    chrome,
+    importScripts(file) {
+      assert.equal(file, 'request-watcher.js');
+      vm.runInContext(RW, context, { filename: 'request-watcher.js' });
+    }
+  });
+  vm.runInContext(opts.packaged === false ? BG_RAW : BG_PACKAGED, context,
+    { filename: 'background.js' });
+
+  const tick = (ms = 25) => new Promise((r) => setTimeout(r, ms));
+  const fireMessage = (msg, sender = {}) => new Promise((resolve) =>
+    runtime.onMessage.fire(msg, sender, resolve));
+  const observeGet = (o = {}) => {
+    const url = o.url || 'https://site.test/file.bin';
+    const requestId = o.requestId || 'r1';
+    web.onSendHeaders.fire({ requestId, url, method: 'GET', type: 'main_frame',
+      tabId: 7, frameId: 0, requestHeaders: [] });
+    web.onHeadersReceived.fire({ requestId, url, method: 'GET', type: 'main_frame',
+      tabId: 7, frameId: 0, statusCode: o.status == null ? 200 : o.status,
+      responseHeaders: o.headers || [{ name: 'Content-Length', value: '4321' }] });
+  };
+  const fireDownload = (extra = {}) => chrome.downloads.onDeterminingFilename.fire(
+    Object.assign({
+      id: 42, url: 'https://site.test/file.bin', finalUrl: 'https://site.test/file.bin',
+      filename: 'file.bin', referrer: 'https://site.test/page',
+      fileSize: -1, totalBytes: -1, mime: 'application/octet-stream'
+    }, extra),
+    () => {}
+  );
+  return { state, stored, context, chrome, runtime, web, tick,
+           fireMessage, observeGet, fireDownload };
+}
+
+const enqueues = (env) => env.state.nativeRequests.filter((m) => m.action === 'enqueue');
+
+test('observed 2xx GET is handed off only after a persisted native job ack', async () => {
+  const env = makeEnv();
+  await env.tick();
+  env.observeGet({ headers: [{ name: 'Content-Length', value: '4321' }] });
+  env.fireDownload();
+  await env.tick(100);
+
+  assert.deepEqual(env.state.cancels, [42]);
+  const enq = enqueues(env)[0];
+  assert.ok(enq);
+  assert.equal(enq.observed, true);
+  assert.equal(enq.fileSize, 4321);
+  assert.equal(enq.sizeKind, 'EXACT');
+  assert.equal(env.state.fetchCalls, 0);
+  const recent = env.stored.recentCaptures;
+  assert.equal(recent.length, 1);
+  assert.equal(recent[0].size, 4321);
+  assert.equal(recent[0].sizeKind, 'EXACT');
+  // Signed query/path tokens must never be retained in the ring.
+  assert.equal(recent[0].url, 'https://site.test/');
+});
+
+test('generic ok, pending prompt, failure and timeout never cancel the browser download', async () => {
+  for (const mode of ['generic', 'displayOnly', 'fail', 'timeout']) {
+    const env = makeEnv({ enqueueMode: mode });
+    await env.tick();
+    env.observeGet();
+    env.fireDownload();
+    await env.tick(100);
+    assert.equal(env.state.cancels.length, 0, mode);
+    assert.equal(env.state.erases.length, 0, mode);
+    // A no-reply enqueue waits out the bounded 6s native timeout before
+    // recording a skip; the other modes skip immediately.
+    if (mode !== 'timeout') {
+      const last = (env.stored.recentSkips || []).slice(-1)[0];
+      assert.ok(last, mode);
+      assert.deepEqual(Object.keys(last).sort(), ['reason', 'time']);
+      assert.equal(last.reason, 'NATIVE_ERROR', mode);
+    }
+    assert.equal(env.state.fetchCalls, 0);
+  }
+});
+
+test('native enqueue timeout leaves the browser alone and records a TIMEOUT skip', async () => {
+  const env = makeEnv({ enqueueMode: 'timeout' });
+  await env.tick();
+  env.observeGet();
+  env.fireDownload();
+  await env.tick(6300); // bounded 6s native timeout
+  assert.equal(env.state.cancels.length, 0);
+  assert.equal(enqueues(env).length, 1);
+  const last = (env.stored.recentSkips || []).slice(-1)[0];
+  assert.ok(last);
+  assert.equal(last.reason, 'TIMEOUT');
+  assert.deepEqual(Object.keys(last).sort(), ['reason', 'time']);
+});
+
+test('no observed evidence means no enqueue and a safe skip', async () => {
+  const env = makeEnv();
+  await env.tick();
+  env.fireDownload(); // no onSendHeaders/onHeadersReceived
+  await env.tick(100);
+  assert.equal(enqueues(env).length, 0);
+  assert.equal(env.state.cancels.length, 0);
+  assert.equal((env.stored.recentSkips || []).slice(-1)[0].reason, 'NO_EVIDENCE');
+});
+
+test('size handoff prefers auto bytes, then Content-Range, then Content-Length, rejecting -1', async () => {
+  const cases = [
+    { download: { totalBytes: 9000, fileSize: -1 },
+      headers: [{ name: 'Content-Length', value: '4321' }], expect: 9000 },
+    { download: { totalBytes: -1, fileSize: 9000 },
+      headers: [{ name: 'Content-Length', value: '4321' }], expect: 9000 },
+    { download: { totalBytes: -1, fileSize: -1 },
+      headers: [{ name: 'Content-Range', value: 'bytes 0-99/777' },
+                { name: 'Content-Length', value: '100' }], expect: 777 },
+    { download: { totalBytes: -1, fileSize: -1 },
+      headers: [{ name: 'Content-Length', value: '-1' }], expect: null }
+  ];
+  for (const c of cases) {
+    const env = makeEnv();
+    await env.tick();
+    env.observeGet({ headers: c.headers });
+    env.fireDownload(c.download);
+    await env.tick(100);
+    const enq = enqueues(env)[0];
+    assert.ok(enq);
+    if (c.expect == null) {
+      assert.equal(Object.prototype.hasOwnProperty.call(enq, 'fileSize'), false);
+    } else {
+      assert.equal(enq.fileSize, c.expect);
+      assert.equal(enq.sizeKind, 'EXACT');
+    }
+  }
+});
+
+test('concurrent probes with different URL sets do not collide in-flight', async () => {
+  const env = makeEnv();
+  await env.tick();
+  const a = 'https://a.test/1';
+  const b = 'https://b.test/22';
+  const [ra, rb] = await Promise.all([
+    env.context.postToApp('probe', { urls: [a] }),
+    env.context.postToApp('probe', { urls: [b] })
+  ]);
+  assert.ok(ra.ok && rb.ok);
+  assert.deepEqual(Object.keys(ra.sizes), [a]);
+  assert.deepEqual(Object.keys(rb.sizes), [b]);
+  assert.equal(env.state.nativeRequests.filter((m) => m.action === 'probe').length, 2);
+});
+
+test('bulk results stay indexed to original items and count means accepted jobs', async () => {
+  const env = makeEnv();
+  await env.tick();
+  const result = await env.context.bulkEnqueue([
+    { url: 'https://x.test/1', filename: 'one.bin', fileSize: 100, sizeKind: 'UNKNOWN' },
+    { url: 'javascript:void(0)', filename: 'bad.bin' },
+    { url: 'https://x.test/3', filename: 'three.bin' }
+  ], 'https://x.test/page', 'Page');
+
+  assert.equal(result.results.length, 3);
+  assert.deepEqual(result.results.map((r) => r.ok), [true, false, true]);
+  assert.equal(result.results[1].filename, 'bad.bin');
+  assert.equal(result.results[1].error, 'unsupported URL');
+  assert.deepEqual(result.results.map((r) => r.taskId), ['T1', undefined, 'T2']);
+  assert.equal(result.count, 2, 'count must equal persisted successes');
+  assert.equal(result.ok, true, 'ok means at least one success');
+  assert.equal(enqueues(env).length, 2);
+  assert.equal(enqueues(env)[0].sizeKind, 'UNKNOWN');
+  // Packaged path never sends the batch frame (unindexed native reply +
+  // 256 KiB frame risk); results come from bounded per-item enqueue.
+  assert.equal(env.state.nativeRequests.filter((m) => m.action === 'batch').length, 0);
+});
+
+test('fileInfo reply with a duplicated JSON id key resolves to the persisted job', async () => {
+  const env = makeEnv();
+  await env.tick();
+  const res = await env.fireMessage({
+    type: 'showFileInfo', url: 'https://site.test/f.bin', title: 'f',
+    fileSize: 55, sizeKind: 'EXACT'
+  });
+  assert.equal(res.ok, true);
+  assert.equal(res.download_persisted, true);
+  assert.equal(res.id, 'persist-1');
+
+  const fis = env.state.nativeRequests.filter((m) => m.action === 'fileInfo');
+  assert.equal(fis.length, 1);
+  assert.equal(fis[0].fileSize, 55);
+  assert.equal(fis[0].sizeKind, 'EXACT');
+  // Repeated calls get distinct ids instead of sharing an in-flight entry.
+  await Promise.all([
+    env.fireMessage({ type: 'showFileInfo', url: 'https://site.test/a.bin' }),
+    env.fireMessage({ type: 'showFileInfo', url: 'https://site.test/b.bin' })
+  ]);
+  const ids = env.state.nativeRequests.filter((m) => m.action === 'fileInfo')
+    .map((m) => m.id);
+  assert.equal(new Set(ids).size, 3);
+});
+
+test('startup/appUrl/status syncs collapse to one native sync; menus are idempotent', async () => {
+  const env = makeEnv();
+  await env.tick();
+  assert.equal(env.state.menusCreated.length, 2);
+  assert.equal(env.state.menuRemoveAll, 1);
+  env.runtime.onInstalled.fire({ reason: 'install' });
+  env.runtime.onStartup.fire();
+  await env.tick(30);
+  assert.equal(env.state.menusCreated.length, 2);
+
+  const before = env.state.nativeRequests.filter((m) => m.action === 'sync').length;
+  await Promise.all([env.context.syncWithApp(), env.context.syncWithApp(), env.context.syncWithApp()]);
+  const after = env.state.nativeRequests.filter((m) => m.action === 'sync').length;
+  assert.equal(after - before, 1, 'concurrent syncs share one native request');
+});
+
+test('a synchronous connect failure uses bounded backoff instead of permanent disable', async () => {
+  const env = makeEnv({ connectFailures: 1 });
+  await env.tick(); // initialize's sync consumes the one connect exception
+  const during = await env.context.nativeRequest('ping', {}, 200);
+  assert.equal(during.ok, false);
+  await env.tick(1400); // bounded backoff (~1s) elapses
+  const after = await env.context.nativeRequest('ping', {}, 500);
+  assert.equal(after.ok, true);
+});
+
+test('status reports native-host connectivity only, never desktop/GUI state', async () => {
+  const env = makeEnv();
+  await env.tick();
+  const okStatus = await env.fireMessage({ type: 'status' });
+  assert.equal(okStatus.connected, true);
+  assert.equal(okStatus.hostConnected, true);
+  assert.equal(okStatus.scope, 'host');
+  assert.equal(Object.prototype.hasOwnProperty.call(okStatus, 'desktopRunning'), false);
+  assert.equal(typeof okStatus.counts.queued, 'number');
+
+  const offline = makeEnv({ syncMode: 'fail' });
+  await offline.tick();
+  const bad = await offline.fireMessage({ type: 'status' });
+  assert.equal(bad.connected, false);
+  assert.ok(bad.error);
+  assert.equal(offline.state.fetchCalls, 0);
+
+  offline.state.syncMode = 'ok';
+  const reconnected = await offline.fireMessage({ type: 'reconnect' });
+  assert.equal(reconnected.connected, true);
+});
+
+test('206 partial responses only take an exact size from a valid Content-Range', async () => {
+  const gzip = [{ name: 'Content-Encoding', value: 'gzip' },
+                { name: 'Content-Length', value: '4321' }];
+  const cases = [
+    { name: '206 Content-Length only', status: 206, expect: null,
+      headers: [{ name: 'Content-Length', value: '100' }] },
+    { name: '206 range without total', status: 206, expect: null,
+      headers: [{ name: 'Content-Range', value: 'bytes 0-99' },
+                { name: 'content-length', value: '100' }] },
+    { name: '206 total smaller than range end', status: 206, expect: null,
+      headers: [{ name: 'CONTENT-RANGE', value: 'bytes 0-99/50' }] },
+    { name: '206 end before start', status: 206, expect: null,
+      headers: [{ name: 'Content-Range', value: 'bytes 90-10/777' }] },
+    { name: '206 valid range, uppercase header names', status: 206, expect: 777,
+      headers: [{ name: 'CONTENT-RANGE', value: 'bytes 0-99/777' },
+                { name: 'Content-Length', value: '100' }] },
+    { name: '200 lowercase content-length', status: 200, expect: 4321,
+      headers: [{ name: 'content-length', value: '4321' }] },
+    { name: '200 compressed content-length', status: 200, expect: null, headers: gzip },
+    { name: '200 compressed with reliable totalBytes', status: 200, expect: 9000,
+      download: { totalBytes: 9000, fileSize: -1 }, headers: gzip }
+  ];
+  for (const c of cases) {
+    const env = makeEnv();
+    await env.tick();
+    env.observeGet({ status: c.status, headers: c.headers });
+    const watcher = vm.runInContext('RequestWatcher', env.context);
+    const rec = watcher.find('https://site.test/file.bin');
+    assert.ok(rec, c.name + ': evidence must be stored');
+    // The watcher derives sizes from headers alone (no totalBytes), so the
+    // compressed+totalBytes case stays sizeless there; the worker then
+    // prefers the browser-reported totalBytes for the enqueue DTO.
+    assert.strictEqual(rec.size, c.download ? undefined : (c.expect == null ? undefined : c.expect),
+      c.name + ': watcher size');
+    env.fireDownload(c.download || {});
+    await env.tick(100);
+    const enq = enqueues(env)[0];
+    assert.ok(enq, c.name + ': enqueue sent');
+    if (c.expect == null) {
+      assert.equal(Object.prototype.hasOwnProperty.call(enq, 'fileSize'), false,
+        c.name + ': no partial/compressed size may be sent as the file size');
+    } else {
+      assert.equal(enq.fileSize, c.expect, c.name);
+      assert.equal(enq.sizeKind, 'EXACT', c.name);
+    }
+    assert.equal(env.state.fetchCalls, 0, c.name);
+  }
+});
+
+test('a redirect leg Content-Length does not leak into the final response size', async () => {
+  const env = makeEnv();
+  await env.tick();
+  const a = 'https://site.test/start.bin';
+  const b = 'https://site.test/final.bin';
+  const send = (url) => env.web.onSendHeaders.fire(
+    { requestId: 'rr', url, method: 'GET', type: 'main_frame', tabId: 7, frameId: 0, requestHeaders: [] });
+  const received = (url, statusCode, responseHeaders) => env.web.onHeadersReceived.fire(
+    { requestId: 'rr', url, method: 'GET', type: 'main_frame', tabId: 7, frameId: 0, statusCode, responseHeaders });
+  send(a);
+  received(a, 302, [{ name: 'Content-Length', value: '111' }]);
+  send(b);
+  received(b, 200, []);
+  const watcher = vm.runInContext('RequestWatcher', env.context);
+  const rec = watcher.find(b);
+  assert.ok(rec, 'final 2xx evidence stored');
+  assert.strictEqual(rec.size, undefined, '302 byte count must not survive as an exact size');
+  assert.equal(watcher.find(a), rec, 'redirect origin resolves to the same final evidence');
+});
+
+test('cold worker: a download before the initial sync replies still enqueues after it', async () => {
+  const env = makeEnv({ syncDelayMs: 200 });
+  // Fire before the startup sync reply lands (the P0 cold-worker race).
+  env.observeGet();
+  env.fireDownload();
+  await env.tick(40);
+  assert.equal(enqueues(env).length, 0, 'handler must join the bounded sync, not fail DISABLED');
+  await env.tick(500);
+  assert.equal(enqueues(env).length, 1, 'enqueue after sync completes');
+  assert.deepEqual(env.state.cancels, [42]);
+  assert.equal(env.state.fetchCalls, 0);
+});
+
+test('cold worker offline fails open and the user toggle skips before any sync', async () => {
+  const off = makeEnv({ syncDelayMs: 120, syncMode: 'fail' });
+  off.observeGet();
+  off.fireDownload();
+  await off.tick(600);
+  assert.equal(enqueues(off).length, 0);
+  assert.equal(off.state.cancels.length, 0, 'browser download left alone when offline');
+  assert.equal((off.stored.recentSkips || []).slice(-1)[0].reason, 'DISABLED');
+
+  const toggled = makeEnv({ syncDelayMs: 200, stored: { captureDownloads: false } });
+  toggled.observeGet();
+  toggled.fireDownload();
+  await toggled.tick(40); // well before the 200ms sync reply
+  const skips = toggled.stored.recentSkips || [];
+  assert.ok(skips.some((s) => s.reason === 'DISABLED'),
+    'toggle-off must skip immediately, without waiting for network sync');
+  await toggled.tick(400);
+  assert.equal(enqueues(toggled).length, 0);
+  assert.equal(toggled.state.cancels.length, 0);
+});
+
+test('packaged generic enqueue ack is not a manual or bulk success', async () => {
+  for (const mode of ['generic', 'displayOnly']) {
+    const env = makeEnv({ enqueueMode: mode });
+    await env.tick();
+    const manual = await env.fireMessage(
+      { type: 'download', url: 'https://site.test/manual.bin', title: 'manual' },
+      { tab: { id: 7, url: 'https://site.test/page' } });
+    assert.equal(manual.ok, false, mode + ': manual enqueue requires a persisted ack');
+    const bulk = await env.context.bulkEnqueue(
+      [{ url: 'https://x.test/1', filename: 'one.bin' }], 'https://x.test/page', 'Page');
+    assert.equal(bulk.ok, false, mode);
+    assert.equal(bulk.count, 0, mode + ': generic acks never count as accepted');
+    assert.deepEqual(bulk.results.map((r) => r.ok), [false], mode);
+    assert.equal(env.state.fetchCalls, 0, mode);
+    await env.tick(30);
+    const recent = env.stored.recentCaptures || [];
+    assert.ok(recent.length && recent.every((r) => r.ok === false),
+      mode + ': capture ring must not show generic acks as ok: ' + JSON.stringify(recent));
+  }
+});
+
+test('packaged bulk with large cookies enqueues per item, never one batch frame', async () => {
+  const env = makeEnv({ largeCookieBytes: 40000 });
+  await env.tick();
+  const items = Array.from({ length: 12 }, (_, i) =>
+    ({ url: 'https://x.test/f' + i + '.bin', filename: 'f' + i + '.bin' }));
+  const result = await env.context.bulkEnqueue(items, 'https://x.test/page', 'Page');
+  assert.equal(result.ok, true);
+  assert.equal(result.count, 12);
+  assert.equal(result.results.length, 12);
+  assert.equal(env.state.nativeRequests.filter((m) => m.action === 'batch').length, 0,
+    'no 200-item batch frame may be sent on the packaged path');
+  const enq = enqueues(env);
+  assert.equal(enq.length, 12);
+  assert.equal(new Set(enq.map((m) => m.captureId)).size, 12, 'unique captureId per item');
+  for (const m of enq) {
+    const frame = JSON.stringify(m).length;
+    assert.ok(frame > 40000, 'large cookie actually carried, frame=' + frame);
+    assert.ok(frame < 256 * 1024, 'per-item frame must fit the native limit, frame=' + frame);
+  }
+});
+
+test('context menus wait for delayed removeAll and are created at most once', async () => {
+  const env = makeEnv({
+    removeAllDelayMs: 80,
+    existingMenuIds: ['mydm-download', 'mydm-grab-all']
+  });
+  // initialize() already started removal during load; extra lifecycle
+  // events during the removal window must not start a second sequence.
+  env.runtime.onInstalled.fire({ reason: 'update' });
+  env.runtime.onStartup.fire();
+  await env.tick(30);
+  assert.equal(env.state.menuRemoveAll, 1);
+  assert.equal(env.state.menusCreated.length, 0, 'no creation before removal completes');
+  await env.tick(250);
+  assert.deepEqual(env.state.createErrors, [], 'no duplicate-id creation attempts');
+  assert.equal(env.state.menusCreated.length, 2);
+  assert.equal(env.state.menuRemoveAll, 1, 'removal runs at most once per worker');
+});
+
+test('legacy repo sync falls back to HTTP; the packaged sync never does', async () => {
+  const legacy = makeEnv({ packaged: false, syncMode: 'fail', httpSyncOk: true });
+  await legacy.tick(150);
+  assert.ok(legacy.state.fetchCalls > 0, 'legacy build must attempt the HTTP sync fallback');
+  const legacyPolicy = await legacy.context.getPolicy();
+  assert.equal(legacyPolicy.connected, true, 'legacy policy connected via HTTP fallback');
+
+  const packaged = makeEnv({ syncMode: 'fail' });
+  await packaged.tick(150);
+  assert.equal(packaged.state.fetchCalls, 0, 'packaged build must never fall back to HTTP');
+  const packagedPolicy = await packaged.context.getPolicy();
+  assert.equal(packagedPolicy.connected, false);
+});
+
+test('HLS bridge rejects oversized playlists and keeps native frames under the limit', async () => {
+  const big = makeEnv();
+  await big.tick();
+  big.observeGet({ url: 'https://site.test/master.m3u8' });
+  await big.fireMessage(
+    { type: 'hlsBody', tabId: 7, url: 'https://site.test/master.m3u8',
+      body: '#EXTM3U\n' + 'x'.repeat(200 * 1024) },
+    { tab: { id: 7 } });
+  await big.tick(80);
+  assert.equal(
+    big.state.nativeRequests.filter((m) => m.action === 'media' || m.action === 'enqueue').length, 0,
+    'oversized (or capped-partial) playlists are rejected, never relayed');
+
+  const ok = makeEnv();
+  await ok.tick();
+  ok.observeGet({ url: 'https://site.test/master.m3u8' });
+  const body = '#EXTM3U\n' + '#EXTINF:4.0,\nseg1.ts\n'.repeat(3000);
+  assert.ok(body.length < 128 * 1024, 'fixture body within the bridge limit');
+  await ok.fireMessage(
+    { type: 'hlsBody', tabId: 7, url: 'https://site.test/master.m3u8', body },
+    { tab: { id: 7 } });
+  await ok.tick(120);
+  const media = ok.state.nativeRequests.filter((m) => m.action === 'media');
+  assert.equal(media.length, 1, 'in-limit playlist pairs with the observed response');
+  assert.equal(Object.prototype.hasOwnProperty.call(media[0], 'fileSize'), false,
+    'a manifest capture never carries a complete-media fileSize');
+  for (const m of ok.state.nativeRequests) {
+    assert.ok(Buffer.byteLength(JSON.stringify(m), 'utf8') < 256 * 1024,
+      'every native frame must fit the 256 KiB host limit (in JSON bytes, not chars)');
+  }
+});
+
+test('escape-heavy and multibyte HLS bodies are rejected by serialized byte budget', async () => {
+  const cases = [
+    { name: 'control-char escapes', filler: '\u0001'.repeat(40000) },
+    { name: 'emoji multibyte', filler: '\u{1F600}'.repeat(40000) },
+    { name: 'quote escapes', filler: '"'.repeat(80000) }
+  ];
+  for (const c of cases) {
+    const body = '#EXTM3U\n' + c.filler;
+    // Fixture sanity: char/UTF-8 size alone understates the JSON frame.
+    const jsonBytes = Buffer.byteLength(JSON.stringify(body), 'utf8');
+    assert.ok(jsonBytes > 128 * 1024, c.name + ': fixture JSON bytes=' + jsonBytes);
+    const env = makeEnv();
+    await env.tick();
+    env.observeGet({ url: 'https://site.test/master.m3u8' });
+    await env.fireMessage(
+      { type: 'hlsBody', tabId: 7, url: 'https://site.test/master.m3u8', body },
+      { tab: { id: 7 } });
+    await env.tick(80);
+    assert.equal(
+      env.state.nativeRequests.filter((m) => m.action === 'media' || m.action === 'enqueue').length, 0,
+      c.name + ': oversized-in-JSON-bytes playlist must be rejected whole, never truncated/sent');
+    for (const m of env.state.nativeRequests) {
+      assert.ok(Buffer.byteLength(JSON.stringify(m), 'utf8') < 256 * 1024,
+        c.name + ': no posted frame may approach the host byte limit');
+    }
+  }
+
+  // Non-ASCII content well within budget still relays intact.
+  const env = makeEnv();
+  await env.tick();
+  env.observeGet({ url: 'https://site.test/master.m3u8' });
+  const body = '#EXTM3U\n' + 'é-seg.ts\n'.repeat(2000);
+  assert.ok(Buffer.byteLength(JSON.stringify(body), 'utf8') < 128 * 1024);
+  await env.fireMessage(
+    { type: 'hlsBody', tabId: 7, url: 'https://site.test/master.m3u8', body },
+    { tab: { id: 7 } });
+  await env.tick(120);
+  const media = env.state.nativeRequests.filter((m) => m.action === 'media');
+  assert.equal(media.length, 1, 'in-budget multibyte playlist relays');
+  assert.equal(media[0].manifestBody, body, 'body relayed complete, never truncated');
+  assert.ok(Buffer.byteLength(JSON.stringify(media[0]), 'utf8') < 256 * 1024);
+});
+
+test('oversized native frames are refused before posting (huge cookies)', async () => {
+  const env = makeEnv({ largeCookieBytes: 300000 });
+  await env.tick();
+  const manual = await env.fireMessage(
+    { type: 'download', url: 'https://site.test/manual.bin', title: 'manual' },
+    { tab: { id: 7, url: 'https://site.test/page' } });
+  assert.equal(manual.ok, false, 'oversized frame must fail cleanly, not reach the host');
+  assert.equal(enqueues(env).length, 0, 'nothing was posted to the native port');
+  assert.equal(env.state.fetchCalls, 0);
+  for (const m of env.state.nativeRequests) {
+    assert.ok(Buffer.byteLength(JSON.stringify(m), 'utf8') < 256 * 1024);
+  }
+});
+
+test('browser captures refuse non-public literals and keep the browser download', async () => {
+  const nonPublic = [
+    'http://127.0.0.1:8765/file.bin',
+    'http://localhost/file.bin',
+    'http://192.168.1.20/file.bin',
+    'http://10.0.0.5/file.bin',
+    'http://172.16.0.9/file.bin',
+    'http://169.254.1.1/file.bin',
+    'http://[::1]/file.bin',
+    'http://[fe80::1]/file.bin',
+    'http://[fd00::1]/file.bin',
+    'http://[::ffff:127.0.0.1]/file.bin',
+    'http://printer.local/file.bin'
+  ];
+  for (const url of nonPublic) {
+    const env = makeEnv();
+    await env.tick();
+    env.observeGet({ url });
+    env.fireDownload({ url, finalUrl: url });
+    await env.tick(100);
+    assert.equal(enqueues(env).length, 0, url + ': must never enqueue');
+    assert.equal(env.state.cancels.length, 0, url + ': browser download must be left alone');
+    assert.equal((env.stored.recentSkips || []).slice(-1)[0].reason, 'BLOCKED', url);
+    assert.equal(env.state.fetchCalls, 0, url);
+  }
+});
+
+test('explicit browser UI refuses non-public literals on every capture path', async () => {
+  const env = makeEnv();
+  await env.tick();
+  for (const url of ['http://127.0.0.1/file.bin', 'http://localhost/file.bin',
+                     'http://192.168.0.2/file.bin', 'http://[::1]/file.bin']) {
+    const manual = await env.fireMessage(
+      { type: 'download', url, title: 'x' }, { tab: { id: 7, url: 'https://site.test/page' } });
+    assert.equal(manual.ok, false, url + ': manual enqueue refused');
+    assert.match(manual.error || '', /non-public/, url);
+    const fi = await env.fireMessage({ type: 'showFileInfo', url, title: 'x' });
+    assert.equal(fi.ok, false, url + ': showFileInfo refused');
+  }
+  assert.equal(enqueues(env).length, 0, 'no manual enqueue frame sent');
+  assert.equal(env.state.nativeRequests.filter((m) => m.action === 'fileInfo').length, 0);
+
+  // Bulk: private items fail in place, public items still enqueue in order.
+  const bulk = await env.context.bulkEnqueue([
+    { url: 'https://x.test/ok.bin', filename: 'ok.bin' },
+    { url: 'http://127.0.0.1/secret.bin', filename: 'secret.bin' },
+    { url: 'http://[::1]/secret2.bin', filename: 'secret2.bin' }
+  ], 'https://x.test/page', 'Page');
+  assert.deepEqual(bulk.results.map((r) => r.ok), [true, false, false]);
+  assert.equal(bulk.results[1].error, 'blocked non-public host');
+  assert.equal(bulk.results[2].error, 'blocked non-public host');
+  assert.equal(bulk.count, 1);
+  assert.equal(enqueues(env).length, 1);
+  assert.equal(env.state.fetchCalls, 0);
+});
+
+test('probe/stream requests never carry non-public literals; public IP literals still work', async () => {
+  const env = makeEnv();
+  await env.tick();
+  const probe = await env.fireMessage({
+    type: 'probeSizes',
+    urls: ['https://cdn.test/a.mp4', 'http://127.0.0.1/b.mp4', 'http://192.168.1.1/c.mp4']
+  });
+  assert.equal(probe.ok, true);
+  assert.deepEqual(Object.keys(probe.sizes), ['https://cdn.test/a.mp4'],
+    'only the public probe URL reaches the host');
+  const probeRequests = env.state.nativeRequests.filter((m) => m.action === 'probe');
+  assert.equal(probeRequests.length, 1);
+  assert.deepEqual(probeRequests[0].urls, ['https://cdn.test/a.mp4']);
+
+  const streams = await env.fireMessage({
+    type: 'streamSizes', url: 'http://10.1.2.3/master.m3u8'
+  });
+  assert.equal(streams.ok, false);
+  assert.equal(env.state.nativeRequests.filter((m) => m.action === 'streamSizes').length, 0);
+
+  // HLS pairing refuses a private-literal playlist even with observed evidence.
+  env.observeGet({ url: 'http://127.0.0.1/master.m3u8' });
+  await env.fireMessage(
+    { type: 'hlsBody', tabId: 7, url: 'http://127.0.0.1/master.m3u8', body: '#EXTM3U\n#EXTINF:1,\nx.ts\n' },
+    { tab: { id: 7 } });
+  await env.tick(80);
+  assert.equal(env.state.nativeRequests.filter((m) => m.action === 'media').length, 0);
+
+  // A public IP literal is still a legitimate browser capture target.
+  const manual = await env.fireMessage(
+    { type: 'download', url: 'http://8.8.8.8/file.bin', title: 'x' },
+    { tab: { id: 7, url: 'https://site.test/page' } });
+  assert.equal(manual.ok, true, 'public IP literals are allowed');
+  assert.equal(enqueues(env).length, 1);
+  assert.equal(env.state.fetchCalls, 0);
+});
+
+test('policy blocked_url wildcards are anchored, case-insensitive and regex-safe', async () => {
+  const env = makeEnv();
+  const pol = (urls) => ({ blocked_sites: [], blocked_urls: urls });
+  assert.equal(env.context.isBlocked('https://bad.test/x', pol(['*://BAD.TEST/*'])), true,
+    'wildcard URL pattern is case-insensitive');
+  assert.equal(env.context.isBlocked('https://notbad.test/x', pol(['*://bad.test/*'])), false,
+    'anchored wildcard does not match a longer host');
+  assert.equal(env.context.isBlocked('https://x.test/aaab', pol(['https://x.test/a+*'])), false,
+    'regex metacharacters in a pattern stay literal');
+  assert.equal(env.context.isBlocked('https://x.test/a+b', pol(['https://x.test/a+*'])), true);
+  assert.equal(env.context.isBlocked('https://x.test/?token=abc', pol(['token=abc'])), true,
+    'plain patterns keep literal substring behavior');
+  assert.equal(env.context.isBlocked('https://x.test/x', pol([''])), false,
+    'empty pattern matches nothing');
+  assert.equal(env.context.isBlocked('https://x.test/x', pol(['*'])), true);
+});
+
+test('allowed_extensions wildcards allow R0*/R1* without false positives', async () => {
+  const env = makeEnv();
+  const allowed = ['R0*', 'r1?', 'mp4'];
+  assert.equal(env.context.allowedByExtension('file.r01', '', allowed), true);
+  assert.equal(env.context.allowedByExtension('', 'https://x.test/FILE.R12', allowed), true);
+  assert.equal(env.context.allowedByExtension('file.mp4', '', allowed), true);
+  assert.equal(env.context.allowedByExtension('file.r2', '', allowed), false);
+  assert.equal(env.context.allowedByExtension('file.xr01', '', allowed), false,
+    'wildcard is anchored at the extension start');
+  assert.equal(env.context.allowedByExtension('file.r123', '', ['R1?']), false,
+    '? matches exactly one character');
+  assert.equal(env.context.allowedByExtension('file.bin', '', ['']), false,
+    'empty extension pattern matches nothing');
+  assert.equal(env.context.allowedByExtension('file.bin', '', []), true);
+});
+
+test('automatic capture honours wildcard blocked_urls and leaves the download alone', async () => {
+  const env = makeEnv();
+  await env.tick();
+  await env.context.savePolicy({ blocked_urls: ['*://site.test/file*'] });
+  env.observeGet({ url: 'https://site.test/file.bin' });
+  env.fireDownload({ url: 'https://site.test/file.bin', finalUrl: 'https://site.test/file.bin' });
+  await env.tick(100);
+  assert.equal(enqueues(env).length, 0);
+  assert.equal(env.state.cancels.length, 0);
+  assert.equal((env.stored.recentSkips || []).slice(-1)[0].reason, 'BLOCKED');
+});

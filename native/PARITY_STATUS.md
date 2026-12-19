@@ -1,0 +1,98 @@
+# Native parity status
+
+_Last updated: 19 December 2026._
+
+This is the current status register for the native engine. It supersedes
+stale statements in the historical audits and in older README text. The
+audits themselves (`Feature Audit.md`, `PARITY_GATE.md`, `UI_PARITY_AUDIT.md`)
+remain as evidence and history, not as the present verdict.
+
+## Deferred by request
+
+- **UI parity checklist** (dialogs, menus, actions, settings surfaces).
+- **DNS pinning** (`download_dns_pinning` gate).
+
+The user asked for both to be deferred and will test the UI surface
+personally. `native/parity_gate.py` therefore still reports **BLOCKED** on
+`ui_parity` and `download_dns_pinning`. Passing that inventory is not release
+proof either way; it does not cover filename, refresh, sync, segmentation or
+settings behaviour.
+
+## Installer
+
+- Built, **not installed**:
+  `MyDMNative-Setup-1.0.4.exe`
+  (SHA-256 `d43d8d78de39fb957d9c77f8f73e40805c1c8040ff04238ccd48f12ccb20df68`).
+- The app's About text still reports `1.0.2 Beta preview`; the installer and
+  package are versioned 1.0.4.
+- The isolated 1.0.4 test installer passed the full installer suite (16/16)
+  without changing the real Program Files tree or MyDM registry keys.
+
+## Audit coverage
+
+Legend: **closed** = engine behaviour implemented and reviewed;
+**residual** = implemented with a documented edge left; **deferred** as above;
+**n/a** = no Python equivalent.
+
+| Audit area | Status | Notes |
+|---|---|---|
+| Filename detection/resolution | residual | Server name resolved before transfer; explicit names preserved; numbered auto-variants and an explicit name identical to the URL placeholder remain heuristic. |
+| File size detection/display | residual | Capture, Add URL preview and Content-Range totals persist; File Info probes asynchronously with captured Referer/Cookie/Basic auth. Exact-vs-estimated kind is not modelled. |
+| Add URL behaviour | residual | Queue admission, responsive probe, stale-preview reset, category-aware duplicate path and refresh replacement are wired. Dialog parity (e.g. Download Later) is UI work. |
+| Browser download interception | residual | Updated extension; capture size/threads persisted; capture enablement independent of File Info; takeover waits for host persistence. Live Edge takeover is not automated. |
+| Download File Info workflow | residual | Dialog, async probe, auth replay and shared duplicate policy exist; broad dialog parity deferred. |
+| Automatic download starting | closed | Startup restores queue processing, runs the scheduler pass immediately, honours manual stop and fires `start_on_startup` once. |
+| Error reporting/handling | closed | Bounded message/code persisted; HTTP/range/disk/IO/integrity classification; deduplicated failure dialog; refresh offer after failed Resume; true peer-progress detection. |
+| Refresh download address | closed | Browser-assisted wait and claim, exact/uncertain matching, existing-job URL/header replacement, atomic accept, resume, separation of rejects, failure/timeout reporting. |
+| Automatic expired-link recovery | closed | Only `NEEDS_REFRESH`/`AUTH_REQUIRED`, once per attempt, source page preferred, no refresh for disk/IO/404/5xx/generic, partial guarded by validator/length. |
+| Queue admission/execution | closed | Global and per-queue limits, stopped-queue one-job override, running-queue order, startup processing. |
+| Queue completion/failure rules | closed | Completion detaches and compacts transactionally; sync members are retained; new failures sink to the error section with bounded retries. |
+| Scheduled downloads | closed | Persisted fire markers, startup reconciliation, manual-stop precedence, schedule-window gating. |
+| Periodic synchronization queues | residual | Sync queue kind, retained completed members, next-check/ETag/Last-Modified, conditional recheck, 304 reschedule, changed-file backup/requeue and restart persistence. Sync UI is limited to existing scheduler fields. |
+| Dynamic segmentation | residual | Donor-at-committed-cursor handoff, idle-worker stealing, configured/per-host caps, 32-segment bound and reset-epoch safety. >8-worker stress and some failure paths are not exercised. |
+| Resume/connection changes | residual | Changed thread counts preserve bytes; helpers steal work; validator/If-Range and partial preservation hardened; real mid-transfer resume proved on the 480p file. |
+| Temporary file management | residual | Durable per-job partial identity, unique temp names, legacy adoption without theft, temp-dir changes preserved. Pre-S8 unowned partials remain ambiguous. |
+| Disk space protection | residual | Both volumes checked with 5% headroom and partial subtraction before truncation; media writes/assembly guarded. A real full volume is not simulated. |
+| Duplicate download handling | residual | One shared classifier across capture/manual/File Info/grabber; automatic paths number, interactive paths prompt. Prompt parity is deferred UI work. |
+| Category/destination routing | residual | Shared Store-level category destination, containment, checked folder creation, consistent across capture/grabber/manual. UNC/no-root edges remain. |
+| Progress windows | residual | Per-download progress, pause/cancel, details toggle and normal/minimized/none settings. Per-connection failure text is still limited. |
+| HTTP authentication/session | residual | Basic site logins via DPAPI, same-origin header retention, cross-origin stripping, 401/407 classification. No Digest or proxy-credential prompt (Python has none either). |
+| File integrity verification | residual | SHA-256 computed and stored; expected-checksum verification has no reachable producer in either implementation. |
+| Settings enforcement | residual | `server_file_date`, `ignore_last_modified`, temp/disk and partial-path settings are applied in the engine; Options-dialog parity is deferred. |
+| Media downloads | closed | Exceeds Python: live HLS reload, per-segment key rotation, DASH live, AES-128, DRM refusal and ffmpeg remux. A/V muxing exists in neither. |
+| File management/Explorer | residual | Recycle bin, Open with, CF_HDROP drag-out and handle-based moved-file adoption. Minor COM/path edge cases remain. |
+| Scheduler interface | deferred | Engine scheduling is done; full Scheduler/Queues dialogs are part of the UI-parity deferral. |
+| Basic speed limiting | closed | Per-job and global limits; CLI resume honours the persisted job limit. |
+| Basic multithreaded downloading | closed | Segmented workers with dynamic rebalancing. |
+| Grabber projects | closed | Substantially implemented, with shared category and duplicate policy. |
+
+## Real-site verification
+
+The supplied example page's **480p** source is a direct MP4 of
+**4,184,143 bytes** (under the 5 MiB test cap), served with byte ranges.
+
+- Capture through the real extension worker and native host persisted the
+  exact URL, a sanitized `.mp4` filename, size 4,184,143, 8 threads, queue and
+  category.
+- File Info probe returned 4,184,143.
+- Full download SHA-256:
+  `677dc8b5dcd5c8da3b832088846e1f2234966588f32f93498634e5a5a7c9278f`,
+  matching the reference.
+- A throttled run was interrupted after 1,078,270 committed bytes, recovered,
+  and resumed. Committed ranges were byte-identical in the final file, progress
+  never decreased, and the final hash matched.
+- The run found and fixed a real Schannel defect: unconsumed handshake bytes
+  were dropped when a server's TLS flight arrived fragmented. The fix was
+  independently reviewed.
+- Extension tests: 28/28 worker and 6/6 popup UI. Live Edge takeover was not
+  exercised.
+
+## Remaining low-severity backlog
+
+- Refresh/partial backup crash windows are not auto-restored on next launch.
+- `page_key` has minor divergences from Python for embedded whitespace and a
+  lone trailing `?` (fail-safe rejections only).
+- Media jobs have no reachable Last-Modified source for `server_file_date`.
+- Cross-volume moves of a completed partial can still report IO.
+- Some COM contract details in the drag data object are minimal but tolerated.
+- The pre-S8 partial with no stored owner anywhere is inherently ambiguous.

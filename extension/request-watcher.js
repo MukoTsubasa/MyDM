@@ -54,6 +54,38 @@ const RequestWatcher = (() => {
     return { headers, cookies };
   }
 
+  // Only generic, non-credential headers are inspected for a size hint.
+  // Header names are case-insensitive, so keys are normalised first.
+  // A 206 (partial) response is exact ONLY with a well-formed
+  // Content-Range "bytes start-end/total" whose total covers the range;
+  // its Content-Length is the partial byte count, never the full size.
+  // For other statuses Content-Length is exact only for an unencoded
+  // (identity) representation: a compressed length is the wire size, not
+  // the decoded file size, and this watcher has no reliable totalBytes.
+  function sizeFromHeaders(headers, status) {
+    if (!headers) return null;
+    const h = {};
+    for (const key of Object.keys(headers)) h[key.toLowerCase()] = headers[key];
+    const range = String(h['content-range'] || '').trim();
+    const m = /^bytes\s+(\d+)\s*-\s*(\d+)\s*\/\s*(\d+|\*)$/i.exec(range);
+    if (m && m[3] !== '*') {
+      const start = Number(m[1]), end = Number(m[2]), total = Number(m[3]);
+      if (isFinite(start) && isFinite(end) && isFinite(total) &&
+          total > 0 && end >= start && total >= end + 1) {
+        return { size: total, sizeKind: 'EXACT' };
+      }
+    }
+    if (status === 206) return null;
+    const encoding = String(h['content-encoding'] || '').trim().toLowerCase();
+    if (encoding && encoding !== 'identity') return null;
+    const lenRaw = String(h['content-length'] || '').trim();
+    if (/^\d+$/.test(lenRaw)) {
+      const n = Number(lenRaw);
+      if (isFinite(n) && n > 0) return { size: n, sizeKind: 'EXACT' };
+    }
+    return null;
+  }
+
   function sweep(now) {
     for (const [key, rec] of candidates) {
       if (now - rec.time > TTL_MS) candidates.delete(key);
@@ -119,6 +151,10 @@ const RequestWatcher = (() => {
       rec.requestHeaders = parsed.headers;
       if (parsed.cookies) rec.cookies = parsed.cookies;
       rec.time = now;
+      // byId is only swept on store(); bound it here as well so a burst of
+      // requests whose headers never arrive cannot grow it without limit.
+      sweep(now);
+      while (byId.size > CAP) byId.delete(byId.keys().next().value);
     } catch (e) { /* never break the webRequest pipeline */ }
   }
 
@@ -134,6 +170,13 @@ const RequestWatcher = (() => {
       rec.status = details.statusCode || 0;
       const parsed = splitHeaders(details.responseHeaders, SAFE_RESPONSE);
       rec.responseHeaders = parsed.headers;
+      // Each redirect leg overwrites response headers; drop any size
+      // derived from an earlier leg so a 3xx Content-Length can never
+      // survive as the final response's exact size.
+      rec.size = undefined;
+      rec.sizeKind = undefined;
+      const sized = sizeFromHeaders(rec.responseHeaders, rec.status);
+      if (sized) { rec.size = sized.size; rec.sizeKind = sized.sizeKind; }
       rec.time = Date.now();
 
       const isGet = (rec.method || 'GET').toUpperCase() === 'GET';
@@ -207,5 +250,22 @@ const RequestWatcher = (() => {
     return rec;
   }
 
-  return { start, find, findObserved };
+  // Bounded correlation grace: onDeterminingFilename can occasionally run a
+  // few milliseconds before onHeadersReceived commits the final response.
+  // Poll a small, fixed number of times; never block the download pipeline.
+  function findEventually(url) {
+    const hit = find(url);
+    if (hit) return Promise.resolve(hit);
+    let tries = 0;
+    return new Promise((resolve) => {
+      const tick = () => {
+        const rec = find(url);
+        if (rec || ++tries >= 3) return resolve(rec || null);
+        setTimeout(tick, 15);
+      };
+      setTimeout(tick, 15);
+    });
+  }
+
+  return { start, find, findObserved, findEventually };
 })();

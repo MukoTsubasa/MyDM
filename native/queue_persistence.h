@@ -74,6 +74,74 @@ inline const std::vector<ColumnMigration>& column_migrations() {
     return migrations;
 }
 
+// S6 sync queues: kind discriminates periodic recheck queues; the four job
+// columns persist the check state (validators, due times). Kept separate
+// from column_migrations() so earlier-stage schemas stay frozen.
+inline const std::vector<ColumnMigration>& sync_column_migrations() {
+    static const std::vector<ColumnMigration> migrations = {
+        {"native_queues", "kind",
+         "ALTER TABLE native_queues ADD COLUMN kind TEXT NOT NULL DEFAULT 'download'",
+         "SELECT kind FROM native_queues LIMIT 0"},
+        {"native_jobs", "etag",
+         "ALTER TABLE native_jobs ADD COLUMN etag TEXT NOT NULL DEFAULT ''",
+         "SELECT etag FROM native_jobs LIMIT 0"},
+        {"native_jobs", "last_modified",
+         "ALTER TABLE native_jobs ADD COLUMN last_modified TEXT NOT NULL DEFAULT ''",
+         "SELECT last_modified FROM native_jobs LIMIT 0"},
+        {"native_jobs", "next_check",
+         "ALTER TABLE native_jobs ADD COLUMN next_check REAL NOT NULL DEFAULT 0",
+         "SELECT next_check FROM native_jobs LIMIT 0"},
+        {"native_jobs", "last_checked",
+         "ALTER TABLE native_jobs ADD COLUMN last_checked REAL NOT NULL DEFAULT 0",
+         "SELECT last_checked FROM native_jobs LIMIT 0"},
+    };
+    return migrations;
+}
+
+// S8 temporary-file identity and disk guard decisions. Header-only so the
+// harness tests exercise them without Win32.
+
+// Authoritative work-file path for one job. A persisted identity ALWAYS
+// wins: changing temp_dir must never orphan a paused/error job. Without one,
+// an existing legacy partial is adopted (resume bytes are never lost) unless
+// another row owns it; otherwise each job gets its own folder under
+// temp_dir, so two jobs with the same filename in different folders cannot
+// collide. With no temp_dir the unique final path is the base.
+inline std::wstring choose_partial_path(
+        const std::wstring& stored, const std::wstring& temp_dir,
+        const std::wstring& job_path, const std::wstring& filename,
+        const std::wstring& suffix, std::int64_t id,
+        bool legacy_exists, bool legacy_taken) {
+    if (!stored.empty()) return stored;
+    const std::wstring legacy =
+        (temp_dir.empty() ? job_path : temp_dir + L"\\" + filename) +
+        suffix + L".part";
+    if (legacy_exists && !legacy_taken) return legacy;
+    if (temp_dir.empty()) return job_path + suffix + L".part";
+    return temp_dir + L"\\mydm-" + std::to_wstring(id) + L"\\" +
+           filename + suffix + L".part";
+}
+
+// Remaining bytes plus ~5% headroom, overflow-safe.
+inline std::uint64_t required_disk_bytes(std::uint64_t remaining) {
+    const std::uint64_t headroom = remaining / 20 + (remaining % 20 ? 1 : 0);
+    if (remaining > std::numeric_limits<std::uint64_t>::max() - headroom)
+        return std::numeric_limits<std::uint64_t>::max();
+    return remaining + headroom;
+}
+
+// Disk guard decision: the destination volume and, when it is a different
+// volume, the temporary volume must both hold the requirement. Unknown
+// values are passed as the maximum by the Win32 caller (never block a
+// download on a failed query).
+inline bool disk_guard_ok(std::uint64_t free_dest, std::uint64_t free_temp,
+                          std::uint64_t remaining, bool same_volume) {
+    const std::uint64_t required = required_disk_bytes(remaining);
+    if (free_dest < required) return false;
+    if (!same_volume && free_temp < required) return false;
+    return true;
+}
+
 // Fresh-database definition including the new columns. Existing databases
 // are handled by column_migrations() probes; CREATE TABLE IF NOT EXISTS
 // never adds columns to a pre-existing table.
@@ -86,7 +154,8 @@ inline const char* fresh_native_queues_ddl() {
            "enabled INTEGER NOT NULL DEFAULT 1,"
            "manual_stopped INTEGER NOT NULL DEFAULT 0,"
            "schedule_last_fired_key INTEGER NOT NULL DEFAULT 0,"
-           "schedule_auto_running INTEGER NOT NULL DEFAULT 0);";
+           "schedule_auto_running INTEGER NOT NULL DEFAULT 0,"
+           "kind TEXT NOT NULL DEFAULT 'download');";
 }
 
 inline const char* queue_position_index_sql() {
@@ -124,6 +193,8 @@ struct QueueRow {
     std::string schedule_json = "{}";  // opaque; main.cpp JsonParser owns it
     std::int64_t schedule_last_fired_key = 0;  // 0 = never fired
     bool schedule_auto_running = false;  // schedule (not user) started it
+    // S6: 'download' (ordinary) or 'sync' (periodic recheck queue).
+    std::string kind = "download";
 };
 
 struct JobIdentity {
@@ -144,6 +215,15 @@ struct JobRow {
     std::wstring error_message;
     std::string error_code;
     bool resume_override = false;  // this one job may pass a stopped queue
+    // S6 sync state (native_jobs columns). kept is the transfer identity of
+    // the completed file; etag/last_modified are the HTTP validators.
+    long long done = 0;
+    long long size = 0;
+    std::wstring validator;
+    std::string etag;
+    std::string last_modified;
+    double next_check = 0;   // 0 = due immediately
+    double last_checked = 0;
 };
 
 struct EncodedSnapshot {
@@ -174,6 +254,7 @@ inline QueueRow sanitize_queue_row(QueueRow row) {
     row.max_retries = std::clamp(row.max_retries, 0, 20);
     if (row.schedule_last_fired_key < 0) row.schedule_last_fired_key = 0;
     if (row.schedule_json.empty()) row.schedule_json = "{}";
+    if (row.kind != "sync") row.kind = "download";  // never guess a queue kind
     if (row.manual_stopped) {
         row.running = false;
         row.schedule_auto_running = false;
@@ -340,9 +421,15 @@ inline queue_parity::Snapshot decode_snapshot(
 // (legacy NULLs last), then creation, then id. Completed rows are detached
 // (queue/position/override cleared) but never deleted or altered in any
 // other field. Unassigned rows lose override (only queued members matter).
-inline std::vector<JobRow> normalize_legacy_job_rows(std::vector<JobRow> rows) {
+inline std::vector<JobRow> normalize_legacy_job_rows(
+        std::vector<JobRow> rows,
+        const std::set<std::wstring>* sync_queues = nullptr) {
     for (auto& row : rows) {
         if (row.status == Status::completed) {
+            // S6: a completed member of a sync queue keeps its membership
+            // (Python detach_completed_jobs excludes sync queues); every
+            // ordinary completed row is detached exactly as before.
+            if (sync_queues && sync_queues->count(row.queue)) continue;
             row.queue.clear();
             row.queue_position = std::nullopt;
             row.resume_override = false;
@@ -594,7 +681,9 @@ inline std::vector<Issue> validate_queue_rows(const std::vector<QueueRow>& rows)
     return issues;
 }
 
-inline std::vector<Issue> validate_job_rows(const std::vector<JobRow>& rows) {
+inline std::vector<Issue> validate_job_rows(
+        const std::vector<JobRow>& rows,
+        const std::set<std::wstring>* sync_queues = nullptr) {
     std::vector<Issue> issues;
     std::set<std::int64_t> seen_ids;
     std::set<std::pair<std::wstring, std::int64_t>> seen_positions;
@@ -613,10 +702,14 @@ inline std::vector<Issue> validate_job_rows(const std::vector<JobRow>& rows) {
             issues.push_back({"invalid_next_retry_at", row.id, row.queue});
         if (row.status == Status::completed) {
             // Output path above is the retained required data; membership
-            // must already have been detached (normalize repairs this).
-            if (!row.queue.empty() || row.queue_position.has_value() ||
-                row.resume_override)
+            // must already have been detached (normalize repairs this),
+            // except for sync-queue members which stay for rechecks.
+            const bool synced = sync_queues && sync_queues->count(row.queue);
+            if (!synced && (!row.queue.empty() || row.queue_position.has_value() ||
+                            row.resume_override))
                 issues.push_back({"stale_completed_membership", row.id, row.queue});
+            if (synced && row.queue.empty())
+                issues.push_back({"sync_member_without_queue", row.id, row.queue});
             continue;
         }
         if (row.status == Status::error && row.error_message.empty())

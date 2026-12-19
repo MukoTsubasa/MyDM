@@ -10,6 +10,8 @@ import unittest
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
+# The Python reference implementation now lives under old-python-build/.
+sys.path.insert(0, str(ROOT / "old-python-build"))
 from app.capture import normalize_capture  # noqa: E402 - canonical live contract
 
 CPP = r"""

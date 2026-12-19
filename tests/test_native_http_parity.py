@@ -39,6 +39,20 @@ int main() {
     assert(error_code(classify_http(403)) == "NEEDS_REFRESH");
     assert(error_code(classify_http(401)) == "AUTH_REQUIRED");
     assert(error_code(classify_http(503)) == "HTTP_RETRYABLE");
+    // Peer progress excludes this worker's own writes and never goes stale.
+    assert(!peer_advanced(10, 10, 0));  // nobody wrote
+    assert(!peer_advanced(10, 15, 5));  // only this worker wrote
+    assert(peer_advanced(10, 15, 4));   // another worker wrote too
+    assert(peer_advanced(10, 20, 0));   // peers only
+    assert(!peer_advanced(15, 10, 0));  // non-monotonic input never lies
+    // Refreshable link errors outrank every other terminal failure.
+    assert(failure_priority("NEEDS_REFRESH"sv) >
+           failure_priority("HTTP_FATAL"sv));
+    assert(failure_priority("AUTH_REQUIRED"sv) >
+           failure_priority("DISK"sv));
+    assert(failure_priority("HTTP_RETRYABLE"sv) > failure_priority(""sv));
+    assert(failure_priority(L"AUTH_REQUIRED"sv) ==
+           failure_priority("AUTH_REQUIRED"sv));
 
     auto range = parse_content_range(L" bytes\t5-9/10 "sv);
     assert(range && range->first == 5 && range->last == 9 && range->total == 10);

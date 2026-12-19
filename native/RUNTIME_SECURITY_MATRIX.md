@@ -1,5 +1,14 @@
 # Stage AS runtime security matrix
 
+> **Status update (18 December 2026):** Retained as historical evidence.
+> For current packaged Edge/Chromium extension and native-host claims
+> (native-only `com.mydm.host`, observed-GET evidence, signed-URL storage
+> privacy, durable-ack semantics, cold-start sync and extension-only
+> staging), [`BROWSER_EXTENSION.md`](BROWSER_EXTENSION.md) is
+> authoritative; earlier extension statements below are superseded where
+> they conflict. Nothing here clears the parity gate or claims a native
+> rebuild.
+
 Concise inventory of the download-pinning evidence in this tree. A row is
 "runtime" only when an executable test drove the behaviour against a real
 loopback server (or a compiled harness with real WinHTTP/pinned sockets).

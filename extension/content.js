@@ -21,8 +21,9 @@
 
   const candidates = new Map();          // url -> {url, title, mime, element, segment}
   const buttons = new Map();             // element -> button DOM node
-  const sizes = new Map();               // url -> byte count
-  const streamMeta = new Map();          // url -> {label, size, kind}
+  const SIZE_KINDS = ['EXACT', 'AVERAGE', 'PEAK', 'UNKNOWN'];
+  const sizeInfo = new Map();            // url -> {size: positive bytes, kind: SIZE_KINDS}
+  const streamMeta = new Map();          // media item url -> {label, kind, ...}
   let probeTimer = 0;
   const requestedMeta = new Set();
   let scanTimer = 0, renderTimer = 0, scanInterval = 0, hidden = new WeakSet();
@@ -115,17 +116,36 @@
     return MANIFEST_EXT.test(String(url));
   }
 
+  function isManifestMime(mime) {
+    return /mpegurl|dash\+xml/i.test(String(mime || ''));
+  }
+
+  /* A playlist can be extensionless (for example a URL under /playlist/ or
+   * /manifest/); its playlist MIME is then the only signal.  Both probing
+   * and size labels/fields must treat such candidates as manifests. */
+  function isManifestCandidate(candidate) {
+    if (!candidate) return false;
+    return isManifestUrl(candidate.url) || isManifestMime(candidate.mime);
+  }
+
   function addCandidate(rawUrl, title, mime, element) {
     if (!detectEnabled) return;
     try {
       if (!rawUrl || /^(blob:|data:|about:|javascript:)/i.test(rawUrl)) return;
       const u = new URL(rawUrl, location.href);
       if (u.protocol !== 'http:' && u.protocol !== 'https:') return;
-      if (!looksLikeMedia(u.href) && !(mime && /^(video|audio)\//.test(mime))) return;
+      if (!looksLikeMedia(u.href) &&
+          !(mime && (/^(video|audio)\//.test(mime) || isManifestMime(mime)))) return;
       const key = u.href;
       const existing = candidates.get(key);
       if (existing) {
         if (element && !existing.element) existing.element = element;
+        // A later observation may carry the real playlist MIME for an
+        // extensionless URL first guessed as direct media; upgrade the
+        // stored MIME so manifest gating (probing/sizes) applies.
+        if (mime && isManifestMime(mime) && !isManifestMime(existing.mime)) {
+          existing.mime = mime;
+        }
         return;
       }
       candidates.set(key, {
@@ -189,14 +209,14 @@
     if (element) {
       const owned = list.filter((c) => c.element === element);
       if (owned.length) {
-        const direct = owned.find((c) => !isManifestUrl(c.url) && !c.segment);
+        const direct = owned.find((c) => !isManifestCandidate(c) && !c.segment);
         if (direct) return direct;
         // A segment is only offered when the player is actually streaming it.
-        if (streamActive) return owned.find((c) => !isManifestUrl(c.url)) || owned[0];
+        if (streamActive) return owned.find((c) => !isManifestCandidate(c)) || owned[0];
       }
     }
-    const standalone = list.filter((c) => !isManifestUrl(c.url) && !c.segment);
-    return standalone[0] || list.find((c) => !isManifestUrl(c.url)) || null;
+    const standalone = list.filter((c) => !isManifestCandidate(c) && !c.segment);
+    return standalone[0] || list.find((c) => !isManifestCandidate(c)) || null;
   }
 
   function ensureButton(element) {
@@ -320,6 +340,73 @@
     return `${i === 0 ? value.toFixed(0) : value.toFixed(2)} ${units[i]}`;
   }
 
+  /* Size handling mirrors the Python StreamSize rules: only a positive byte
+   * count is a known size, and its kind is preserved end to end:
+   *   EXACT   measured (direct-media probe)
+   *   AVERAGE manifest AVERAGE-BANDWIDTH estimate
+   *   PEAK    manifest BANDWIDTH (peak) estimate
+   *   UNKNOWN sized but unclassified (or unknown)
+   * A manifest URL is never assigned a rendition's payload size, and
+   * segments are never presented as complete files. */
+  function positiveSize(value) {
+    const n = Number(value);
+    if (typeof value !== 'number' && typeof value !== 'string') return 0;
+    return isFinite(n) && n > 0 ? Math.round(n) : 0;
+  }
+
+  function normalizeSizeKind(kind) {
+    const k = String(kind || '').trim().toUpperCase();
+    return SIZE_KINDS.indexOf(k) >= 0 ? k : 'UNKNOWN';
+  }
+
+  function setSize(url, size, kind) {
+    if (!url || isSegmentUrl(url)) return;
+    const bytes = positiveSize(size);
+    if (!bytes) return;
+    sizeInfo.set(url, { size: bytes, kind: normalizeSizeKind(kind) });
+  }
+
+  function sizeEntry(url) {
+    if (!url || isSegmentUrl(url)) return null;
+    // Manifest candidates (suffix or playlist MIME, extensionless included)
+    // are playlists, not complete media files: never expose a byte count as
+    // their fileSize or size label.
+    if (isManifestCandidate(candidates.get(url))) return null;
+    return sizeInfo.get(url) || null;
+  }
+
+  function sizeLabel(url) {
+    const entry = sizeEntry(url);
+    if (!entry) return '';
+    const text = formatBytes(entry.size);
+    if (entry.kind === 'AVERAGE') return `~${text} (average)`;
+    if (entry.kind === 'PEAK') return `~${text} (peak)`;
+    if (entry.kind === 'UNKNOWN') return text + ' (size type unknown)';
+    return text;
+  }
+
+  function sizeFields(url) {
+    const entry = sizeEntry(url);
+    if (!entry) return {};
+    return { fileSize: entry.size, sizeKind: entry.kind };
+  }
+
+  function bulkSizeFields(url) {
+    const entry = sizeEntry(url);
+    if (!entry) return {};
+    return { size: entry.size, fileSize: entry.size, sizeKind: entry.kind };
+  }
+
+  function mediaLabel(candidate) {
+    const meta = streamMeta.get(candidate.url);
+    const base = (meta && meta.label) ? String(meta.label) : fileKind(candidate.url, candidate.mime);
+    const metaKind = (meta && meta.kind) ? String(meta.kind) : '';
+    // A size kind (AVERAGE/PEAK/...) is shown through sizeLabel(), not as a
+    // stream label; any other kind is the rendition tag carried by the host.
+    const tag = metaKind && SIZE_KINDS.indexOf(metaKind.toUpperCase()) < 0 ? ' \u00b7 ' + metaKind : '';
+    return base + tag;
+  }
+
   function shorten(text, max = 52) {
     const value = String(text || 'Untitled');
     return value.length > max ? value.slice(0, max - 3) + '...' : value;
@@ -335,25 +422,34 @@
   function requestStreamMeta() {
     if (!detectEnabled || !hasRuntime()) return;
     Array.from(candidates.values())
-      .filter((candidate) => /\.(m3u8|mpd)(?:[?#]|$)/i.test(candidate.url) ||
-        /mpegurl|dash\+xml/i.test(candidate.mime || ''))
+      .filter((candidate) => isManifestCandidate(candidate))
       .forEach((candidate) => {
-        const url = candidate.url;
-        if (requestedMeta.has(url)) return;
-        requestedMeta.add(url);
-        sendMessage({ type: 'streamSizes', url, pageUrl: location.href }, (response) => {
+        const manifestUrl = candidate.url;
+        if (requestedMeta.has(manifestUrl)) return;
+        requestedMeta.add(manifestUrl);
+        sendMessage({ type: 'streamSizes', url: manifestUrl, pageUrl: location.href }, (response) => {
           if (!response || !response.ok || !Array.isArray(response.items)) {
-            requestedMeta.delete(url);
+            requestedMeta.delete(manifestUrl);
             return;
           }
           const items = response.items;
-          if (items.length) streamMeta.set(url, items[0]);
           items.forEach((item) => {
-            if (!item.url) return;
-            streamMeta.set(item.url, item);
-            if (item.size > 0) sizes.set(item.url, item.size);
+            if (!item || !item.url) return;
+            let resolvedUrl;
+            try {
+              const resolved = new URL(String(item.url), manifestUrl);
+              if (resolved.protocol !== 'http:' && resolved.protocol !== 'https:') return;
+              resolvedUrl = resolved.href;
+            } catch (e) { return; }
+            // The requested manifest is a playlist, not the media itself.
+            // If the host echoes it as an item (e.g. a single media playlist),
+            // keep no rendition metadata or size for it so the manifest URL
+            // is never offered with another payload's byte count. Resolved
+            // (normalised) comparison also catches relative echoes.
+            if (resolvedUrl === manifestUrl) return;
+            streamMeta.set(resolvedUrl, item);
+            setSize(resolvedUrl, item.size, item.kind);
           });
-          if (items.length && items[0].size > 0) sizes.set(url, items[0].size);
           const tooltip = document.querySelector('.mydm-tip');
           if (tooltip && tooltip._element && tooltip.style.display === 'block') {
             displayTooltip(null, tooltip._element);
@@ -364,16 +460,26 @@
       });
   }
 
+  /* Keep probing discovered direct media as-is: only real media candidates
+   * are probed (never manifests or segments).  A manifest is recognised by
+   * URL suffix OR playlist MIME, so an extensionless mpegurl/dash+xml
+   * candidate is not probed and cannot be mislabeled with a playlist byte
+   * count as a complete media size.  The probed byte count is the direct
+   * object's Content-Length; the host may refine the kind through
+   * response.sizeKinds, otherwise EXACT is assumed for a direct probe. */
   function probeSizes() {
     if (!detectEnabled) return;
     requestStreamMeta();
-    const urls = Array.from(candidates.keys()).filter((u) =>
-      !sizes.has(u) && !/\.(m3u8|mpd)(?:[?#]|$)/i.test(u));
+    const urls = Array.from(candidates.values())
+      .filter((candidate) => !sizeInfo.has(candidate.url) &&
+        !isManifestCandidate(candidate) && !isSegmentUrl(candidate.url))
+      .map((candidate) => candidate.url);
     if (!urls.length || !hasRuntime()) return;
     sendMessage({ type: 'probeSizes', urls }, (response) => {
       if (!response || !response.ok || !response.sizes) return;
+      const kinds = (response.sizeKinds && typeof response.sizeKinds === 'object') ? response.sizeKinds : {};
       Object.entries(response.sizes).forEach(([url, size]) => {
-        if (size > 0) sizes.set(url, size);
+        setSize(url, size, kinds[url] || 'EXACT');
       });
       const tooltip = document.querySelector('.mydm-tip');
       if (tooltip && tooltip._element && tooltip.style.display === 'block') {
@@ -392,10 +498,9 @@
     if (!first) return 'Download this video with MyDM';
     const header = 'Download this video with MyDM';
     if (items.length === 1) {
-      const metaInfo = streamMeta.get(first.url);
-      const kind = metaInfo ? `${metaInfo.label} (${metaInfo.kind})` : fileKind(first.url, first.mime);
-      const size = sizes.get(first.url);
-      return `${header}\n${shorten(first.title, 44)}\n${kind}${size ? ', ' + formatBytes(size) : ''}`;
+      const kind = mediaLabel(first);
+      const size = sizeLabel(first.url);
+      return `${header}\n${shorten(first.title, 44)}\n${kind}${size ? ', ' + size : ''}`;
     }
     const kinds = {};
     items.forEach((c) => {
@@ -471,13 +576,13 @@
     all.textContent = 'Add all detected media';
     all.addEventListener('click', () => {
       hideDropdown();
-      const items = list.map((c) => ({
+      const items = list.map((c) => Object.assign({
         url: c.url, title: c.title, mime: c.mime, pageUrl: location.href
-      }));
+      }, bulkSizeFields(c.url)));
       sendMessage({ type: 'downloadAll', items }, (resp) => {
         toast(resp && resp.ok ?
-          `Added ${resp.count != null ? resp.count : items.length} file(s)` :
-          'App offline — start MyDM');
+          `MyDM host accepted ${resp.count != null ? resp.count : items.length} file(s)` :
+          'MyDM host did not accept the request');
       });
     });
     dd.appendChild(all);
@@ -489,19 +594,20 @@
       name.textContent = shorten(full, 52);
       name.title = full;
       const meta = document.createElement('span');
-      const metaInfo = streamMeta.get(candidate.url);
-      const label = metaInfo ? `${metaInfo.label} · ${metaInfo.kind}` : fileKind(candidate.url, candidate.mime);
-      meta.textContent = `${label}${
-        sizes.get(candidate.url) ? ', ' + formatBytes(sizes.get(candidate.url)) : ''}`;
+      const label = mediaLabel(candidate);
+      const size = sizeLabel(candidate.url);
+      meta.textContent = `${label}${size ? ', ' + size : ''}`;
       row.appendChild(name);
       row.appendChild(meta);
       row.addEventListener('click', () => {
         hideDropdown();
-        sendMessage({ type: 'showFileInfo', url: candidate.url, title: candidate.title,
-                      mime: candidate.mime, pageUrl: location.href }, (resp) => {
+        sendMessage(Object.assign({
+          type: 'showFileInfo', url: candidate.url, title: candidate.title,
+          mime: candidate.mime, pageUrl: location.href
+        }, sizeFields(candidate.url)), (resp) => {
           toast(resp && resp.ok ?
-            (resp.download_persisted ? 'Address sent to MyDM' : 'Opened Download File Info') :
-            'App offline');
+            'Request accepted by MyDM host' :
+            'MyDM host did not accept the request');
         });
       });
       dd.appendChild(row);
@@ -513,16 +619,16 @@
     const candidate = (btn && btn._candidate) || bestCandidate(element);
     if (!candidate) return;
     if (!hasRuntime()) { toast('Extension bridge unavailable'); return; }
-    sendMessage({
+    sendMessage(Object.assign({
       type: 'showFileInfo',
       url: candidate.url,
       title: candidate.title,
       mime: candidate.mime,
       pageUrl: location.href
-    }, (resp) => {
+    }, sizeFields(candidate.url)), (resp) => {
       toast(resp && resp.ok ?
-        (resp.download_persisted ? 'Address sent to MyDM' : 'Opened Download File Info') :
-        'App offline — start MyDM');
+        'Request accepted by MyDM host' :
+        'MyDM host did not accept the request');
     });
   }
 
@@ -591,7 +697,13 @@
         const url = el.currentSrc || el.src || '';
         if (url && !/^blob:/i.test(url)) {
           const owner = el.tagName === 'SOURCE' ? (el.parentElement || el) : el;
-          addCandidate(url, titleFor(owner), owner.tagName, owner);
+          // Pass a real MIME guess (or the <source type>) so extensionless
+          // playlist candidates are classified by MIME; a tag name such as
+          // "VIDEO" is not a MIME type and defeated that classification.
+          const mime = el.tagName === 'SOURCE'
+            ? (el.getAttribute && el.getAttribute('type')) || guessMime(url)
+            : guessMime(url);
+          addCandidate(url, titleFor(owner), mime, owner);
         }
         if (el.tagName !== 'SOURCE' && (el.readyState >= 2 || !el.paused)) {
           streamActive = true;
@@ -603,7 +715,7 @@
               if (!detectEnabled) return;
               if (evt === 'play' || evt === 'playing') streamActive = true;
               const u = el.currentSrc || el.src;
-              if (u && !/^blob:/i.test(u)) addCandidate(u, titleFor(el), el.tagName, el);
+              if (u && !/^blob:/i.test(u)) addCandidate(u, titleFor(el), guessMime(u), el);
               scheduleRender();
             }, true);
           });
@@ -630,6 +742,9 @@
     clearTimeout(renderTimer); renderTimer = 0;
     clearTimeout(probeTimer); probeTimer = 0;
     candidates.clear();
+    sizeInfo.clear();
+    streamMeta.clear();
+    requestedMeta.clear();
     streamActive = false;
     hideTooltip();
     hideDropdown();
@@ -698,7 +813,15 @@
               const meta = self.__mydmMeta || {};
               if (meta.method && meta.method !== 'GET') return;
               const u = self.responseURL || meta.url;
-              if (u && looksLikeMedia(u)) addCandidate(u, docTitle(), guessMime(u));
+              if (u && looksLikeMedia(u)) {
+                let ct = '';
+                try {
+                  if (typeof self.getResponseHeader === 'function') {
+                    ct = self.getResponseHeader('content-type') || '';
+                  }
+                } catch (e) { /* opaque response */ }
+                addCandidate(u, docTitle(), ct || guessMime(u));
+              }
             } catch (e) { /* ignore */ }
           });
         } catch (e) { /* ignore */ }

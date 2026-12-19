@@ -81,6 +81,32 @@ inline std::string_view error_code(HttpDisposition disposition) {
     return "HTTP_FATAL";
 }
 
+// A 403/410 refusal is SERVER_BUSY only when another worker advanced during
+// THIS attempt. `epoch` is a monotonic shared counter incremented by every
+// worker's committed bytes; `own_written` is what this worker wrote itself.
+// The epoch never resets, so the subtraction cannot wrap or go stale.
+inline bool peer_advanced(std::uint64_t epoch_before, std::uint64_t epoch_after,
+                          std::uint64_t own_written) {
+    return epoch_after >= epoch_before &&
+           epoch_after - epoch_before > own_written;
+}
+
+// Rank persisted terminal failure codes when concurrent segments fail:
+// refreshable link errors outrank every other failure so one segment's
+// expired link is not masked by a concurrent generic/disk/HTTP error. Ties
+// keep the first recorded failure; an empty code ranks lowest.
+template <typename Char>
+int failure_priority(std::basic_string_view<Char> code) {
+    auto equals = [&](const char* want) {
+        std::size_t i = 0;
+        for (; want[i]; ++i)
+            if (i >= code.size() || code[i] != Char(want[i])) return false;
+        return i == code.size();
+    };
+    if (equals("NEEDS_REFRESH") || equals("AUTH_REQUIRED")) return 2;
+    return code.empty() ? 0 : 1;
+}
+
 namespace detail {
 template <typename Char>
 constexpr bool digit(Char c) { return c >= Char('0') && c <= Char('9'); }
@@ -253,6 +279,28 @@ bool matching_validator(const Validator<Char>& saved, const Validator<Char>& liv
     return saved && live && saved.kind == live.kind && saved.value == live.value;
 }
 
+// S8 ignore_last_modified: a date-only change is not a representation change.
+// ETag values are still compared exactly.
+template <typename Char>
+bool matching_validator(const Validator<Char>& saved,
+                        const Validator<Char>& live,
+                        bool ignore_last_modified) {
+    if (ignore_last_modified && saved && live &&
+        saved.kind == ValidatorKind::last_modified &&
+        live.kind == ValidatorKind::last_modified)
+        return true;
+    return matching_validator(saved, live);
+}
+
+// Python sends If-Range whenever a validator exists (downloader.py:318-319,
+// 695). ignore_last_modified relaxes the post-response comparison only; it
+// must never drop the precondition, or a 206 from a changed same-size
+// representation could splice old bytes.
+template <typename Char>
+bool send_if_range(const Validator<Char>& saved, bool /*ignore_last_modified*/) {
+    return bool(saved);
+}
+
 // Persist the validator kind alongside its value when possible. For legacy
 // native_jobs.validator fields, recognize a strong quoted ETag or valid date.
 template <typename Char>
@@ -270,6 +318,8 @@ struct RangeRequest {
     bool ranged = false;
     bool sent_if_range = false;
     bool has_saved_bytes = false; // includes other segments even if start == 0
+    // S8: do not restart/discard on a date-only validator change.
+    bool ignore_last_modified = false;
 };
 
 // Call before writing *any* response bytes. A 200 for a range request must
@@ -318,7 +368,7 @@ RangeDecision assess_response(
     if ((request.has_saved_bytes || request.start > 0) && !request.known_total)
         return RangeDecision::restart_zero;
     if ((request.has_saved_bytes || request.start > 0 || saved) &&
-        !matching_validator(saved, live))
+        !matching_validator(saved, live, request.ignore_last_modified))
         return RangeDecision::restart_zero;
     return RangeDecision::accept;
 }
@@ -329,8 +379,10 @@ template <typename Char>
 bool may_preserve_partial(std::uint64_t saved_size,
                           std::uint64_t live_size,
                           const Validator<Char>& saved,
-                          const Validator<Char>& live) {
-    return saved_size && saved_size == live_size && matching_validator(saved, live);
+                          const Validator<Char>& live,
+                          bool ignore_last_modified = false) {
+    return saved_size && saved_size == live_size &&
+        matching_validator(saved, live, ignore_last_modified);
 }
 
 // ---- Ranged download redirect policy (pure, no I/O) -----------------------
@@ -520,6 +572,9 @@ struct DownloadRedirectInput {
     std::uint64_t reprobed_total = 0; // zero = unknown
     Validator<Char> saved_validator{};
     Validator<Char> reprobed_validator{};
+    // S8: date-only validator changes are not representation changes here
+    // either (ETag and size logic unchanged).
+    bool ignore_last_modified = false;
 };
 
 struct DownloadRedirectDecision {
@@ -607,7 +662,7 @@ DownloadRedirectDecision assess_download_redirect(
     if (!beyond &&
         may_preserve_partial(range.known_total, input.reprobed_total,
                              input.saved_validator,
-                             input.reprobed_validator)) {
+                             input.reprobed_validator, input.ignore_last_modified)) {
         d.action = DownloadRedirectAction::follow_reprobe;
         d.reason = DownloadRedirectReason::none;
         d.preserve_partial = d.resume_from_checkpoint = true;

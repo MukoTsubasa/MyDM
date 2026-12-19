@@ -86,6 +86,39 @@ class NativeCategoryParityTests(unittest.TestCase):
             self.assertEqual(paths[0].read_bytes(), BODY)
             self.assertEqual(paths[1].read_bytes(), BODY)
 
+    def test_resume_never_nests_a_row_already_in_its_category_folder(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = pathlib.Path(temporary)
+            server = ThreadingHTTPServer(("127.0.0.1", 0), CategoryHandler)
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            self.addCleanup(server.server_close)
+            self.addCleanup(server.shutdown)
+            db = root / "preview.sqlite3"
+            self.assertEqual(subprocess.run(
+                (str(EXE), "--recover", str(db)), timeout=15).returncode, 0)
+            video = root / "Downloads" / "Video"
+            video.mkdir(parents=True)
+            target = video / "clip.mp4"
+            with closing(sqlite3.connect(db)) as connection:
+                connection.execute(
+                    "INSERT INTO native_jobs(url,filename,path,status,origin) "
+                    "VALUES(?,?,?,'paused','manual')",
+                    (f"http://127.0.0.1:{server.server_port}/clip.mp4",
+                     target.name, str(target)))
+                connection.commit()
+            fixture_env = dict(os.environ, MYDM_NATIVE_ALLOW_PRIVATE_HOSTS="1")
+            self.assertEqual(subprocess.run(
+                (str(EXE), "--resume", "1", str(db)),
+                timeout=25, env=fixture_env).returncode, 0)
+            self.assertEqual(target.read_bytes(), BODY)
+            self.assertFalse((video / "Video").exists())
+            with closing(sqlite3.connect(db)) as connection:
+                filename, path = connection.execute(
+                    "SELECT filename,path FROM native_jobs WHERE id=1"
+                ).fetchone()
+            self.assertEqual(filename, target.name)
+            self.assertEqual(pathlib.Path(path), target)
+
 
 @unittest.skipUnless(os.name == "nt" and EXE.exists(), "native preview unavailable")
 class NativeCategorySidebarTests(unittest.TestCase):

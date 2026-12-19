@@ -142,6 +142,7 @@ void expect_backed_up(const ServiceResult& r) {
     assert(exists_w(r.staged_path));
     assert(exists_w(r.backup_exe_path));
     assert(exists_w(r.backup_db_path));
+    assert(r.health_db_path == root_rel(L"health.sqlite3"));
     assert(validate_backup_identity(r.backup, "1.0.2").valid);
 }
 void local_happy_noexit() {
@@ -233,6 +234,27 @@ int main(int argc, char** argv) {
     g_root = utf8_to_wide(std::string(argv[2]));
     g_server_base = argv[3];
     if (name == "local_happy_noexit") local_happy_noexit();
+    else if (name.rfind("beta_", 0) == 0) {
+        bool remote = name == "beta_remote";
+        auto cfg = make_config(remote ? g_server_base + "/feed.json" : local_feed(), true);
+        cfg.expected.signature_required = name == "beta_require_signature";
+        cfg.expected.trusted_key_id.clear();
+        cfg.expected_publisher.clear();
+        cfg.signature_callback = nullptr;
+        cfg.publisher_matches_expected = false;
+        cfg.allow_insecure_localhost_http = remote;
+        cfg.localhost_http_base.clear();
+        auto r = run_update_check(cfg);
+        print_result(r);
+        if (name == "beta_install") {
+            assert(r.reason == ServiceReason::completed && r.installed && r.plan.local_beta);
+            assert(r.signature_verification == SignatureVerification::not_checked);
+        } else if (name == "beta_bad_hash") {
+            assert(r.reason == ServiceReason::hash_mismatch);
+        } else {
+            assert(r.reason == ServiceReason::feed_rejected);
+        }
+    }
     else if (name == "http_feed_noexit") http_feed_noexit();
     else if (name == "install_health_ok") install_health_ok();
     else if (name == "health_missing_rollback") {
@@ -363,6 +385,13 @@ class NativeUpdateServiceTests(unittest.TestCase):
             (root / "current" / "state.sqlite3").write_bytes(FAKE_DB)
             (root / "server" / "MyDM-1.1.0.zip").write_bytes(wire)
             feed = feed_dict(wire, **(feed_overrides or {}))
+            if scenario.startswith("beta_"):
+                for key in ("signature", "signature_key_id", "download_url"):
+                    feed.pop(key)
+                feed["package"] = (feed_overrides or {}).get("package", "MyDMNative-1.1.0.zip")
+                (root / "MyDMNative-1.1.0.zip").write_bytes(wire)
+                if scenario == "beta_remote":
+                    feed["local_beta"] = True  # a network response cannot confer local trust
             feed_text = json.dumps(feed)
             (root / "feed.json").write_text(feed_text, encoding="utf-8")
             (root / "server" / "feed.json").write_text(
@@ -419,6 +448,27 @@ class NativeUpdateServiceTests(unittest.TestCase):
         self.assertIn("reason=app_not_exited", out["stdout"])
         self.assertEqual(out["current_exe"], OLD_EXE)
         self.assertEqual(len(out["backups"]), 2)
+
+    def test_native_beta_sibling_zip_requires_no_http_or_signature_stub(self):
+        out = self.run_scenario("beta_install", self.stub_good)
+        self.assertEqual(out["current_exe"], self.stub_good)
+        self.assertEqual(len(out["backups"]), 2)
+        self.assertTrue(out["health_db"])
+
+    def test_native_beta_sibling_zip_enforces_source_integrity_and_policy(self):
+        for scenario, overrides in [
+            ("beta_bad_hash", {"sha256": "a" * 64}),
+            ("beta_remote", {}),
+            ("beta_require_signature", {}),
+            ("beta_wrong_name", {"package": "MyDM-1.1.0.zip"}),
+            ("beta_traversal", {"package": "../MyDMNative-1.1.0.zip"}),
+        ]:
+            with self.subTest(scenario):
+                out = self.run_scenario(scenario, self.stub_good, overrides)
+                self.assertEqual(out["current_exe"], OLD_EXE)
+                self.assertEqual(out["current_db"], FAKE_DB)
+                self.assertEqual(out["backups"], [])
+                self.assertEqual(out["staged"], [])
 
     def test_hash_mismatch_refusal(self):
         wrong = hashlib.sha256(b"X" * len(self.stub_good)).hexdigest()

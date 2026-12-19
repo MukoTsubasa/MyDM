@@ -5,6 +5,7 @@
 #include <winhttp.h>
 #include <shellapi.h>
 #include <shlobj.h>
+#include <ole2.h>
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <bcrypt.h>
@@ -31,12 +32,16 @@
 #include <utility>
 #include <vector>
 #include "json.h"
+#include "update_handoff.h"
+#include "install_identity.h"
 #include "capture_parity.h"
 #include "http_parity.h"
 #include "link_parity.h"
 #include "media_parity.h"
 #include "queue_persistence.h"
+#include "file_relocation.h"
 #include "schedule_persistence.h"
+#include "sync_parity.h"
 #include "category_parity.h"
 #include "ui_parity.h"
 #include "native_theme_menus.h"
@@ -47,6 +52,7 @@
 #include "pinned_hop_fetch.h"
 #include "pinned_probe.h"
 #include "capture_prompt_service.h"
+#include "refresh_wait.h"
 #include "ui_windows.h"
 #include "ui_dialogs2.h"
 #include "grabber_projects.h"
@@ -228,6 +234,73 @@ struct RateLimiter {
     }
 };
 
+// Terminal failure text stored in native_jobs.error_message/error_code
+// (Python downloads.error_message/error_code). Stored text is bounded and
+// carries only a filename/reason: never cookies, headers, Authorization,
+// signed query strings, response bodies or full credential-bearing URLs.
+std::wstring sanitize_error_text(const std::wstring& raw, size_t limit = 240) {
+    std::wstring line;
+    for (wchar_t ch : raw) {
+        if (ch == L'\r' || ch == L'\n') break;  // first line only
+        if (ch < 0x20 || ch == 0x7f) {
+            if (ch == L'\t') line.push_back(L' ');
+            continue;
+        }
+        line.push_back(ch);
+    }
+    // Redact every URL down to scheme://host (drop userinfo, path, query and
+    // fragment: signed parameters and credentials must never be persisted).
+    std::wstring out;
+    size_t pos = 0;
+    auto url_at = [&](size_t from) -> size_t {
+        for (size_t i = from; i < line.size(); ++i) {
+            std::wstring head = line.substr(i, 8);
+            for (wchar_t& ch : head)
+                if (ch >= L'A' && ch <= L'Z') ch = wchar_t(ch - L'A' + L'a');
+            if (head.starts_with(L"http://") || head.starts_with(L"https://"))
+                return i;
+        }
+        return std::wstring::npos;
+    };
+    while (pos < line.size()) {
+        size_t start = url_at(pos);
+        if (start == std::wstring::npos) {
+            out += line.substr(pos);
+            break;
+        }
+        out += line.substr(pos, start - pos);
+        size_t scheme_end = line.find(L"://", start) + 3;
+        size_t end = line.find_first_of(L" \t\"'<>()[]{};,", scheme_end);
+        if (end == std::wstring::npos) end = line.size();
+        std::wstring authority = line.substr(scheme_end, end - scheme_end);
+        size_t slash = authority.find_first_of(L"/?#");
+        if (slash != std::wstring::npos) authority.resize(slash);
+        size_t at = authority.rfind(L'@');
+        if (at != std::wstring::npos) authority.erase(0, at + 1);
+        out += line.substr(start, scheme_end - start) + authority;
+        pos = end;
+    }
+    // Header-shaped secrets that can appear even on a single line.
+    std::wstring lowered = out;
+    for (wchar_t& ch : lowered)
+        if (ch >= L'A' && ch <= L'Z') ch = wchar_t(ch - L'A' + L'a');
+    for (const wchar_t* needle : {L"authorization:", L"proxy-authorization:",
+                                  L"cookie:", L"set-cookie:", L"x-api-key:",
+                                  L"bearer ", L"token=", L"signature=", L"sig="}) {
+        size_t found = lowered.find(needle);
+        if (found != std::wstring::npos) {
+            out.resize(found);
+            out += L"[redacted]";
+            break;
+        }
+    }
+    size_t first = out.find_first_not_of(L" \t");
+    size_t last = out.find_last_not_of(L" \t");
+    out = first == std::wstring::npos ? L"" : out.substr(first, last - first + 1);
+    if (out.size() > limit) out = out.substr(0, limit) + L"...";
+    return out;
+}
+
 struct Row {
     long long id = 0;
     std::string legacy_key;
@@ -236,11 +309,17 @@ struct Row {
     std::wstring origin = L"unknown";
     // Older databases may not have all the optional display fields.
     std::wstring description, source_url, category = L"General", prompt_kind;
+    // Last terminal failure ('' when the job is (re)started or succeeds).
+    std::wstring error_message, error_code;
+    // S8: durable work-file identity and the persisted Last-Modified value.
+    std::wstring partial_path, last_modified;
     double created_at = 0;  // Python history has fractional epoch seconds
     double started_at = 0, last_attempt_at = 0;  // Python Task stamps; 0 = none
     long long size = 0, done = 0;
     double speed_limit = 0;  // bytes/s for this job; 0 means unlimited
-    int threads = 8;
+    // 0 = caller did not choose; Store::add resolves the configured default
+    // (Options "threads", clamped 1..32) instead of relying on a SQL default.
+    int threads = 0;
     int retry_count = 0;
     double next_retry_at = 0;
     long long queue_position = -1;  // -1 = NULL/unassigned in SQL
@@ -271,7 +350,11 @@ public:
                 "path TEXT NOT NULL, status TEXT NOT NULL, size INTEGER NOT NULL DEFAULT 0,"
                 "done INTEGER NOT NULL DEFAULT 0, validator TEXT NOT NULL DEFAULT '',"
                  "capture_id TEXT NOT NULL DEFAULT '',"
-                 "origin TEXT NOT NULL DEFAULT 'unknown');",
+                 "origin TEXT NOT NULL DEFAULT 'unknown',"
+                 "etag TEXT NOT NULL DEFAULT '',"
+                 "last_modified TEXT NOT NULL DEFAULT '',"
+                 "next_check REAL NOT NULL DEFAULT 0,"
+                 "last_checked REAL NOT NULL DEFAULT 0);",
                 nullptr, nullptr, nullptr);
             sql.sqlite3_exec(db,
                 "CREATE TABLE IF NOT EXISTS native_segments("
@@ -380,7 +463,8 @@ public:
                 "CREATE TABLE IF NOT EXISTS native_queues("
                 "name TEXT PRIMARY KEY, max_active INTEGER NOT NULL DEFAULT 3,"
                 "running INTEGER NOT NULL DEFAULT 1,"
-                "max_retries INTEGER NOT NULL DEFAULT 0);"
+                "max_retries INTEGER NOT NULL DEFAULT 0,"
+                "kind TEXT NOT NULL DEFAULT 'download');"
                 "INSERT OR IGNORE INTO native_queues(name,max_active,running) "
                 "VALUES('Default',3,1);",
                 nullptr, nullptr, nullptr);
@@ -399,13 +483,76 @@ public:
                     nullptr, nullptr, nullptr);
             if (check) sql.sqlite3_finalize(check);
             // Durable queue state (queue_persistence.h): positions, persisted
-            // one-job resume overrides, manual-stop and schedule-fire markers.
-            for (const auto& migration : queue_persistence::column_migrations()) {
+            // one-job resume overrides, manual-stop and schedule-fire markers,
+            // plus S6 sync kind/check state. Whether THIS open creates the
+            // kind column decides if legacy sync_enabled schedules may claim
+            // it; an explicitly stored kind is never overwritten afterwards.
+            bool kind_was_missing = true;
+            {
+                sqlite3_stmt* probe = nullptr;
+                kind_was_missing = sql.sqlite3_prepare_v2(db,
+                    "SELECT kind FROM native_queues LIMIT 0", -1, &probe,
+                    nullptr) != SQLITE_OK;
+                if (probe) sql.sqlite3_finalize(probe);
+            }
+            std::vector<queue_persistence::ColumnMigration> migrations =
+                queue_persistence::column_migrations();
+            for (const auto& migration : queue_persistence::sync_column_migrations())
+                migrations.push_back(migration);
+            for (const auto& migration : migrations) {
                 sqlite3_stmt* probe = nullptr;
                 if (sql.sqlite3_prepare_v2(db, migration.probe_sql, -1,
                                            &probe, nullptr) != SQLITE_OK)
                     sql.sqlite3_exec(db, migration.alter_sql, nullptr, nullptr, nullptr);
                 if (probe) sql.sqlite3_finalize(probe);
+            }
+            if (kind_was_missing &&
+                sql.sqlite3_exec(db, "BEGIN IMMEDIATE", nullptr, nullptr,
+                                 nullptr) == SQLITE_OK) {
+                // One-time legacy mapping: queues whose schedule already had
+                // sync_enabled=true become sync. Conditional updates make a
+                // concurrent second opener harmless; ordinary queues keep
+                // 'download'.
+                std::vector<queue_persistence::QueueRow> queue_rows;
+                sqlite3_stmt* st = nullptr;
+                bool ok = sql.sqlite3_prepare_v2(db,
+                    "SELECT name,schedule_json FROM native_queues "
+                    "WHERE kind='download'", -1, &st, nullptr) == SQLITE_OK;
+                if (ok) {
+                    while (sql.sqlite3_step(st) == SQLITE_ROW) {
+                        queue_persistence::QueueRow row;
+                        row.name = wide(text(st, 0));
+                        row.schedule_json = text(st, 1);
+                        queue_rows.push_back(std::move(row));
+                    }
+                }
+                if (st) sql.sqlite3_finalize(st);
+                auto names = sync_parity::plan_sync_kind_mapping(
+                    true, queue_rows,
+                    [](const queue_persistence::QueueRow& row) {
+                        Json schedule;
+                        if (row.schedule_json.empty() ||
+                            !JsonParser(row.schedule_json).parse(schedule) ||
+                            schedule.type != Json::Type::object) return false;
+                        const Json* sync = schedule.get("sync_enabled");
+                        return sync && sync->type == Json::Type::boolean &&
+                               sync->text == "true";
+                    });
+                for (const auto& name : names) {
+                    if (!ok) break;
+                    st = nullptr;
+                    ok = sql.sqlite3_prepare_v2(db,
+                        "UPDATE native_queues SET kind='sync' "
+                        "WHERE name=? AND kind='download'", -1, &st,
+                        nullptr) == SQLITE_OK;
+                    if (ok) {
+                        bind_text_value(st, 1, utf8(name));
+                        ok = sql.sqlite3_step(st) == SQLITE_DONE;
+                    }
+                    if (st) sql.sqlite3_finalize(st);
+                }
+                sql.sqlite3_exec(db, ok ? "COMMIT" : "ROLLBACK", nullptr,
+                                 nullptr, nullptr);
             }
             // File Info prompt columns (capture_prompt_service.h):
             // description/source_url/category/created_at, plus prompt_kind
@@ -432,6 +579,8 @@ public:
                 // finalize stamp shown by the completion popup) and
                 // python_source_id (migration idempotency identity).
                 const char* extra[][2] = {
+                    {"partial_path",
+                     "ALTER TABLE native_jobs ADD COLUMN partial_path TEXT NOT NULL DEFAULT ''"},
                     {"checksum_result",
                      "ALTER TABLE native_jobs ADD COLUMN checksum_result TEXT NOT NULL DEFAULT ''"},
                     {"python_source_id",
@@ -454,49 +603,91 @@ public:
                     if (probe) sql.sqlite3_finalize(probe);
                 }
             }
+            {
+                // Terminal failure detail (Python downloads.error_message/
+                // error_code). Additive ALTERs only; existing rows default to
+                // '' and a later attempt clears both.
+                const char* extra[][2] = {
+                    {"error_message",
+                     "ALTER TABLE native_jobs ADD COLUMN error_message TEXT NOT NULL DEFAULT ''"},
+                    {"error_code",
+                     "ALTER TABLE native_jobs ADD COLUMN error_code TEXT NOT NULL DEFAULT ''"},
+                };
+                for (const auto& col : extra) {
+                    sqlite3_stmt* probe = nullptr;
+                    std::string probe_sql =
+                        std::string("SELECT ") + col[0] +
+                        " FROM native_jobs LIMIT 0";
+                    if (sql.sqlite3_prepare_v2(db, probe_sql.c_str(), -1,
+                                               &probe, nullptr) != SQLITE_OK)
+                        sql.sqlite3_exec(db, col[1], nullptr, nullptr, nullptr);
+                    if (probe) sql.sqlite3_finalize(probe);
+                }
+            }
             sql.sqlite3_exec(db, queue_persistence::queue_position_index_sql(),
                              nullptr, nullptr, nullptr);
             {
-                // Backfill NULL positions for legacy non-completed rows in id
-                // order, appended after any positions already persisted.
-                std::vector<std::pair<long long, std::wstring>> pending;
-                sqlite3_stmt* st = nullptr;
-                if (sql.sqlite3_prepare_v2(db,
-                        "SELECT id,queue FROM native_jobs "
-                        "WHERE queue!='' AND status!='completed' AND queue_position IS NULL "
-                        "ORDER BY id", -1, &st, nullptr) == SQLITE_OK) {
-                    while (sql.sqlite3_step(st) == SQLITE_ROW)
-                        pending.push_back({sql.sqlite3_column_int64(st, 0),
-                                           wide(text(st, 1))});
-                }
-                if (st) sql.sqlite3_finalize(st);
-                std::unordered_map<std::wstring, long long> next_pos;
-                for (const auto& [id, queue] : pending) {
-                    auto it = next_pos.find(queue);
-                    if (it == next_pos.end()) {
-                        long long base = -1;
-                        sqlite3_stmt* mx = nullptr;
-                        if (sql.sqlite3_prepare_v2(db,
-                                "SELECT COALESCE(MAX(queue_position),-1) "
-                                "FROM native_jobs WHERE queue=?", -1, &mx,
-                                nullptr) == SQLITE_OK) {
-                            bind_text_value(mx, 1, utf8(queue));
-                            if (sql.sqlite3_step(mx) == SQLITE_ROW)
-                                base = sql.sqlite3_column_int64(mx, 0);
-                        }
-                        if (mx) sql.sqlite3_finalize(mx);
-                        it = next_pos.emplace(queue, base + 1).first;
-                    }
-                    sqlite3_stmt* upd = nullptr;
+                // Crash recovery and legacy position repair (Python
+                // detach_completed_jobs + _detach_completed_members and
+                // _queue_members). Probe read-only first: an ordinary launch
+                // must not take the write lock or rewrite canonical rows.
+                auto any_row = [&](const char* query) {
+                    sqlite3_stmt* st = nullptr;
+                    bool found = false;
+                    if (sql.sqlite3_prepare_v2(db, query, -1, &st, nullptr) == SQLITE_OK)
+                        found = sql.sqlite3_step(st) == SQLITE_ROW;
+                    if (st) sql.sqlite3_finalize(st);
+                    return found;
+                };
+                // Completed members of sync queues keep their membership for
+                // periodic rechecks (Python detach_completed_jobs excludes
+                // sync queues); everything else detaches as before.
+                bool repair = any_row(
+                    "SELECT 1 FROM native_jobs WHERE status='completed' AND "
+                    "(queue!='' OR queue_position IS NOT NULL OR "
+                    "resume_override!=0) AND NOT EXISTS (SELECT 1 FROM "
+                    "native_queues q WHERE q.name=native_jobs.queue AND "
+                    "q.kind='sync') LIMIT 1") ||
+                    any_row("SELECT 1 FROM native_jobs WHERE queue!='' AND "
+                            "status!='completed' AND queue_position IS NULL LIMIT 1");
+                if (!repair) {
+                    std::vector<std::wstring> names;
+                    sqlite3_stmt* st = nullptr;
                     if (sql.sqlite3_prepare_v2(db,
-                            "UPDATE native_jobs SET queue_position=? WHERE id=?",
-                            -1, &upd, nullptr) == SQLITE_OK) {
-                        sql.sqlite3_bind_int64(upd, 1, it->second);
-                        sql.sqlite3_bind_int64(upd, 2, id);
-                        sql.sqlite3_step(upd);
+                            "SELECT DISTINCT queue FROM native_jobs "
+                            "WHERE queue!='' AND status!='completed'",
+                            -1, &st, nullptr) == SQLITE_OK) {
+                        while (sql.sqlite3_step(st) == SQLITE_ROW)
+                            names.push_back(wide(text(st, 0)));
                     }
-                    if (upd) sql.sqlite3_finalize(upd);
-                    ++it->second;
+                    if (st) sql.sqlite3_finalize(st);
+                    for (const auto& name : names)
+                        if (!queue_positions_canonical(name)) { repair = true; break; }
+                }
+                // One idempotent transaction. Every write is conditional and
+                // re-checked inside it, so concurrent processes cannot
+                // duplicate positions. Any failure rolls back; a busy peer
+                // skips repair here and the next open retries.
+                if (repair && sql.sqlite3_exec(db, "BEGIN IMMEDIATE", nullptr,
+                                              nullptr, nullptr) == SQLITE_OK) {
+                    bool ok = sql.sqlite3_exec(db,
+                        "UPDATE native_jobs SET queue='',queue_position=NULL,"
+                        "resume_override=0 WHERE status='completed' AND "
+                        "(queue!='' OR queue_position IS NOT NULL OR "
+                        "resume_override!=0) AND NOT EXISTS (SELECT 1 FROM "
+                        "native_queues q WHERE q.name=native_jobs.queue AND "
+                        "q.kind='sync')", nullptr, nullptr, nullptr) == SQLITE_OK;
+                    if (ok) ok = backfill_null_queue_positions();
+                    if (ok) ok = normalize_all_queue_positions();
+                    if (ok) ok = sql.sqlite3_exec(db, "COMMIT", nullptr,
+                                                 nullptr, nullptr) == SQLITE_OK;
+                    if (!ok) {
+                        // Never continue schema writes on a connection whose
+                        // transaction could not be resolved.
+                        if (sql.sqlite3_exec(db, "ROLLBACK", nullptr, nullptr,
+                                             nullptr) != SQLITE_OK)
+                            return;
+                    }
                 }
             }
             sql.sqlite3_exec(db,
@@ -599,6 +790,53 @@ public:
         }
         return true;
     }
+    // Interactive Refresh Address acceptance: update the EXISTING job and
+    // retire the capture row in one transaction.  Any failure rolls back, so
+    // the old URL, segments, done/size/validator and capture row all survive
+    // together (the caller never reports failure after destroying a partial).
+    bool accept_refreshed_capture(long long task_id, long long capture_id,
+                                  const std::wstring& url,
+                                  const std::wstring& headers) {
+        if (!db || task_id == capture_id || !exec("BEGIN IMMEDIATE"))
+            return false;
+        bool ok = true;
+        sqlite3_stmt* st = nullptr;
+        ok = sql.sqlite3_prepare_v2(db,
+            "UPDATE native_jobs SET url=?1,headers=?2,origin='captured',"
+            "done=0,size=0,validator='',status='queued',retry_count=0,"
+            "next_retry_at=0,resume_override=1,error_message='',error_code='' "
+            "WHERE id=?3 AND status IN ('paused','error','canceled','queued')",
+            -1, &st, nullptr) == SQLITE_OK;
+        if (ok) {
+            bind_text_value(st, 1, utf8(url));
+            bind_text_value(st, 2, utf8(headers));
+            sql.sqlite3_bind_int64(st, 3, task_id);
+            ok = sql.sqlite3_step(st) == SQLITE_DONE &&
+                 sql.sqlite3_changes(db) == 1;
+        }
+        if (st) sql.sqlite3_finalize(st);
+        if (ok) ok = exec(("DELETE FROM native_segments WHERE job_id=" +
+                          std::to_string(task_id)).c_str());
+        if (ok) ok = exec(("DELETE FROM native_segments WHERE job_id=" +
+                          std::to_string(capture_id)).c_str());
+        if (ok) {
+            st = nullptr;
+            ok = sql.sqlite3_prepare_v2(db,
+                "DELETE FROM native_jobs WHERE id=?", -1, &st, nullptr) ==
+                SQLITE_OK;
+            if (ok) {
+                sql.sqlite3_bind_int64(st, 1, capture_id);
+                ok = sql.sqlite3_step(st) == SQLITE_DONE &&
+                     sql.sqlite3_changes(db) == 1;
+            }
+            if (st) sql.sqlite3_finalize(st);
+        }
+        if (!ok || !exec("COMMIT")) {
+            exec("ROLLBACK");
+            return false;
+        }
+        return true;
+    }
     struct QueueInfo {
         std::wstring name;
         int max_active = 3;
@@ -670,12 +908,13 @@ public:
         // Preserve schedule/fire/manual state: INSERT OR REPLACE would reset
         // those columns to defaults even though only retries are changing.
         std::wstring schedule = L"{}";
+        std::wstring kind = L"download";
         long long enabled = 1, old_manual = 0, last_fired = 0, auto_running = 0;
         {
             sqlite3_stmt* read = nullptr;
             if (sql.sqlite3_prepare_v2(db,
                     "SELECT schedule_json,enabled,manual_stopped,"
-                    "schedule_last_fired_key,schedule_auto_running "
+                    "schedule_last_fired_key,schedule_auto_running,kind "
                     "FROM native_queues WHERE name=?",
                     -1, &read, nullptr) == SQLITE_OK) {
                 bind_text_value(read, 1, utf8(name));
@@ -685,6 +924,7 @@ public:
                     old_manual = sql.sqlite3_column_int64(read, 2);
                     last_fired = sql.sqlite3_column_int64(read, 3);
                     auto_running = sql.sqlite3_column_int64(read, 4);
+                    kind = wide(text(read, 5));
                 }
                 sql.sqlite3_finalize(read);
             }
@@ -694,8 +934,8 @@ public:
         if (sql.sqlite3_prepare_v2(db,
                 "INSERT OR REPLACE INTO native_queues"
                 "(name,max_active,running,max_retries,schedule_json,enabled,"
-                "manual_stopped,schedule_last_fired_key,schedule_auto_running) "
-                "VALUES(?,?,?,?,?,?,?,?,?)", -1, &st, nullptr) != SQLITE_OK) return false;
+                "manual_stopped,schedule_last_fired_key,schedule_auto_running,"
+                "kind) VALUES(?,?,?,?,?,?,?,?,?,?)", -1, &st, nullptr) != SQLITE_OK) return false;
         bind_text_value(st, 1, utf8(name));
         sql.sqlite3_bind_int64(st, 2, std::clamp(max_active, 1, 16));
         sql.sqlite3_bind_int64(st, 3, running ? 1 : 0);
@@ -705,6 +945,7 @@ public:
         sql.sqlite3_bind_int64(st, 7, manual);
         sql.sqlite3_bind_int64(st, 8, last_fired);
         sql.sqlite3_bind_int64(st, 9, auto_running);
+        bind_text_value(st, 10, utf8(kind));
         ok = sql.sqlite3_step(st) == SQLITE_DONE;
         sql.sqlite3_finalize(st);
         return ok;
@@ -728,6 +969,62 @@ public:
         sql.sqlite3_finalize(st);
         return ok;
     }
+    // S6 queue kind (Python set_queue_kind): 'sync' opts the queue into
+    // periodic rechecks; anything else is an ordinary download queue.
+    bool queue_is_sync(const std::wstring& name) {
+        if (!db || name.empty()) return false;
+        sqlite3_stmt* st = nullptr;
+        if (sql.sqlite3_prepare_v2(db,
+                "SELECT kind FROM native_queues WHERE name=?", -1, &st,
+                nullptr) != SQLITE_OK) return false;
+        bind_text_value(st, 1, utf8(name));
+        bool sync = sql.sqlite3_step(st) == SQLITE_ROW &&
+                    sync_parity::is_sync_kind(text(st, 0));
+        sql.sqlite3_finalize(st);
+        return sync;
+    }
+    bool set_queue_sync(const std::wstring& name, bool sync) {
+        if (!db || name.empty()) return false;
+        sqlite3_stmt* insert = nullptr;
+        if (sql.sqlite3_prepare_v2(db,
+                "INSERT OR IGNORE INTO native_queues(name,max_active,running) "
+                "VALUES(?,3,1)", -1, &insert, nullptr) != SQLITE_OK) return false;
+        bind_text_value(insert, 1, utf8(name));
+        sql.sqlite3_step(insert);
+        sql.sqlite3_finalize(insert);
+        sqlite3_stmt* st = nullptr;
+        if (sql.sqlite3_prepare_v2(db,
+                "UPDATE native_queues SET kind=? WHERE name=?", -1, &st,
+                nullptr) != SQLITE_OK) return false;
+        bind_text_value(st, 1, sync ? sync_parity::kind_sync()
+                                    : sync_parity::kind_download());
+        bind_text_value(st, 2, utf8(name));
+        bool ok = sql.sqlite3_step(st) == SQLITE_DONE;
+        sql.sqlite3_finalize(st);
+        return ok;
+    }
+    int queue_sync_interval(const std::wstring& name) {
+        if (!db || name.empty()) return sync_parity::kDefaultInterval;
+        sqlite3_stmt* st = nullptr;
+        if (sql.sqlite3_prepare_v2(db,
+                "SELECT schedule_json FROM native_queues WHERE name=?", -1,
+                &st, nullptr) != SQLITE_OK)
+            return sync_parity::kDefaultInterval;
+        bind_text_value(st, 1, utf8(name));
+        std::string json;
+        if (sql.sqlite3_step(st) == SQLITE_ROW) json = text(st, 0);
+        sql.sqlite3_finalize(st);
+        Json schedule;
+        if (json.empty() || !JsonParser(json).parse(schedule) ||
+            schedule.type != Json::Type::object)
+            return sync_parity::kDefaultInterval;
+        const Json* interval = schedule.get("sync_interval");
+        if (!interval || (interval->type != Json::Type::number &&
+                          interval->type != Json::Type::string))
+            return sync_parity::kDefaultInterval;
+        return sync_parity::clamp_interval(
+            std::strtod(interval->text.c_str(), nullptr));
+    }
     // Transactional schedule-fire claim: persist running/auto/fire-key and
     // move paused members to queued in one commit, re-checked under the
     // write lock so a consumed key or manual stop can never be overridden.
@@ -747,7 +1044,14 @@ public:
             }
         }
         if (read) sql.sqlite3_finalize(read);
-        if (!found || manual || fired == fire_key) { exec("ROLLBACK"); return false; }
+        // fire_key 0 is the one-shot start_on_startup claim: it carries no
+        // window key, so there is nothing to compare against the persisted
+        // key (same guard as apply_schedule_plan's in-memory check).
+        if (!found || manual ||
+            (fire_key > 0 && fired == fire_key)) {
+            exec("ROLLBACK");
+            return false;
+        }
         sqlite3_stmt* st = nullptr;
         bool ok = sql.sqlite3_prepare_v2(db,
             "UPDATE native_queues SET running=1,schedule_auto_running=1,"
@@ -885,7 +1189,8 @@ public:
         sqlite3_stmt* st = nullptr;
         if (sql.sqlite3_prepare_v2(db,
                 "UPDATE native_jobs SET status='queued',retry_count=?,next_retry_at=?,"
-                "last_attempt_at=? WHERE id=?", -1, &st, nullptr) != SQLITE_OK) return false;
+                "last_attempt_at=?,error_message='',error_code='' WHERE id=?",
+                -1, &st, nullptr) != SQLITE_OK) return false;
         sql.sqlite3_bind_int64(st, 1, count);
         sql.sqlite3_bind_double(st, 2, next_at);
         sql.sqlite3_bind_double(st, 3, epoch_seconds());
@@ -896,17 +1201,163 @@ public:
     }
     void reset_retry(long long id) {
         std::string statement =
-            "UPDATE native_jobs SET retry_count=0,next_retry_at=0 WHERE id=" +
+            "UPDATE native_jobs SET retry_count=0,next_retry_at=0,"
+            "error_message='',error_code='' WHERE id=" +
             std::to_string(id);
         exec(statement.c_str());
     }
+    // Path and filename must stay consistent: every caller hands in the
+    // final file location (category routing, remux output), so the display
+    // name is derived from it instead of keeping a stale original.
     bool update_path(long long id, const std::wstring& path) {
+        if (!db) return false;
+        const size_t slash = path.find_last_of(L"\\/");
+        const std::wstring filename =
+            slash == std::wstring::npos ? path : path.substr(slash + 1);
+        sqlite3_stmt* st = nullptr;
+        if (sql.sqlite3_prepare_v2(db,
+                "UPDATE native_jobs SET path=?1,filename=?2 WHERE id=?3", -1,
+                &st, nullptr) != SQLITE_OK) return false;
+        bind_text_value(st, 1, utf8(path));
+        bind_text_value(st, 2, utf8(filename));
+        sql.sqlite3_bind_int64(st, 3, id);
+        bool ok = sql.sqlite3_step(st) == SQLITE_DONE;
+        sql.sqlite3_finalize(st);
+        return ok;
+    }
+    // S10b: Explorer already moved a completed file during a drag; record the
+    // adopted location in ONE guarded transaction. The row must still be the
+    // same completed job at the original path, and only path+filename change:
+    // status, queue, category, done/size, validators and timestamps are
+    // preserved. The file itself is never moved or deleted here.
+    bool adopt_moved_file(long long id, const std::wstring& source,
+                          const std::wstring& destination) {
+        if (!db || id <= 0 || source.empty() || destination.empty())
+            return false;
+        // Python adopt_moved_file refuses unless the source vanished and the
+        // destination is the existing file; re-check so a stale pair can
+        // never rewrite a row.
+        const DWORD source_attributes = GetFileAttributesW(source.c_str());
+        const DWORD destination_attributes =
+            GetFileAttributesW(destination.c_str());
+        if (source_attributes != INVALID_FILE_ATTRIBUTES ||
+            destination_attributes == INVALID_FILE_ATTRIBUTES ||
+            (destination_attributes & FILE_ATTRIBUTE_DIRECTORY))
+            return false;
+        const std::wstring filename = file_relocation::filename_of(destination);
+        if (filename.empty()) return false;
+        if (!exec("BEGIN IMMEDIATE")) return false;
+        bool ok = false;
+        std::wstring stored_path;
+        sqlite3_stmt* st = nullptr;
+        if (sql.sqlite3_prepare_v2(db,
+                "SELECT status,path FROM native_jobs WHERE id=?", -1,
+                &st, nullptr) == SQLITE_OK) {
+            sql.sqlite3_bind_int64(st, 1, id);
+            if (sql.sqlite3_step(st) == SQLITE_ROW) {
+                stored_path = wide(text(st, 1));
+                ok = wide(text(st, 0)) == L"completed" &&
+                     file_relocation::same_path(stored_path, source);
+            }
+        }
+        if (st) sql.sqlite3_finalize(st);
+        st = nullptr;
+        if (ok && sql.sqlite3_prepare_v2(db,
+                "UPDATE native_jobs SET path=?1,filename=?2 "
+                "WHERE id=?3 AND path=?4 AND status='completed'", -1,
+                &st, nullptr) == SQLITE_OK) {
+            bind_text_value(st, 1, utf8(destination));
+            bind_text_value(st, 2, utf8(filename));
+            sql.sqlite3_bind_int64(st, 3, id);
+            bind_text_value(st, 4, utf8(stored_path));
+            ok = sql.sqlite3_step(st) == SQLITE_DONE &&
+                 sql.sqlite3_changes(db) == 1;
+        } else {
+            ok = false;
+        }
+        if (st) sql.sqlite3_finalize(st);
+        if (!ok) {
+            exec("ROLLBACK");
+            return false;
+        }
+        if (!exec("COMMIT")) {
+            exec("ROLLBACK");
+            return false;
+        }
+        return true;
+    }
+    // Transfer preparation (Python DownloadTask.prepare) may adopt the
+    // server's name and a probed total before the first byte. Both writes are
+    // guarded on an untouched row: once any byte, validator or checkpoint
+    // exists the partial file keeps its identity and its resume state.
+    bool set_prepared_identity(long long id, const std::wstring& filename,
+                               const std::wstring& path, long long size) {
         if (!db) return false;
         sqlite3_stmt* st = nullptr;
         if (sql.sqlite3_prepare_v2(db,
-                "UPDATE native_jobs SET path=? WHERE id=?", -1,
+                "UPDATE native_jobs SET filename=?1,path=?2,"
+                "size=CASE WHEN ?3>0 AND size=0 THEN ?3 ELSE size END "
+                "WHERE id=?4 AND done=0 AND validator='' "
+                "AND status!='completed'", -1,
+                &st, nullptr) != SQLITE_OK) return false;
+        bind_text_value(st, 1, utf8(filename));
+        bind_text_value(st, 2, utf8(path));
+        sql.sqlite3_bind_int64(st, 3, size > 0 ? size : 0);
+        sql.sqlite3_bind_int64(st, 4, id);
+        bool ok = sql.sqlite3_step(st) == SQLITE_DONE &&
+                  sql.sqlite3_changes(db) == 1;
+        sql.sqlite3_finalize(st);
+        return ok;
+    }
+    bool set_known_size(long long id, long long size) {
+        if (!db || size <= 0) return false;
+        sqlite3_stmt* st = nullptr;
+        if (sql.sqlite3_prepare_v2(db,
+                "UPDATE native_jobs SET size=? WHERE id=? AND size=0 "
+                "AND done=0 AND validator='' AND status!='completed'", -1,
+                &st, nullptr) != SQLITE_OK)
+            return false;
+        sql.sqlite3_bind_int64(st, 1, size);
+        sql.sqlite3_bind_int64(st, 2, id);
+        bool ok = sql.sqlite3_step(st) == SQLITE_DONE &&
+                  sql.sqlite3_changes(db) == 1;
+        sql.sqlite3_finalize(st);
+        return ok;
+    }
+    // S8 durable work-file identity. set_partial_path runs BEFORE the
+    // partial file is created, so a crash never leaves bytes at a path the
+    // job does not own.
+    bool set_partial_path(long long id, const std::wstring& path) {
+        if (!db) return false;
+        sqlite3_stmt* st = nullptr;
+        if (sql.sqlite3_prepare_v2(db,
+                "UPDATE native_jobs SET partial_path=?1 WHERE id=?2", -1,
                 &st, nullptr) != SQLITE_OK) return false;
         bind_text_value(st, 1, utf8(path));
+        sql.sqlite3_bind_int64(st, 2, id);
+        bool ok = sql.sqlite3_step(st) == SQLITE_DONE;
+        sql.sqlite3_finalize(st);
+        return ok;
+    }
+    bool partial_path_taken(long long id, const std::wstring& path) {
+        if (!db || path.empty()) return false;
+        sqlite3_stmt* st = nullptr;
+        if (sql.sqlite3_prepare_v2(db,
+                "SELECT 1 FROM native_jobs WHERE partial_path=?1 AND id!=?2 "
+                "LIMIT 1", -1, &st, nullptr) != SQLITE_OK) return false;
+        bind_text_value(st, 1, utf8(path));
+        sql.sqlite3_bind_int64(st, 2, id);
+        bool taken = sql.sqlite3_step(st) == SQLITE_ROW;
+        sql.sqlite3_finalize(st);
+        return taken;
+    }
+    bool set_last_modified(long long id, const std::wstring& value) {
+        if (!db) return false;
+        sqlite3_stmt* st = nullptr;
+        if (sql.sqlite3_prepare_v2(db,
+                "UPDATE native_jobs SET last_modified=?1 WHERE id=?2", -1,
+                &st, nullptr) != SQLITE_OK) return false;
+        bind_text_value(st, 1, utf8(value));
         sql.sqlite3_bind_int64(st, 2, id);
         bool ok = sql.sqlite3_step(st) == SQLITE_DONE;
         sql.sqlite3_finalize(st);
@@ -943,7 +1394,7 @@ public:
         sqlite3_stmt* st = nullptr;
         bool ok = sql.sqlite3_prepare_v2(db,
             "UPDATE native_jobs SET status='queued',retry_count=0,"
-            "next_retry_at=0,resume_override=1 "
+            "next_retry_at=0,resume_override=1,error_message='',error_code='' "
             "WHERE id=? AND status IN ('paused','error','awaiting','queued')",
             -1, &st, nullptr) == SQLITE_OK;
         if (ok) {
@@ -989,17 +1440,24 @@ public:
         exec("UPDATE native_jobs SET resume_override=0 WHERE resume_override!=0 "
              "AND status IN ('queued','paused')");
     }
+    // Configured default connection count (Options "threads"), clamped
+    // 1..32. Every row-creating path persists this unless a dialog supplied
+    // an explicit value; no insert may fall through to a column default.
+    int default_threads() {
+        long long value = std::wcstoll(setting("threads").c_str(), nullptr, 10);
+        return value > 0 ? int(std::clamp(value, 1LL, 32LL)) : 8;
+    }
     long long add(const Row& row) {
         if (!db) return 0;
         sqlite3_stmt* st = nullptr;
         if (sql.sqlite3_prepare_v2(db,
                 "INSERT INTO native_jobs(url,filename,path,status,headers,"
                 "queue,speed_limit,threads,queue_position,"
-                 "description,source_url,category,created_at,prompt_kind,origin) "
+                 "description,source_url,category,created_at,prompt_kind,origin,size) "
                 "VALUES(?1,?2,?3,'paused',?4,?5,?6,?7,"
                 "COALESCE((SELECT MAX(queue_position) FROM native_jobs "
                 "WHERE queue=?5 AND status!='completed'),-1)+1,"
-                 "?8,?9,?10,?11,?12,?13)",
+                 "?8,?9,?10,?11,?12,?13,?14)",
                  -1, &st, nullptr) != SQLITE_OK) return 0;
         bind_text_value(st, 1, utf8(row.url));
         bind_text_value(st, 2, utf8(row.filename));
@@ -1007,7 +1465,8 @@ public:
         bind_text_value(st, 4, utf8(row.headers));
         bind_text_value(st, 5, utf8(row.queue.empty() ? L"Default" : row.queue));
         sql.sqlite3_bind_double(st, 6, row.speed_limit);
-        sql.sqlite3_bind_int64(st, 7, std::clamp(row.threads, 1, 32));
+        sql.sqlite3_bind_int64(st, 7, row.threads > 0
+            ? std::clamp(row.threads, 1, 32) : default_threads());
         bind_text_value(st, 8, utf8(row.description));
         bind_text_value(st, 9, utf8(row.source_url));
         bind_text_value(st, 10, utf8(row.category.empty() ? L"General" : row.category));
@@ -1015,6 +1474,7 @@ public:
             ? row.created_at : static_cast<long long>(epoch_seconds()));
         bind_text_value(st, 12, utf8(row.prompt_kind));
         bind_text_value(st, 13, utf8(row.origin));
+        sql.sqlite3_bind_int64(st, 14, row.size > 0 ? row.size : 0);
         bool ok = sql.sqlite3_step(st) == SQLITE_DONE;
         sql.sqlite3_finalize(st);
         return ok ? sql.sqlite3_last_insert_rowid(db) : 0;
@@ -1073,11 +1533,11 @@ public:
         if (sql.sqlite3_prepare_v2(db,
                 "INSERT INTO native_jobs(url,filename,path,status,capture_id,headers,"
                  "queue_position,description,source_url,category,created_at,prompt_kind,"
-                 "origin) "
+                 "origin,size,threads) "
                 "VALUES(?1,?2,?3,?6,?4,?5,"
                 "COALESCE((SELECT MAX(queue_position) FROM native_jobs "
                 "WHERE queue='Default' AND status!='completed'),-1)+1,"
-                 "?7,?8,?9,?10,?11,'captured')",
+                 "?7,?8,?9,?10,?11,'captured',?12,?13)",
                 -1, &st, nullptr) != SQLITE_OK) {
             exec("ROLLBACK");
             return 0;
@@ -1094,15 +1554,327 @@ public:
         sql.sqlite3_bind_int64(st, 10, row.created_at > 0
             ? row.created_at : static_cast<long long>(epoch_seconds()));
         bind_text_value(st, 11, utf8(row.prompt_kind));
+        sql.sqlite3_bind_int64(st, 12, row.size);
+        sql.sqlite3_bind_int64(st, 13, row.threads > 0
+            ? std::clamp(row.threads, 1, 32) : default_threads());
         bool ok = sql.sqlite3_step(st) == SQLITE_DONE;
         sql.sqlite3_finalize(st);
         long long id = ok ? sql.sqlite3_last_insert_rowid(db) : 0;
         if (!ok || !exec("COMMIT")) { exec("ROLLBACK"); return 0; }
         return id;
     }
-    bool update(long long id, const char* status, long long done, long long size,
-                const std::wstring* new_validator = nullptr) {
+    // Canonical member order of ONE queue (state.py _queue_members): active
+    // first, pending/paused next, errors last; within a section by persisted
+    // position (legacy NULLs last), then creation, then id. Completed rows are
+    // never members. Read-only and bounded to the named queue.
+    std::vector<long long> queue_member_ids(
+            const std::wstring& queue,
+            std::vector<long long>* positions = nullptr) {
+        std::vector<long long> ids;
+        if (!db || queue.empty()) return ids;
+        sqlite3_stmt* st = nullptr;
+        if (sql.sqlite3_prepare_v2(db,
+                "SELECT id,queue_position FROM native_jobs WHERE queue=? "
+                "AND status!='completed' "
+                "ORDER BY CASE WHEN status IN ('downloading','probing') THEN 0 "
+                "WHEN status='error' THEN 2 ELSE 1 END,"
+                "CASE WHEN queue_position IS NULL THEN 9223372036854775807 "
+                "ELSE queue_position END,created_at,id", -1, &st, nullptr) != SQLITE_OK)
+            return ids;
+        bind_text_value(st, 1, utf8(queue));
+        while (sql.sqlite3_step(st) == SQLITE_ROW) {
+            ids.push_back(sql.sqlite3_column_int64(st, 0));
+            if (positions)
+                positions->push_back(sql.sqlite3_column_type(st, 1) == 5  // SQLITE_NULL
+                    ? -1 : sql.sqlite3_column_int64(st, 1));
+        }
+        sql.sqlite3_finalize(st);
+        return ids;
+    }
+    // Read-only: true when every member already has its contiguous canonical
+    // position, so an ordinary launch never opens a write transaction.
+    bool queue_positions_canonical(const std::wstring& queue) {
+        std::vector<long long> positions;
+        queue_member_ids(queue, &positions);
+        for (size_t i = 0; i < positions.size(); ++i)
+            if (positions[i] != static_cast<long long>(i)) return false;
+        return true;
+    }
+    // Contiguous positions for exactly the given persisted order. Scoped to
+    // one queue by both id and queue, so a reassigned row is never touched.
+    bool set_queue_positions(const std::wstring& queue,
+                             const std::vector<long long>& ids) {
+        if (!db || queue.empty()) return true;
+        for (size_t i = 0; i < ids.size(); ++i) {
+            sqlite3_stmt* st = nullptr;
+            bool ok = sql.sqlite3_prepare_v2(db,
+                "UPDATE native_jobs SET queue_position=? WHERE id=? AND queue=?",
+                -1, &st, nullptr) == SQLITE_OK;
+            if (ok) {
+                sql.sqlite3_bind_int64(st, 1, static_cast<long long>(i));
+                sql.sqlite3_bind_int64(st, 2, ids[i]);
+                bind_text_value(st, 3, utf8(queue));
+                ok = sql.sqlite3_step(st) == SQLITE_DONE;
+            }
+            if (st) sql.sqlite3_finalize(st);
+            if (!ok) return false;
+        }
+        return true;
+    }
+    bool normalize_queue_positions(const std::wstring& queue) {
+        if (queue.empty()) return true;
+        std::vector<long long> positions;
+        std::vector<long long> ids = queue_member_ids(queue, &positions);
+        bool canonical = true;
+        for (size_t i = 0; i < positions.size(); ++i)
+            if (positions[i] != static_cast<long long>(i)) { canonical = false; break; }
+        if (canonical) return true;
+        return set_queue_positions(queue, ids);
+    }
+    // Legacy NULL positions append after persisted ones, in id order, but are
+    // re-read under the caller's write transaction so two processes cannot
+    // hand out the same position.
+    bool backfill_null_queue_positions() {
+        std::vector<std::pair<long long, std::wstring>> pending;
+        sqlite3_stmt* st = nullptr;
+        if (sql.sqlite3_prepare_v2(db,
+                "SELECT id,queue FROM native_jobs "
+                "WHERE queue!='' AND status!='completed' AND queue_position IS NULL "
+                "ORDER BY id", -1, &st, nullptr) != SQLITE_OK) return false;
+        while (sql.sqlite3_step(st) == SQLITE_ROW)
+            pending.push_back({sql.sqlite3_column_int64(st, 0),
+                               wide(text(st, 1))});
+        sql.sqlite3_finalize(st);
+        std::unordered_map<std::wstring, long long> next_pos;
+        for (const auto& [id, queue] : pending) {
+            auto it = next_pos.find(queue);
+            if (it == next_pos.end()) {
+                long long base = -1;
+                sqlite3_stmt* mx = nullptr;
+                if (sql.sqlite3_prepare_v2(db,
+                        "SELECT COALESCE(MAX(queue_position),-1) "
+                        "FROM native_jobs WHERE queue=?", -1, &mx,
+                        nullptr) != SQLITE_OK) return false;
+                bind_text_value(mx, 1, utf8(queue));
+                if (sql.sqlite3_step(mx) == SQLITE_ROW)
+                    base = sql.sqlite3_column_int64(mx, 0);
+                sql.sqlite3_finalize(mx);
+                it = next_pos.emplace(queue, base + 1).first;
+            }
+            sqlite3_stmt* upd = nullptr;
+            if (sql.sqlite3_prepare_v2(db,
+                    "UPDATE native_jobs SET queue_position=? WHERE id=? AND "
+                    "queue_position IS NULL", -1, &upd, nullptr) != SQLITE_OK)
+                return false;
+            sql.sqlite3_bind_int64(upd, 1, it->second);
+            sql.sqlite3_bind_int64(upd, 2, id);
+            bool ok = sql.sqlite3_step(upd) == SQLITE_DONE;
+            sql.sqlite3_finalize(upd);
+            if (!ok) return false;
+            ++it->second;
+        }
+        return true;
+    }
+    bool normalize_all_queue_positions() {
+        std::vector<std::wstring> names;
+        sqlite3_stmt* st = nullptr;
+        if (sql.sqlite3_prepare_v2(db,
+                "SELECT DISTINCT queue FROM native_jobs "
+                "WHERE queue!='' AND status!='completed'",
+                -1, &st, nullptr) != SQLITE_OK) return false;
+        while (sql.sqlite3_step(st) == SQLITE_ROW)
+            names.push_back(wide(text(st, 0)));
+        sql.sqlite3_finalize(st);
+        for (const auto& name : names)
+            if (!normalize_queue_positions(name)) return false;
+        return true;
+    }
+    // Python finish_queued_job/detach_completed_jobs: a completed row keeps
+    // its record, output and error detail but never queue membership, a
+    // position or a resume override. The queue's remaining order is compacted.
+    bool detach_completed_job(long long id) {
+        std::wstring queue;
+        sqlite3_stmt* st = nullptr;
+        if (sql.sqlite3_prepare_v2(db, "SELECT queue FROM native_jobs WHERE id=?",
+                                   -1, &st, nullptr) == SQLITE_OK) {
+            sql.sqlite3_bind_int64(st, 1, id);
+            if (sql.sqlite3_step(st) == SQLITE_ROW) queue = wide(text(st, 0));
+        }
+        if (st) sql.sqlite3_finalize(st);
+        st = nullptr;
+        bool ok = sql.sqlite3_prepare_v2(db,
+            "UPDATE native_jobs SET queue='',queue_position=NULL,"
+            "resume_override=0 WHERE id=? AND status='completed'",
+            -1, &st, nullptr) == SQLITE_OK;
+        if (ok) {
+            sql.sqlite3_bind_int64(st, 1, id);
+            ok = sql.sqlite3_step(st) == SQLITE_DONE;
+        }
+        if (st) sql.sqlite3_finalize(st);
+        return ok && normalize_queue_positions(queue);
+    }
+    // S6 finish_synced_job (state.py 551-567): a completed member of a sync
+    // queue keeps its queue/position and is stamped for the next recheck.
+    // Runs inside the caller's terminal-status transaction.
+    bool finish_synced_job(long long id, const std::wstring& queue) {
         if (!db) return false;
+        const double now = epoch_seconds();
+        const int interval = queue_sync_interval(queue);
+        sqlite3_stmt* st = nullptr;
+        if (sql.sqlite3_prepare_v2(db,
+                "UPDATE native_jobs SET status='completed',last_checked=?,"
+                "next_check=? WHERE id=? AND status='completed' AND queue=?",
+                -1, &st, nullptr) != SQLITE_OK) return false;
+        sql.sqlite3_bind_double(st, 1, now);
+        sql.sqlite3_bind_double(st, 2, now + interval);
+        sql.sqlite3_bind_int64(st, 3, id);
+        bind_text_value(st, 4, utf8(queue));
+        bool ok = sql.sqlite3_step(st) == SQLITE_DONE &&
+                  sql.sqlite3_changes(db) == 1;
+        sql.sqlite3_finalize(st);
+        return ok;
+    }
+    struct SyncJob {
+        long long id = 0;
+        std::wstring url, path, queue;
+        long long size = 0;
+        std::string etag, last_modified;
+        double next_check = 0;
+        bool valid = false;
+    };
+    SyncJob sync_job(long long id) {
+        SyncJob job;
+        if (!db) return job;
+        sqlite3_stmt* st = nullptr;
+        if (sql.sqlite3_prepare_v2(db,
+                "SELECT url,path,queue,size,etag,last_modified,next_check "
+                "FROM native_jobs WHERE id=? AND status='completed'", -1,
+                &st, nullptr) != SQLITE_OK) return job;
+        sql.sqlite3_bind_int64(st, 1, id);
+        if (sql.sqlite3_step(st) == SQLITE_ROW) {
+            job.id = id;
+            job.url = wide(text(st, 0));
+            job.path = wide(text(st, 1));
+            job.queue = wide(text(st, 2));
+            job.size = sql.sqlite3_column_int64(st, 3);
+            job.etag = text(st, 4);
+            job.last_modified = text(st, 5);
+            job.next_check = sql.sqlite3_column_double(st, 6);
+            job.valid = true;
+        }
+        sql.sqlite3_finalize(st);
+        return job;
+    }
+    // Python list_sync_due: completed sync members due for a recheck.
+    std::vector<long long> sync_due_ids(double now, int limit = 2) {
+        std::vector<long long> ids;
+        if (!db) return ids;
+        sqlite3_stmt* st = nullptr;
+        if (sql.sqlite3_prepare_v2(db,
+                "SELECT j.id FROM native_jobs j JOIN native_queues q "
+                "ON q.name=j.queue WHERE q.kind='sync' AND "
+                "j.status='completed' AND j.next_check<=? "
+                "ORDER BY j.next_check,j.id LIMIT ?", -1, &st, nullptr) != SQLITE_OK)
+            return ids;
+        sql.sqlite3_bind_double(st, 1, now);
+        sql.sqlite3_bind_int64(st, 2, limit);
+        while (sql.sqlite3_step(st) == SQLITE_ROW)
+            ids.push_back(sql.sqlite3_column_int64(st, 0));
+        sql.sqlite3_finalize(st);
+        return ids;
+    }
+    // Persist one check decision atomically. Re-checked under the write lock:
+    // a row that stopped being a completed sync member is left untouched.
+    bool apply_sync_decision(long long id,
+                             const sync_parity::CheckDecision& decision,
+                             double now) {
+        if (!db || !exec("BEGIN IMMEDIATE")) return false;
+        bool ok = true;
+        sqlite3_stmt* st = nullptr;
+        if (decision.requeue) {
+            ok = sql.sqlite3_prepare_v2(db,
+                "DELETE FROM native_segments WHERE job_id=?", -1, &st,
+                nullptr) == SQLITE_OK;
+            if (ok) {
+                sql.sqlite3_bind_int64(st, 1, id);
+                ok = sql.sqlite3_step(st) == SQLITE_DONE;
+            }
+            if (st) sql.sqlite3_finalize(st);
+            st = nullptr;
+            if (ok) ok = sql.sqlite3_prepare_v2(db,
+                "UPDATE native_jobs SET status='queued',done=0,size=0,"
+                "validator='',etag='',last_modified='',next_check=0,"
+                "last_checked=?,error_message='',error_code='',retry_count=0,"
+                "next_retry_at=0 WHERE id=? AND status='completed' AND "
+                "queue IN (SELECT name FROM native_queues WHERE kind='sync')",
+                -1, &st, nullptr) == SQLITE_OK;
+            if (ok) {
+                sql.sqlite3_bind_double(st, 1, now);
+                sql.sqlite3_bind_int64(st, 2, id);
+                ok = sql.sqlite3_step(st) == SQLITE_DONE &&
+                     sql.sqlite3_changes(db) == 1;
+            }
+            if (st) sql.sqlite3_finalize(st);
+        } else {
+            ok = sql.sqlite3_prepare_v2(db,
+                "UPDATE native_jobs SET last_checked=?,next_check=?,"
+                "etag=CASE WHEN ?<>'' THEN ? ELSE etag END,"
+                "last_modified=CASE WHEN ?<>'' THEN ? ELSE last_modified END "
+                "WHERE id=? AND status='completed'", -1, &st, nullptr) == SQLITE_OK;
+            if (ok) {
+                sql.sqlite3_bind_double(st, 1, now);
+                sql.sqlite3_bind_double(st, 2, decision.next_check);
+                bind_text_value(st, 3, decision.validators.etag);
+                bind_text_value(st, 4, decision.validators.etag);
+                bind_text_value(st, 5, decision.validators.last_modified);
+                bind_text_value(st, 6, decision.validators.last_modified);
+                sql.sqlite3_bind_int64(st, 7, id);
+                ok = sql.sqlite3_step(st) == SQLITE_DONE &&
+                     sql.sqlite3_changes(db) == 1;
+            }
+            if (st) sql.sqlite3_finalize(st);
+        }
+        if (ok) ok = exec("COMMIT");
+        if (!ok) exec("ROLLBACK");
+        return ok;
+    }
+    // Python sink_failed_job: a new error keeps active/pending order intact
+    // and moves to the bottom of the error section. Repeat failure notices
+    // are no-ops (the caller checks the prior status), never re-sinking.
+    bool sink_failed_job(long long id, const std::wstring& queue) {
+        if (queue.empty()) return true;
+        std::vector<long long> ids = queue_member_ids(queue);
+        ids.erase(std::remove(ids.begin(), ids.end(), id), ids.end());
+        ids.push_back(id);
+        return set_queue_positions(queue, ids);
+    }
+    bool update(long long id, const char* status, long long done, long long size,
+                const std::wstring* new_validator = nullptr,
+                const std::wstring* error_message = nullptr,
+                const std::wstring* error_code = nullptr) {
+        if (!db) return false;
+        const std::string target(status);
+        const bool terminal = target == "completed" || target == "error";
+        // Terminal membership repair (completion detach, failure section)
+        // commits with the status row itself. Ordinary progress ticks keep
+        // their single implicit statement. If the write transaction cannot be
+        // opened, fail before any status write: never fall through to a
+        // non-transactional terminal update.
+        if (terminal && !exec("BEGIN IMMEDIATE")) return false;
+        std::wstring prior_status, prior_queue;
+        if (terminal) {
+            sqlite3_stmt* read = nullptr;
+            if (sql.sqlite3_prepare_v2(db,
+                    "SELECT status,queue FROM native_jobs WHERE id=?", -1,
+                    &read, nullptr) == SQLITE_OK) {
+                sql.sqlite3_bind_int64(read, 1, id);
+                if (sql.sqlite3_step(read) == SQLITE_ROW) {
+                    prior_status = wide(text(read, 0));
+                    prior_queue = wide(text(read, 1));
+                }
+                sql.sqlite3_finalize(read);
+            }
+        }
         // Python stamps started_at/last_attempt_at when an attempt begins
         // (transition into downloading), not on every progress tick.
         bool stamp = false;
@@ -1117,31 +1889,79 @@ public:
                 sql.sqlite3_finalize(read);
             }
         }
+        const bool failed = std::string(status) == "error";
         sqlite3_stmt* st = nullptr;
         // The optional binding is NULL for ordinary progress ticks. A new
         // representation commits its identity and zero offset atomically.
+        // error_message/error_code are written only for a terminal failure;
+        // every other transition (start/retry/pause/success) clears them.
         const char* sql_text = stamp
-            ? "UPDATE native_jobs SET status=?1,done=?2,size=?3,started_at=?4,"
-              "last_attempt_at=?4,validator=COALESCE(?6,validator) WHERE id=?5"
-            : "UPDATE native_jobs SET status=?1,done=?2,size=?3,"
-              "validator=COALESCE(?6,validator) WHERE id=?5";
+            ? (failed
+                ? "UPDATE native_jobs SET status=?1,done=?2,size=?3,started_at=?4,"
+                  "last_attempt_at=?4,validator=COALESCE(?6,validator),"
+                  "error_message=COALESCE(?7,''),error_code=COALESCE(?8,'') WHERE id=?5"
+                : "UPDATE native_jobs SET status=?1,done=?2,size=?3,started_at=?4,"
+                  "last_attempt_at=?4,validator=COALESCE(?6,validator),"
+                  "error_message='',error_code='' WHERE id=?5")
+            : (failed
+                ? "UPDATE native_jobs SET status=?1,done=?2,size=?3,"
+                  "validator=COALESCE(?6,validator),"
+                  "error_message=COALESCE(?7,''),error_code=COALESCE(?8,'') WHERE id=?5"
+                : "UPDATE native_jobs SET status=?1,done=?2,size=?3,"
+                  "validator=COALESCE(?6,validator),"
+                  "error_message='',error_code='' WHERE id=?5");
         if (sql.sqlite3_prepare_v2(db, sql_text,
-                -1, &st, nullptr) != SQLITE_OK) return false;
+                -1, &st, nullptr) != SQLITE_OK) {
+            if (terminal) exec("ROLLBACK");
+            return false;
+        }
         bind_text_value(st, 1, status);
         sql.sqlite3_bind_int64(st, 2, done);
         sql.sqlite3_bind_int64(st, 3, size);
         if (stamp) sql.sqlite3_bind_double(st, 4, epoch_seconds());
         sql.sqlite3_bind_int64(st, 5, id);
         if (new_validator) bind_text_value(st, 6, utf8(*new_validator));
+        if (failed) {
+            if (error_message) bind_text_value(st, 7, utf8(*error_message));
+            if (error_code) bind_text_value(st, 8, utf8(*error_code));
+        }
         bool ok = sql.sqlite3_step(st) == SQLITE_DONE && sql.sqlite3_changes(db) == 1;
         sql.sqlite3_finalize(st);
+        // S6: completed members of sync queues stay in the queue for
+        // periodic rechecks (Python finish_synced_job); every ordinary
+        // completed row still detaches exactly as before.
+        if (ok && target == "completed") {
+            if (queue_is_sync(prior_queue)) ok = finish_synced_job(id, prior_queue);
+            else ok = detach_completed_job(id);
+        }
+        else if (ok && target == "error" && prior_status != L"error")
+            ok = sink_failed_job(id, prior_queue);
+        if (terminal) {
+            if (ok) ok = exec("COMMIT");
+            if (!ok) exec("ROLLBACK");
+        }
         return ok;
+    }
+    // Terminal failure transition: always bounded/sanitized text (never a raw
+    // exception, URL, header or body).
+    bool fail(long long id, long long done, long long size,
+              const std::wstring& reason, const std::wstring& code) {
+        std::wstring safe_reason = sanitize_error_text(reason);
+        std::wstring safe_code = sanitize_error_text(code, 48);
+        if (safe_reason.empty()) safe_reason = L"download failed";
+        if (safe_code.empty()) safe_code = L"ERROR";
+        return update(id, "error", done, size, nullptr,
+                      &safe_reason, &safe_code);
     }
     std::vector<Segment> segments(long long id) {
         std::vector<Segment> result;
         if (!db) return result;
         sqlite3_stmt* st = nullptr;
         if (sql.sqlite3_prepare_v2(db,
+                // idx order is identity/display order only. After a dynamic
+                // handoff a tail row has a higher idx than the range that
+                // precedes it, so consumers must order by start (see
+                // segment_layout); done accounting is a SUM and is unaffected.
                 "SELECT idx,start,end,current FROM native_segments "
                 "WHERE job_id=? ORDER BY idx", -1, &st, nullptr) != SQLITE_OK) return result;
         sql.sqlite3_bind_int64(st, 1, id);
@@ -1254,6 +2074,63 @@ public:
         if (st) sql.sqlite3_finalize(st);
         if (!ok) { exec("ROLLBACK"); return false; }
         if (!exec("COMMIT")) { exec("ROLLBACK"); return false; }
+        return true;
+    }
+    // S7 range handoff: shrink a donor row to end at cursor-1 and append the
+    // yielded tail as a fresh row in ONE transaction. The donor must already
+    // have committed current==cursor and end==old_end (compare-and-swap), so a
+    // stale or racing handoff rolls back untouched. current-start sums are
+    // unchanged, hence native_jobs.done stays correct without an update.
+    bool split_segment(long long id, int donor_index, long long old_end,
+                       long long cursor, int& new_index) {
+        new_index = -1;
+        if (!db || cursor <= 0 || cursor > old_end || !exec("BEGIN IMMEDIATE"))
+            return false;
+        sqlite3_stmt* st = nullptr;
+        bool ok = sql.sqlite3_prepare_v2(db,
+            "UPDATE native_segments SET end=?1-1 WHERE job_id=?2 AND idx=?3 "
+            "AND end=?4 AND current=?1 AND ?1>start",
+            -1, &st, nullptr) == SQLITE_OK;
+        if (ok) {
+            sql.sqlite3_bind_int64(st, 1, cursor);
+            sql.sqlite3_bind_int64(st, 2, id);
+            sql.sqlite3_bind_int64(st, 3, donor_index);
+            sql.sqlite3_bind_int64(st, 4, old_end);
+            ok = sql.sqlite3_step(st) == SQLITE_DONE &&
+                 sql.sqlite3_changes(db) == 1;
+        }
+        if (st) sql.sqlite3_finalize(st);
+        st = nullptr;
+        int index = -1;
+        if (ok) {
+            ok = sql.sqlite3_prepare_v2(db,
+                "SELECT COALESCE(MAX(idx),-1)+1 FROM native_segments "
+                "WHERE job_id=?", -1, &st, nullptr) == SQLITE_OK;
+            if (ok) {
+                sql.sqlite3_bind_int64(st, 1, id);
+                if (sql.sqlite3_step(st) == SQLITE_ROW)
+                    index = int(sql.sqlite3_column_int64(st, 0));
+                else
+                    ok = false;
+            }
+        }
+        if (st) sql.sqlite3_finalize(st);
+        st = nullptr;
+        ok = ok && index >= 0 && sql.sqlite3_prepare_v2(db,
+            "INSERT INTO native_segments(job_id,idx,start,end,current) "
+            "VALUES(?,?,?,?,?)", -1, &st, nullptr) == SQLITE_OK;
+        if (ok) {
+            sql.sqlite3_bind_int64(st, 1, id);
+            sql.sqlite3_bind_int64(st, 2, index);
+            sql.sqlite3_bind_int64(st, 3, cursor);
+            sql.sqlite3_bind_int64(st, 4, old_end);
+            sql.sqlite3_bind_int64(st, 5, cursor);
+            ok = sql.sqlite3_step(st) == SQLITE_DONE;
+        }
+        if (st) sql.sqlite3_finalize(st);
+        if (!ok) { exec("ROLLBACK"); return false; }
+        if (!exec("COMMIT")) { exec("ROLLBACK"); return false; }
+        new_index = index;
         return true;
     }
     bool remove(long long id, bool hide_python_history = false) {
@@ -1387,7 +2264,8 @@ public:
             "speed_limit,queue,retry_count,next_retry_at,threads,"
             "queue_position,resume_override,"
             "description,source_url,category,created_at,prompt_kind,"
-             "started_at,last_attempt_at,origin,python_source_id "
+             "started_at,last_attempt_at,origin,python_source_id,"
+             "error_message,error_code,partial_path,last_modified "
             "FROM native_jobs ORDER BY id DESC LIMIT 2000";
         sqlite3_stmt* st = nullptr;
         std::string history;
@@ -1467,6 +2345,10 @@ public:
                 r.origin = wide(text(st, 23));
                 auto source_id = text(st, 24);
                 if (!source_id.empty()) r.legacy_key = "id:" + source_id;
+                r.error_message = wide(text(st, 25));
+                r.error_code = wide(text(st, 26));
+                r.partial_path = wide(text(st, 27));
+                r.last_modified = wide(text(st, 28));
             }
             result.push_back(std::move(r));
         }
@@ -1482,7 +2364,8 @@ public:
                  "speed_limit,queue,retry_count,next_retry_at,threads,"
                  "queue_position,resume_override,"
                  "description,source_url,category,created_at,prompt_kind,"
-                   "started_at,last_attempt_at,python_source_id,origin "
+                   "started_at,last_attempt_at,python_source_id,origin,"
+                   "error_message,error_code,partial_path,last_modified "
                  "FROM native_jobs WHERE id=?", -1, &st, nullptr) != SQLITE_OK)
             return row;
         sql.sqlite3_bind_int64(st, 1, id);
@@ -1515,6 +2398,10 @@ public:
             auto source_id = text(st, 23);
             if (!source_id.empty()) row.legacy_key = "id:" + source_id;
             row.origin = wide(text(st, 24));
+            row.error_message = wide(text(st, 25));
+            row.error_code = wide(text(st, 26));
+            row.partial_path = wide(text(st, 27));
+            row.last_modified = wide(text(st, 28));
         }
         sql.sqlite3_finalize(st);
         return row;
@@ -2007,6 +2894,74 @@ std::wstring referer_from_headers(const std::wstring& headers) {
     return found.substr(first, last - first + 1);
 }
 
+// One snapshot of persisted native rows for the shared duplicate
+// classifier (capture, manual Add, File Info, grabber). `exclude_id` drops
+// the candidate's own placeholder row; legacy Python rows are not native
+// matches (the manual path has always classified native rows only).
+std::vector<ui_parity::ExistingDownload> duplicate_rows(
+        Store& store, long long exclude_id = 0) {
+    std::vector<ui_parity::ExistingDownload> existing;
+    for (const Row& row : store.rows()) {
+        if (row.legacy || !row.id || row.id == exclude_id) continue;
+        ui_parity::ExistingDownload entry;
+        entry.id = row.id;
+        entry.url = utf8(row.url);
+        entry.filename = utf8(row.filename);
+        entry.path = utf8(row.path);
+        entry.dest_dir = ui_parity::dirname_of(entry.path);
+        entry.status = utf8(row.status);
+        entry.total_size = row.size;
+        entry.source_url = utf8(!row.source_url.empty()
+            ? row.source_url : referer_from_headers(row.headers));
+        existing.push_back(std::move(entry));
+    }
+    return existing;
+}
+
+// The single pure classification step. `folder` must be the FINAL
+// destination directory (category-routed), never the download root.
+ui_parity::DuplicateDecision classify_duplicate_output(
+        const std::vector<ui_parity::ExistingDownload>& existing,
+        const std::wstring& folder, const std::wstring& filename,
+        const std::wstring& url,
+        const std::vector<std::string>& extra_taken_paths = {}) {
+    ui_parity::DuplicateCandidate candidate;
+    candidate.url = utf8(url);
+    candidate.filename = utf8(filename);
+    candidate.dest_dir = utf8(folder);
+    candidate.path = utf8(folder + L"\\" + filename);
+    const bool on_disk =
+        GetFileAttributesW((folder + L"\\" + filename).c_str()) !=
+        INVALID_FILE_ATTRIBUTES;
+    return ui_parity::classify_duplicate(existing, candidate, on_disk,
+                                        extra_taken_paths);
+}
+ui_parity::DuplicateDecision classify_output(
+        Store& store, const std::wstring& folder, const std::wstring& filename,
+        const std::wstring& url, long long exclude_id = 0,
+        const std::vector<std::string>& extra_taken_paths = {}) {
+    return classify_duplicate_output(duplicate_rows(store, exclude_id), folder,
+                                     filename, url, extra_taken_paths);
+}
+
+// Non-interactive output choice (capture, media, batch host paths): the same
+// classifier as the manual/File Info paths, but numbered instead of
+// prompted, matching Python unique_path. unique_output stays as the final
+// on-disk/.part/path reservation safety net, so an existing file is never
+// overwritten.
+std::wstring automatic_output(Store& store, const std::wstring& folder,
+                              const std::wstring& filename,
+                              const std::wstring& url) {
+    ui_parity::DuplicateDecision decision =
+        classify_output(store, folder, filename, url);
+    std::wstring chosen = filename;
+    if (decision.kind != ui_parity::DuplicateKind::none) {
+        chosen = wide(decision.suggested_numbered_filename);
+        if (chosen.empty()) chosen = filename;
+    }
+    return unique_output(store, folder, chosen);
+}
+
 // Resolve the output path for a UI-thread manual add (add_from_input /
 // submit_link), mirroring Python App._check_duplicate
 // (app/main.py:2848-2882): classify against the native rows only, prompt
@@ -2030,30 +2985,14 @@ bool resolve_manual_add_output(HWND parent, Store& store,
                                long long exclude_id = 0,
                                const std::vector<std::string>& extra_taken_paths = {}) {
     output.clear();
-    std::vector<ui_parity::ExistingDownload> existing;
+    const std::vector<ui_parity::ExistingDownload> existing =
+        duplicate_rows(store, exclude_id);
     std::unordered_map<long long, std::wstring> path_by_id;
-    std::wstring excluded_path;
-    for (const Row& row : store.rows()) {
-        if (row.legacy || !row.id) continue;  // native rows only
-        path_by_id[row.id] = row.path;
-        if (row.id == exclude_id) {
-            // File Info placeholder: never classify the candidate against
-            // itself; its reserved path is re-usable through pick_output.
-            excluded_path = row.path;
-            continue;
-        }
-        ui_parity::ExistingDownload entry;
-        entry.id = row.id;
-        entry.url = utf8(row.url);
-        entry.filename = utf8(row.filename);
-        entry.path = utf8(row.path);
-        entry.dest_dir = ui_parity::dirname_of(entry.path);
-        entry.status = utf8(row.status);
-        entry.total_size = row.size;
-        entry.source_url = utf8(!row.source_url.empty()
-            ? row.source_url : referer_from_headers(row.headers));
-        existing.push_back(std::move(entry));
-    }
+    for (const auto& entry : existing) path_by_id[entry.id] = wide(entry.path);
+    // File Info placeholder: never classify the candidate against itself;
+    // its reserved path is re-usable through pick_output.
+    const std::wstring excluded_path =
+        exclude_id ? store.find(exclude_id).path : std::wstring();
     // unique_output safety (.part / path_in_use) with one exception: the
     // excluded placeholder's own reserved path may be handed back to itself.
     auto pick_output = [&](const std::wstring& name) {
@@ -2065,17 +3004,9 @@ bool resolve_manual_add_output(HWND parent, Store& store,
             return candidate;
         return unique_output(store, folder, name);
     };
-    const std::wstring candidate_path = folder + L"\\" + filename;
-    ui_parity::DuplicateCandidate candidate;
-    candidate.url = utf8(url);
-    candidate.filename = utf8(filename);
-    candidate.dest_dir = utf8(folder);
-    candidate.path = utf8(candidate_path);
-    const bool on_disk =
-        GetFileAttributesW(candidate_path.c_str()) != INVALID_FILE_ATTRIBUTES;
     const ui_parity::DuplicateDecision decision =
-        ui_parity::classify_duplicate(existing, candidate, on_disk,
-                                      extra_taken_paths);
+        classify_duplicate_output(existing, folder, filename, url,
+                                  extra_taken_paths);
     if (decision.kind != ui_parity::DuplicateKind::in_list_duplicate) {
         output = pick_output(filename);
         return !output.empty();
@@ -2380,6 +3311,25 @@ void progress_toggle_pause(void* ctx, const std::string& task_id);
 void progress_info_box(void* ctx, const std::string& title,
                        const std::string& body);
 void progress_cancel(void* ctx, const std::string& task_id);
+// One-time terminal-error presentation (Python _show_download_error).
+void show_download_error(App* app, const Row& row);
+
+// S6 sync checks run on detached workers (Python daemon threads): the set
+// prevents two checks of the same job. Shared ownership keeps it alive even
+// if the app exits while a check is in flight.
+struct SyncCheckState {
+    std::mutex mutex;
+    std::unordered_set<long long> in_progress;
+};
+
+// S10b: one file offered to an Explorer drag-out. The handle stays open from
+// drag start to drag end so the post-drop path can be read from it even after
+// the original name is gone (Python app/windows_drag.py FileLocation).
+struct DraggedFile {
+    long long id = 0;
+    std::wstring source;
+    HANDLE handle = INVALID_HANDLE_VALUE;
+};
 
 struct App {
     HWND window = nullptr, list = nullptr, input = nullptr, add = nullptr,
@@ -2434,6 +3384,14 @@ struct App {
     std::vector<HWND> done_windows;
     HWND grabber_window = nullptr;
     HWND refresh_wait_window = nullptr;
+    // Interactive Refresh Address wait (S4, Python RefreshWait): one active
+    // wait at a time.  The mutex guards it because the capture host pipe
+    // thread consults it; the same state is mirrored into native_settings
+    // for the separate host process.
+    std::mutex refresh_wait_mutex;
+    refresh_wait::Wait refresh_wait;
+    bool refresh_wait_scanning = false;
+    std::unordered_set<long long> refresh_rejected;
     HWND add_dialog_window = nullptr;
     // Stage-L: per-task progress windows, drop target, site logins (DPAPI),
     // toolbar customization and update-check state.
@@ -2445,9 +3403,15 @@ struct App {
     double toolbar_scale = 1.0;
     bool update_check_started = false;
     std::unordered_map<long long, std::wstring> last_statuses;
+    // Terminal-error popup bookkeeping (Python _error_shown/_resumed_for_error):
+    // one popup per failed attempt, and a refresh offer only when the user
+    // explicitly resumed this job.
+    std::unordered_set<long long> error_shown;
+    std::unordered_set<long long> resumed_for_error;
     bool ui_test_mode = false;
     RateLimiter limiter;
     std::vector<Store::QueueInfo> queues;
+    std::shared_ptr<SyncCheckState> sync_state = std::make_shared<SyncCheckState>();
     std::unordered_set<long long> resume_override;
     std::map<long long, bool> pending_removals;
     bool finishing_removals = false;
@@ -2460,6 +3424,9 @@ struct App {
     std::unordered_set<long long> prompting_ids;
     std::wstring user_agent = L"MyDM Native Preview/0.1";
     std::wstring proxy_url, proxy_bypass, temp_dir;
+    // Python server_file_date / ignore_last_modified (app/main.py:3309-3344).
+    bool use_server_date = false;
+    bool ignore_last_modified = false;
     std::wstring sort_key = L"added";  // Python sort keys (12)
     bool sort_ascending = true;
     // Python 7-column model (app/main.py COLUMNS): col_order holds key
@@ -2471,6 +3438,9 @@ struct App {
     bool col_visible[7] = {true, true, true, true, true, true, true};
     std::unordered_map<long long, std::wstring> held_size, held_rate, held_eta;
     std::vector<Row> shown;
+    // S10b: files currently offered to an Explorer drag-out (empty outside a
+    // synchronous DoDragDrop call).
+    std::vector<DraggedFile> dragged_files;
     struct Sample { long long done = 0, rate = 0; ULONGLONG tick = 0; };
     std::unordered_map<long long, Sample> samples;
     SidebarFilter filter;
@@ -2488,8 +3458,6 @@ struct App {
     // Python double_click_action (default "properties"); native historically
     // opened the file, so "file" is also accepted from persisted settings.
     std::wstring double_click_action = L"properties";
-    std::atomic<bool> manual_refresh_stop{false};
-    std::thread manual_refresh_worker;
     // Every active job owns a thread and a stop token. Jobs are detached from
     // the UI only after they report completion, so closing the window cannot
     // leave a worker writing into a destroyed App.
@@ -2507,8 +3475,6 @@ struct App {
     std::atomic<bool> shutdown{false};
     ~App() {
         shutdown = true;
-        manual_refresh_stop = true;
-        if (manual_refresh_worker.joinable()) manual_refresh_worker.join();
         stop_all();
         join_all();
     }
@@ -2568,9 +3534,50 @@ struct App {
         // during an imported job's first start or a later native resume.
         return row.legacy_key.empty() ? L"" : L".mydm-native-" + std::to_wstring(row.id);
     }
-    std::wstring partial_path(const Row& row) const {
+    // Legacy Python-style work-file path (temp_dir + filename). Kept for
+    // ADOPTION of pre-S8 partials and for display when no identity is stored.
+    std::wstring legacy_partial_path(const Row& row) const {
         auto base = temp_dir.empty() ? row.path : temp_dir + L"\\" + row.filename;
         return base + work_suffix(row) + L".part";
+    }
+    // Authoritative work-file path: a persisted identity always wins, so a
+    // temp_dir change can never orphan a paused/error job.
+    std::wstring partial_path(const Row& row) const {
+        // Read-only/display resolution: a stored identity always wins. With
+        // temp_dir set an unstored row must NOT resolve to the shared legacy
+        // name -- another job with the same filename may own that file, and
+        // destructive callers would recycle/delete it. Destructive flows use
+        // row.partial_path directly; ensure_partial_path() adopts legacy
+        // bytes only after the ownership checks.
+        if (!row.partial_path.empty()) return row.partial_path;
+        if (!temp_dir.empty()) return L"";
+        return legacy_partial_path(row);  // row.path is unique per job
+    }
+    // Persist the identity BEFORE creating the file: adopt an existing
+    // legacy partial when nobody else owns it (never lose resume bytes),
+    // otherwise use a unique per-job folder so equal filenames in different
+    // folders cannot collide.
+    bool ensure_partial_path(Row& row, Store& db) {
+        if (!row.partial_path.empty()) {
+            const size_t slash = row.partial_path.find_last_of(L"\\/");
+            if (slash != std::wstring::npos)
+                CreateDirectoryW(row.partial_path.substr(0, slash).c_str(),
+                                 nullptr);
+            return true;
+        }
+        const std::wstring legacy = legacy_partial_path(row);
+        const bool legacy_exists =
+            GetFileAttributesW(legacy.c_str()) != INVALID_FILE_ATTRIBUTES;
+        const std::wstring chosen = queue_persistence::choose_partial_path(
+            row.partial_path, temp_dir, row.path, row.filename,
+            work_suffix(row), row.id, legacy_exists,
+            db.partial_path_taken(row.id, legacy));
+        if (!db.set_partial_path(row.id, chosen)) return false;
+        row.partial_path = chosen;
+        const size_t slash = chosen.find_last_of(L"\\/");
+        if (slash != std::wstring::npos)
+            CreateDirectoryW(chosen.substr(0, slash).c_str(), nullptr);
+        return true;
     }
     const Row* selected() const {
         int index = ListView_GetNextItem(list, -1, LVNI_SELECTED);
@@ -2951,6 +3958,16 @@ struct App {
                     }
                     continue;
                 }
+                if (row.status == L"error") {
+                    // Python refresh loop: close the progress window first,
+                    // then show the failure exactly once per attempt. The
+                    // error_shown marker (cleared on retry/start) dedupes the
+                    // popup across every refresh tick.
+                    ui_dialogs2::close_progress_window(existing->second);
+                    progress_windows.erase(existing);
+                    show_download_error(this, row);
+                    continue;
+                }
                 ui_dialogs2::ProgressSnapshot snap;
                 snap.url = utf8(row.url);
                 snap.filename = utf8(row.filename);
@@ -2978,6 +3995,11 @@ struct App {
                 snap.ranges = !snap.segments.empty();
                 ui_dialogs2::refresh_progress_window(existing->second, snap);
             }
+            // A retried/started job loses its marker so a later failure is
+            // announced again (Python main.py:2816-2818).
+            for (const Row& row : jobs)
+                if (!row.legacy && row.status != L"error")
+                    error_shown.erase(row.id);
         }
     }
     bool start(long long id);
@@ -3791,6 +4813,41 @@ sounds_checksum::SoundSettings resolve_sound_settings(Store& store) {
     return parsed.ok ? parsed.settings : from_pair;
 }
 
+// S8 server_file_date (Python _finalize: os.utime from Last-Modified):
+// after successful publication set the final file's write time from the
+// persisted header. Disabled or unparsable leaves the normal time.
+void s8_apply_server_file_date(Store& db, long long id,
+                               const std::wstring& path, bool enabled) {
+    if (!enabled || path.empty()) return;
+    const Row row = db.find(id);
+    const sync_parity::HttpDate date =
+        sync_parity::parse_http_date(utf8(row.last_modified));
+    if (!date.valid) return;
+    SYSTEMTIME stamp{};
+    stamp.wYear = WORD(date.year);
+    stamp.wMonth = WORD(date.month);
+    stamp.wDay = WORD(date.day);
+    stamp.wHour = WORD(date.hour);
+    stamp.wMinute = WORD(date.minute);
+    stamp.wSecond = WORD(date.second);
+    FILETIME file_time{};
+    if (!SystemTimeToFileTime(&stamp, &file_time)) return;
+    HANDLE handle = CreateFileW(path.c_str(), FILE_WRITE_ATTRIBUTES,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+        OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (handle == INVALID_HANDLE_VALUE) return;
+    SetFileTime(handle, nullptr, nullptr, &file_time);
+    CloseHandle(handle);
+}
+
+// S8 expected-checksum reachability: Python's DownloadTask.checksum is an
+// in-memory dict only (core/downloader.py:159/193, passed along by
+// add_download at 2205/2244 and main.py:2565 on redownload). It is never
+// persisted in the state database, and the native schema has no
+// expected-checksum column either. There is no reachable expected value for
+// native jobs to verify before publication, so only the computed
+// checksum_result stamp below exists (display/verify-on-click); no UI is
+// invented for a value that cannot arrive.
 // Python _finalize checksum stamp (core/downloader.py:1160-1168): compute
 // SHA-256 of the finished file and store "sha256:<lowerhex>". Display-only
 // in the completion popup (no recompute-on-click); see DoneState handler.
@@ -3849,6 +4906,22 @@ bool replay_headers(HINTERNET request, const std::wstring& headers) {
         request, headers.c_str(), DWORD(headers.size()),
         WINHTTP_ADDREQ_FLAG_ADD | WINHTTP_ADDREQ_FLAG_REPLACE);
 }
+// HTTP field names are case-insensitive. Merge under the first spelling
+// seen so "Cookie"/"cookie" (or "Authorization"/"authorization") can never
+// coexist; a later value replaces the earlier one.
+void merge_header_case_insensitive(std::map<std::string, std::string>& map,
+                                   const std::string& name,
+                                   const std::string& value) {
+    const std::string folded = pinned_probe::lower_ascii(name);
+    for (auto& entry : map) {
+        if (pinned_probe::lower_ascii(entry.first) == folded) {
+            entry.second = value;
+            return;
+        }
+    }
+    map.emplace(name, value);
+}
+
 // Site-login injection after replayed capture headers (credential_store.h
 // mirrors core/downloader.py:303-313: Basic only when no Authorization is
 // already present; a captured Authorization wins). `url` is the request
@@ -3856,7 +4929,6 @@ bool replay_headers(HINTERNET request, const std::wstring& headers) {
 // blob stays in site_logins_v1 and only the Basic value reaches WinHTTP.
 std::wstring headers_with_site_login(const App* app, const std::wstring& url,
                                      const std::wstring& headers) {
-    if (!app || app->site_logins.empty()) return headers;
     std::map<std::string, std::string> map;
     size_t pos = 0;
     while (pos <= headers.size()) {
@@ -3874,15 +4946,14 @@ std::wstring headers_with_site_login(const App* app, const std::wstring& url,
             value = first == std::wstring::npos ? L""
                 : value.substr(first, last - first + 1);
             if (!name.empty())
-                map[utf8(name)] = utf8(value);
+                merge_header_case_insensitive(map, utf8(name), utf8(value));
         }
         if (end == std::wstring::npos) break;
         pos = end + 1;
         if (headers[end] == L'\r' && pos < headers.size() &&
             headers[pos] == L'\n') ++pos;
     }
-    if (!credential_store::apply_to_headers(app->site_logins, utf8(url), map))
-        return headers;
+    if (app) credential_store::apply_to_headers(app->site_logins, utf8(url), map);
     std::wstring out;
     for (const auto& entry : map) {
         out += wide(entry.first) + L": " + wide(entry.second) + L"\r\n";
@@ -3892,33 +4963,37 @@ std::wstring headers_with_site_login(const App* app, const std::wstring& url,
 std::vector<std::pair<std::wstring, std::wstring>> headers_with_site_login(
         const App* app, const std::wstring& url,
         const std::vector<std::pair<std::wstring, std::wstring>>& parsed) {
-    if (!app || app->site_logins.empty()) return parsed;
     std::map<std::string, std::string> map;
     for (const auto& entry : parsed)
-        map[utf8(entry.first)] = utf8(entry.second);
-    if (!credential_store::apply_to_headers(app->site_logins, utf8(url), map))
-        return parsed;
+        merge_header_case_insensitive(map, utf8(entry.first), utf8(entry.second));
+    if (app) credential_store::apply_to_headers(app->site_logins, utf8(url), map);
     std::vector<std::pair<std::wstring, std::wstring>> out;
     for (const auto& entry : map)
         out.emplace_back(wide(entry.first), wide(entry.second));
     return out;
 }
-bool apply_proxy(HINTERNET session, const App* app) {
-    if (app->proxy_url.empty()) return true;
+bool apply_proxy(HINTERNET session, const std::wstring& proxy_url,
+                 const std::wstring& proxy_bypass) {
+    if (proxy_url.empty()) return true;
     WINHTTP_PROXY_INFO info{};
     info.dwAccessType = WINHTTP_ACCESS_TYPE_NAMED_PROXY;
-    info.lpszProxy = const_cast<wchar_t*>(app->proxy_url.c_str());
-    info.lpszProxyBypass = app->proxy_bypass.empty()
+    info.lpszProxy = const_cast<wchar_t*>(proxy_url.c_str());
+    info.lpszProxyBypass = proxy_bypass.empty()
         ? const_cast<wchar_t*>(L"")
-        : const_cast<wchar_t*>(app->proxy_bypass.c_str());
+        : const_cast<wchar_t*>(proxy_bypass.c_str());
     return WinHttpSetOption(session, WINHTTP_OPTION_PROXY,
                             &info, sizeof(info)) != FALSE;
+}
+bool apply_proxy(HINTERNET session, const App* app) {
+    return apply_proxy(session, app->proxy_url, app->proxy_bypass);
 }
 
 // Returns the folder (relative to the download directory) that a finished
 // file should move into, matching core/categories.py DEFAULT_RULES. Custom
 // rules live in native_settings.categories as a JSON array of objects.
-std::wstring category_folder(const App* app, const Row& row) {
+// Store-only so every creation path (capture, File Info, manual add,
+// grabber) can share the same policy.
+std::wstring category_folder(Store& category_store, const Row& row) {
     const std::wstring& filename = row.filename;
     size_t dot = filename.find_last_of(L'.');
     std::wstring ext = dot == std::wstring::npos ? L"" : filename.substr(dot + 1);
@@ -3936,7 +5011,6 @@ std::wstring category_folder(const App* app, const Row& row) {
         }
         return false;
     };
-    Store category_store(app->native_path);
     std::string custom = utf8(category_store.setting("categories"));
     {
         // Python-shaped dict config migrates to the native array shape once
@@ -4034,6 +5108,141 @@ std::wstring category_folder(const App* app, const Row& row) {
         if (matches(rule.first)) return rule.second;
     return L"";
 }
+// Case-insensitive, separator-safe containment, mirroring Python
+// destination_for's os.path.commonpath check (core/downloader.py:2271-2279).
+// Both sides are made absolute first so ".", "..", mixed separators or a
+// drive-relative name cannot escape the download root. `resolved` returns the
+// normalized target; `relative` returns its root-relative remainder.
+bool path_under_root(const std::wstring& root, const std::wstring& target,
+                     std::wstring* resolved = nullptr,
+                     std::wstring* relative = nullptr) {
+    auto full_path = [](const std::wstring& value) {
+        std::vector<wchar_t> buffer(32768);
+        DWORD length = GetFullPathNameW(value.c_str(), DWORD(buffer.size()),
+                                       buffer.data(), nullptr);
+        std::wstring out = length > 0 && length < buffer.size()
+            ? std::wstring(buffer.data(), length) : value;
+        for (wchar_t& ch : out)
+            if (ch == L'/') ch = L'\\';
+        while (out.size() > 3 && out.back() == L'\\') out.pop_back();
+        return out;
+    };
+    const std::wstring base_full = full_path(root);
+    const std::wstring target_full = full_path(target);
+    if (resolved) *resolved = target_full;
+    if (relative) relative->clear();
+    if (base_full.empty()) return false;
+    const std::wstring base = folded(base_full);
+    const std::wstring path = folded(target_full);
+    bool inside = path == base;
+    if (!inside && path.size() > base.size() && path.starts_with(base))
+        inside = base.back() == L'\\' || path[base.size()] == L'\\';
+    if (inside && relative) {
+        std::wstring rest = target_full.substr(base_full.size());
+        while (!rest.empty() && rest.front() == L'\\') rest.erase(0, 1);
+        *relative = rest;
+    }
+    return inside;
+}
+// Rule folder for an explicit category name (Python destination_for's
+// rule-by-name lookup): custom rule folder (with {category}) first, then the
+// built-in folder names. "Archives" is the legacy spelling of "Compressed".
+std::wstring category_named_folder(Store& store, const std::wstring& category) {
+    if (category.empty() || category == L"General") return L"";
+    const std::wstring selected =
+        category == L"Archives" ? L"Compressed" : category;
+    std::string text = utf8(store.setting("categories"));
+    std::vector<ui_parity::NormalizedCategory> rules;
+    size_t first = text.find_first_not_of(" \t\r\n");
+    if (first != std::string::npos && text[first] == '{') {
+        auto converted = category_parity::convert_python_categories(text);
+        if (converted.ok) {
+            rules = converted.categories;
+            store.set_setting("categories", wide(converted.json));
+        }
+    } else if (!text.empty()) {
+        auto normalized = category_parity::normalize_native_categories(text);
+        if (normalized.ok) rules = normalized.categories;
+    }
+    for (const auto& rule : rules) {
+        if (wide(rule.name) != selected) continue;
+        // Python destination_for joins the rule folder verbatim: {category}
+        // is substituted only by the final route (category_folder), never by
+        // the by-name lookup.
+        return wide(rule.folder);
+    }
+    static const std::pair<const wchar_t*, const wchar_t*> defaults[] = {
+        {L"Video", L"Video"}, {L"Music", L"Music"},
+        {L"Compressed", L"Compressed"}, {L"Programs", L"Programs"},
+        {L"Documents", L"Documents"}, {L"Images", L"Images"}};
+    for (const auto& rule : defaults)
+        if (selected == rule.first) return rule.second;
+    return L"";
+}
+
+// Python destination_for: an explicit non-General category selects the rule
+// by name; otherwise the extension/domain inference decides.
+std::wstring destination_subfolder(Store& store, const Row& row) {
+    if (!row.category.empty() && row.category != L"General")
+        return category_named_folder(store, row.category);
+    return category_folder(store, row);
+}
+
+// The one destination policy for every row-creating path (manual Add, File
+// Info placeholder, automatic capture, grabber, batch). Python add_url /
+// show_file_info call destination_for and then os.makedirs BEFORE the
+// duplicate check (core/downloader.py:2257-2280, app/main.py:3006-3012).
+// A category folder is only accepted when it stays under `base`
+// (case-insensitive, separator-safe); otherwise the download root is used.
+// Returns false when `base` is empty or the folder cannot be created.
+bool category_destination(Store& store, const std::wstring& base,
+                          const std::wstring& filename,
+                          const std::wstring& category,
+                          const std::wstring& url, long long size,
+                          std::wstring& folder) {
+    folder = base;
+    if (base.empty()) return false;
+    Row row;
+    row.filename = filename.empty() ? filename_from_url(url) : filename;
+    row.url = url;
+    row.size = size;
+    row.category = category;
+    const std::wstring sub = destination_subfolder(store, row);
+    if (!sub.empty()) {
+        const bool absolute = (sub.size() > 2 && sub[1] == L':' &&
+                               (sub[2] == L'\\' || sub[2] == L'/')) ||
+                              sub.starts_with(L"\\\\");
+        std::wstring resolved;
+        if (path_under_root(base, absolute ? sub : base + L"\\" + sub, &resolved))
+            folder = resolved;
+        // Else Python destination_for falls back to the download root: an
+        // absolute (or ".."-escaping) category folder is not ours to use.
+    }
+    // Python os.makedirs(dest_dir, exist_ok=True) runs before the duplicate
+    // check; a failed create must abort the add instead of starting a job
+    // that can never write its partial file. SHCreateDirectoryExW returns
+    // ERROR_ALREADY_EXISTS both for an existing directory and (on some
+    // systems) for a plain file, so verify the result is a real directory.
+    const int created = SHCreateDirectoryExW(nullptr, folder.c_str(), nullptr);
+    if (created != ERROR_SUCCESS && created != ERROR_ALREADY_EXISTS)
+        return false;
+    const DWORD attributes = GetFileAttributesW(folder.c_str());
+    return attributes != INVALID_FILE_ATTRIBUTES &&
+           (attributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+}
+
+// Full destination for a manual add. Python add_url calls
+// engine.destination_for(name, url=...) BEFORE _check_duplicate
+// (app/main.py:3006-3012, core/downloader.py:2257-2280), so a same-name job
+// already living in its category folder is found. Classifying against the
+// download root instead would check duplicates in the wrong folder.
+bool manual_destination(const App* app, const std::wstring& filename,
+                        const std::wstring& url, long long size,
+                        std::wstring& folder) {
+    Store store(app->native_path);
+    return category_destination(store, app->folder, filename, L"General",
+                                url, size, folder);
+}
 std::wstring route_output(App* app, Store& db, long long id,
                            const std::wstring& folder,
                            const std::wstring& filename,
@@ -4041,8 +5250,45 @@ std::wstring route_output(App* app, Store& db, long long id,
     Row row = db.find(id);
     row.filename = filename;
     if (completed_size > 0) row.size = completed_size;
-    std::wstring sub = category_folder(app, row);
+    std::wstring sub = category_folder(db, row);
     if (sub.empty()) return folder;
+    // Python DownloadTask._finalize re-resolves the category only while the
+    // task still sits in the router's base directory (downloader.py:
+    // 1171-1186). A job already inside a category -- or any other subfolder --
+    // keeps its path: never nest Video\Music and never rename the completed
+    // job itself. With a real configured root the test is root-relative, not
+    // a suffix match, so a download root itself named "Video" still routes
+    // into <root>\Video.
+    if (app->folder.empty()) {
+        // No configured download root: `folder` is just the row's own parent
+        // (CLI --resume). Re-routing from it appended the category a second
+        // time (Downloads\Video\Video). Only skip when that parent already is
+        // the category destination; otherwise the historical append stands.
+        auto folder_is_category_destination =
+            [](std::wstring path, std::wstring want) {
+            for (wchar_t& ch : path) {
+                if (ch == L'/') ch = L'\\';
+                ch = towlower(ch);
+            }
+            for (wchar_t& ch : want) {
+                if (ch == L'/') ch = L'\\';
+                ch = towlower(ch);
+            }
+            while (path.size() > 1 && path.back() == L'\\') path.pop_back();
+            while (!want.empty() && want.back() == L'\\') want.pop_back();
+            if (want.empty() || path.size() < want.size()) return false;
+            if (path.compare(path.size() - want.size(), want.size(), want) != 0)
+                return false;
+            return path.size() == want.size() ||
+                   path[path.size() - want.size() - 1] == L'\\';
+        };
+        if (folder_is_category_destination(folder, sub)) return folder;
+    } else {
+        std::wstring relative;
+        if (!path_under_root(app->folder, folder, nullptr, &relative))
+            return folder;
+        if (!relative.empty()) return folder;
+    }
     bool absolute = (sub.size() > 2 && sub[1] == L':' &&
                      (sub[2] == L'\\' || sub[2] == L'/')) ||
                     sub.starts_with(L"\\\\");
@@ -4060,12 +5306,22 @@ std::wstring route_output(App* app, Store& db, long long id,
         }
     }
     std::wstring target_folder = absolute ? sub : folder + L"\\" + sub;
+    if (!app->folder.empty()) {
+        // Same containment as destination_for: an absolute category folder
+        // must not redirect a finished download outside the root either.
+        std::wstring resolved;
+        if (!path_under_root(app->folder, target_folder, &resolved))
+            return folder;
+        target_folder = resolved;
+    }
     int created = SHCreateDirectoryExW(nullptr, target_folder.c_str(), nullptr);
     if (created != ERROR_SUCCESS && created != ERROR_ALREADY_EXISTS &&
         created != ERROR_FILE_EXISTS) return folder;
     std::wstring candidate = target_folder + L"\\" + filename;
     if (GetFileAttributesW(candidate.c_str()) == INVALID_FILE_ATTRIBUTES)
         return candidate;
+    // Never number the job's own file: it was just moved here.
+    if (folded(candidate) == folded(row.path)) return candidate;
     for (int index = 1; index < 1000; ++index) {
         size_t dot = filename.find_last_of(L'.');
         std::wstring alternate = dot == std::wstring::npos
@@ -4076,6 +5332,52 @@ std::wstring route_output(App* app, Store& db, long long id,
         if (GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES) return path;
     }
     return folder;
+}
+
+// Publish a completed partial at its final path without ever overwriting an
+// existing file. MoveFileEx without MOVEFILE_REPLACE_EXISTING refuses an
+// existing target, which made resuming an already-complete transfer fail with
+// a bogus IO error. If the target already holds the same bytes (size then
+// SHA-256), the partial is redundant: keep the target and drop the partial.
+// Anything else keeps BOTH files and reports a bounded reason (no paths).
+bool publish_completed_partial(const std::wstring& partial,
+                               const std::wstring& target,
+                               std::wstring& detail) {
+    detail.clear();
+    if (partial.empty() || target.empty()) {
+        detail = L"could not move the finished file into place";
+        return false;
+    }
+    if (MoveFileExW(partial.c_str(), target.c_str(), 0)) return true;
+    const DWORD move_error = GetLastError();
+    const DWORD attributes = GetFileAttributesW(target.c_str());
+    if (attributes == INVALID_FILE_ATTRIBUTES ||
+        (attributes & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+        detail = L"could not move the finished file into place (error " +
+                 std::to_wstring(move_error) + L")";
+        return false;
+    }
+    // Hash only after the cheap size-independent existence checks; the
+    // finalize stamp hashes the result anyway, so this stays bounded work.
+    const auto partial_hash = sounds_checksum::compute_file_sha256(partial);
+    const auto target_hash = sounds_checksum::compute_file_sha256(target);
+    if (!partial_hash.ok || !target_hash.ok) {
+        detail = L"the finished file already exists and its content could not "
+                 L"be verified";
+        return false;
+    }
+    if (partial_hash.bytes != target_hash.bytes ||
+        partial_hash.hex != target_hash.hex) {
+        detail = L"the finished file already exists with different content "
+                 L"(target " + std::to_wstring(target_hash.bytes) +
+                 L" bytes, partial " + std::to_wstring(partial_hash.bytes) +
+                 L" bytes)";
+        return false;
+    }
+    // Identical copy already in place. Removal is best-effort cleanup: the
+    // verified target is the published file either way.
+    DeleteFileW(partial.c_str());
+    return true;
 }
 
 bool host_pattern_match(const std::wstring& host, const std::wstring& pattern) {
@@ -4127,12 +5429,21 @@ int host_thread_limit(Store& db, const std::wstring& url, int fallback = 4) {
     return fallback;
 }
 
+// S7: rows are an exact contiguous partition of [0,total) with unique,
+// non-negative idx values. idx order is NOT significant: a handoff appends a
+// yielded tail under a fresh idx while the ranges stay a partition, so every
+// consumer (resume, reset, checkpoint sums, completion) must use start-based
+// ordering. This is the one layout invariant the dynamic engine maintains.
 bool segment_layout(const std::vector<Segment>& parts, long long total) {
     if (parts.size() < 2 || parts.size() > 32 || total < 1) return false;
+    std::vector<Segment> ordered = parts;
+    std::sort(ordered.begin(), ordered.end(),
+              [](const Segment& a, const Segment& b) { return a.start < b.start; });
+    std::unordered_set<int> indices;
     long long next = 0;
-    for (size_t i = 0; i < parts.size(); ++i) {
-        const auto& part = parts[i];
-        if (part.index != int(i) || part.start != next || part.end < part.start ||
+    for (const auto& part : ordered) {
+        if (part.index < 0 || !indices.insert(part.index).second ||
+            part.start != next || part.end < part.start ||
             part.end >= total || part.current < part.start ||
             part.current > part.end + 1) return false;
         next = part.end + 1;
@@ -4145,18 +5456,24 @@ enum class SegmentResult { done, paused, error };
 // Complete per-URL route: direct (pinned dialer), named proxy (separate
 // CONNECT/forward transport), or unsupported (refuse; no fallback).
 download_proxy_policy::RoutePlan download_route(
-        HINTERNET session, const std::wstring& url, const App* app) {
+        HINTERNET session, const std::wstring& url,
+        const std::wstring& proxy_url, const std::wstring& proxy_bypass) {
     const auto decision = download_proxy_route::select(
         session, url, WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
-        app->proxy_url, app->proxy_url.empty() ? std::wstring_view{}
-                                               : std::wstring_view(app->proxy_bypass));
+        proxy_url, proxy_url.empty() ? std::wstring_view{}
+                                     : std::wstring_view(proxy_bypass));
     return download_proxy_policy::plan(utf8(url), decision);
+}
+download_proxy_policy::RoutePlan download_route(
+        HINTERNET session, const std::wstring& url, const App* app) {
+    return download_route(session, url, app->proxy_url, app->proxy_bypass);
 }
 
 bool probe_segment_source(const App* app, const Row& row, long long& total,
                            std::wstring& validator,
                            int* status_out = nullptr,
-                           std::wstring* validator_out = nullptr);
+                           std::wstring* validator_out = nullptr,
+                           std::wstring* last_modified_out = nullptr);
 
 // --- download_redirect wiring helpers (Tasks 2) ---------------------------
 // Stored captured headers are CRLF-delimited "Name: value" lines; the
@@ -4189,6 +5506,114 @@ std::vector<std::pair<std::wstring, std::wstring>> parse_replay_headers(
     return out;
 }
 
+// Captured request identity a probe may replay on same-origin hops only:
+// stored headers (Referer/Cookie included) filtered through the transfer's
+// own drop rules plus the matching site-login Basic value. Callers decide the
+// origin boundary; probe_hop_fetch re-checks it on every hop.
+using ProbeReplay = std::vector<std::pair<std::wstring, std::wstring>>;
+ProbeReplay probe_replay_headers(const App* app, const std::wstring& url,
+                                 const std::wstring& stored_headers) {
+    ProbeReplay out;
+    for (const auto& [name, value] : headers_with_site_login(
+             app, url, parse_replay_headers(stored_headers))) {
+        if (!download_redirect::detail::droppable_header(name) &&
+            download_redirect::detail::ascii_lower(name) != L"accept-encoding" &&
+            download_redirect::detail::header_token_ok(name, value))
+            out.emplace_back(name, value);
+    }
+    return out;
+}
+
+struct ProbeHopResult {
+    unsigned status = 0;
+    std::wstring final_url;
+    std::map<std::string, std::string> fields;
+    std::string body;
+};
+
+// Shared bounded probe loop for preparation metadata and the File Info size
+// probe. Manual redirects keep the same origin boundary as the transfer:
+// `replay_for` is consulted only while the hop is same-origin with
+// `original`, and an https->http downgrade is refused. `range` is the
+// probe's own Range and is the only Range ever sent; captured Range /
+// If-Range / Host / framing headers were already dropped by the replay
+// filter (and download_pinned_hop refuses unsafe overrides again).
+bool probe_hop_fetch(
+        const std::wstring& original,
+        const std::function<ProbeReplay(const std::wstring&)>& replay_for,
+        const std::wstring& user_agent, const std::wstring& proxy_url,
+        const std::wstring& proxy_bypass, bool trusted_manual,
+        const std::wstring& range, std::size_t max_body,
+        const std::atomic<bool>* stop,
+        const std::function<bool(
+            unsigned, const std::map<std::string, std::string>&)>& accept,
+        ProbeHopResult& out) {
+    std::wstring current = original;
+    for (std::size_t hop = 0; hop <= http_parity::kMaxDownloadRedirectHops;
+         ++hop) {
+        if (stop && *stop) return false;
+        if (!valid_url(current)) return false;
+        download_pinned_hop::Request req;
+        req.url = current;
+        req.trusted_manual = trusted_manual;
+        req.user_agent = user_agent;
+        req.configure_session = [&](HINTERNET session) {
+            return apply_proxy(session, proxy_url, proxy_bypass);
+        };
+        req.proxy_route = [&](HINTERNET session, const std::wstring& target) {
+            return download_route(session, target, proxy_url, proxy_bypass);
+        };
+        req.headers = {{L"Range", range}};
+        if (capture_parity::same_origin(utf8(original), utf8(current)))
+            for (const auto& entry : replay_for(current))
+                req.headers.push_back(entry);
+        req.options.stop_flag = stop;
+        req.options.timeouts = {5000, 5000, 10000};
+        req.options.max_body_bytes = std::numeric_limits<std::size_t>::max();
+        unsigned status = 0;
+        std::map<std::string, std::string> fields;
+        bool accepted = false;
+        req.on_headers = [&](unsigned code, const auto& headers) {
+            status = code;
+            fields = headers;
+            if (!accept(code, headers)) return false;
+            accepted = true;
+            return true;
+        };
+        std::string body;
+        req.on_body = [&](const char* data, std::size_t count) {
+            std::size_t room = max_body - body.size();
+            body.append(data, count < room ? count : room);
+            return body.size() < max_body;
+        };
+        auto response = download_pinned_hop::fetch(req);
+        if (!response.refusal.empty()) return false;
+        if (status == 301 || status == 302 || status == 303 ||
+            status == 307 || status == 308) {
+            if (hop == http_parity::kMaxDownloadRedirectHops) return false;
+            auto location = fields.find("location");
+            if (location == fields.end()) return false;
+            auto resolved = capture_parity::resolve_redirect_target(
+                utf8(current), location->second);
+            if (!resolved.ok) return false;
+            const std::string from = capture_parity::lower(utf8(current));
+            const std::string to = capture_parity::lower(resolved.url);
+            if (from.rfind("https://", 0) == 0 &&
+                to.rfind("http://", 0) == 0)
+                return false;
+            current = wide(resolved.url);
+            continue;
+        }
+        if (!accepted) return false;
+        out.status = status;
+        out.final_url = current;
+        out.fields = std::move(fields);
+        out.body = std::move(body);
+        return true;
+    }
+    return false;
+}
+
 bool allow_private_validation_skip() {
 #ifdef MYDM_PRIVATE_HOST_FIXTURES
     return env(L"MYDM_NATIVE_ALLOW_PRIVATE_HOSTS") == L"1";
@@ -4206,7 +5631,8 @@ bool pinned_transfer_probe(const App* app, const Row& row,
                             const std::wstring& target, long long& total,
                             std::wstring& validator, int* status_out = nullptr,
                             std::wstring* validator_out = nullptr,
-                            bool replay_same_origin_headers = false) {
+                            bool replay_same_origin_headers = false,
+                            std::wstring* last_modified_out = nullptr) {
     std::wstring current = target;
     for (std::size_t hop = 0; hop <= http_parity::kMaxDownloadRedirectHops; ++hop) {
         unsigned status = 0;
@@ -4276,6 +5702,7 @@ bool pinned_transfer_probe(const App* app, const Row& row,
             std::wstring_view(get("etag")),
             std::wstring_view(get("last-modified"))).value;
         if (validator_out) *validator_out = validator;
+        if (last_modified_out) *last_modified_out = get("last-modified");
         if (status != 206 || !response.transport.ok() || received != 1)
             return false;
         auto range = http_parity::parse_content_range(
@@ -4290,13 +5717,15 @@ bool pinned_transfer_probe(const App* app, const Row& row,
 
 bool probe_segment_source(const App* app, const Row& row, long long& total,
                            std::wstring& validator, int* status_out,
-                           std::wstring* validator_out) {
+                           std::wstring* validator_out,
+                           std::wstring* last_modified_out) {
     // An eligibility GET is a network request, not a harmless header check.
     // Reuse the same per-hop route attestation, full DNS validation, literal
     // dial and original-name TLS/Host as redirect-target reprobes. No
     // hostname-based fallback is permitted, even on a rejected 200/redirect.
     return pinned_transfer_probe(app, row, row.url, total, validator,
-                                 status_out, validator_out, true);
+                                 status_out, validator_out, true,
+                                 last_modified_out);
 }
 
 // Restart-zero guard for the non-redirect (no reprobe hint) reset path: the
@@ -4330,19 +5759,123 @@ download_redirect::ReprobeResult reprobe_target(
     return result;
 }
 
+// Terminal failure detail persisted to native_jobs.error_message/error_code.
+// Code and reason are short machine/display strings only; Store::fail()
+// sanitizes and bounds them again before they reach SQLite.
+struct FailureInfo {
+    std::wstring code;
+    std::wstring reason;
+    bool empty() const { return code.empty() && reason.empty(); }
+};
+
+// Adapts Python's DownloadTask._classify_error / Segment.error_code using the
+// existing http_parity classification and the transfer adapter's FetchResult.
+// `peer_progress` is the native equivalent of _classify_refusal(): another
+// segment moved bytes while this attempt was in flight, so 403/410 means the
+// server's connection limit (SERVER_BUSY), not an expired link.
+FailureInfo classify_transfer_failure(
+        const download_redirect::TransferOutcome& out, bool peer_progress) {
+    FailureInfo info;
+    const int status = out.fetch.http_status;
+    const DWORD win32 = out.fetch.win32_error;
+    if (win32 == ERROR_DISK_FULL || win32 == ERROR_HANDLE_DISK_FULL) {
+        info.code = L"DISK";
+        info.reason = L"not enough free disk space";
+    } else if (out.fetch_outcome == download_redirect::FetchOutcome::callback_failed ||
+               win32 == ERROR_ACCESS_DENIED || win32 == ERROR_WRITE_FAULT ||
+               win32 == ERROR_READ_FAULT) {
+        info.code = L"IO";
+        info.reason = L"could not write the downloaded data to disk";
+        if (win32) info.reason += L" (error " + std::to_wstring(win32) + L")";
+    } else if (status >= 100) {
+        auto disposition = http_parity::classify_http(status, peer_progress);
+        std::string code(http_parity::error_code(disposition));
+        if (!code.empty()) {
+            info.code = wide(code);
+            info.reason = L"HTTP " + std::to_wstring(status);
+            std::string detail = !out.fetch.reject_reason.empty()
+                ? out.fetch.reject_reason : out.reason;
+            if (!detail.empty())
+                info.reason += L" (" + wide(detail) + L")";
+            else if (out.outcome == download_redirect::CallerOutcome::retryable)
+                info.reason += L" (retries exhausted)";
+        }
+    }
+    if (info.code.empty()) {
+        if (out.outcome == download_redirect::CallerOutcome::retryable) {
+            info.code = L"HTTP_RETRYABLE";
+            info.reason = L"network transfer failed after retries";
+        } else {
+            info.code = L"ERROR";
+            std::string detail = !out.reason.empty() ? out.reason
+                : download_redirect::fetch_outcome_name(out.fetch_outcome);
+            info.reason = detail.empty() ? L"download failed" : wide(detail);
+        }
+    }
+    return info;
+}
+
+// --- S7 dynamic segmentation ------------------------------------------------
+// ONE synchronization primitive: DynamicPlan::mutex guards the in-memory
+// segment table and every range handoff of a segmented attempt. Persisted
+// table changes happen only in Store::split_segment's single transaction.
+// A donor yields its tail only after pausing at a committed cursor: its sink
+// writes while holding the mutex, flushes and checkpoints, and only then
+// acknowledges. The tail starts at that exact cursor, so every byte is written
+// by exactly one worker (no overlap, no hole). idx stays a stable identity
+// rather than an ordering key, so no row is ever renumbered.
+constexpr long long kMinSplitBytes = 256 * 1024;
+constexpr size_t kMaxSegments = 32;
+
+enum class Handoff { none, requested, acked, done, failed };
+
+struct DynamicSlot {
+    Segment seg;              // committed layout row (start/end/current)
+    long long live = 0;       // owner's in-memory cursor (>= seg.current)
+    long long no_steal_through = -1;  // failed handoff cursor: wait for progress
+    int owner = -1;           // worker id, -1 when unowned
+    bool complete = false;    // no bytes left
+    Handoff handoff = Handoff::none;
+    unsigned long long handoff_epoch = 0;  // plan epoch when the pause began
+    long long ack = -1;       // committed cursor reported by the donor
+    bool fetch_closed = false;  // donor's transfer returned (connection done)
+};
+
+struct DynamicPlan {
+    std::mutex mutex;
+    std::condition_variable cv;
+    std::vector<DynamicSlot> slots;
+    // Bumped by reset_ex while holding the mutex. Any pause, ack or split that
+    // captured an older epoch is refused, so a stale donor can never re-commit
+    // an old-representation cursor or mark its prefix complete.
+    unsigned long long epoch = 0;
+    std::atomic<bool> abort{false};
+};
+
 SegmentResult transfer_segment(App* app, Row row, Segment part,
                                std::atomic<bool>& abort, std::atomic<bool>& stop,
                                std::atomic<long long>& progress_counter,
-                               download_redirect::ResetBarrier* barrier = nullptr) {
+                               download_redirect::ResetBarrier* barrier,
+                               FailureInfo* failure,
+                               std::atomic<unsigned long long>* peer_epoch,
+                               DynamicPlan* plan, int slot) {
     Store db(app->native_path);
     FileHandle file;
     file.h = CreateFileW(app->partial_path(row).c_str(), GENERIC_WRITE,
                          FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
                          OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (file.h == INVALID_HANDLE_VALUE) return SegmentResult::error;
+    // Epoch of the representation this worker's local part belongs to, set
+    // after every reload. reset_ex bumps DynamicPlan::epoch so stale sinks,
+    // acks and splits are refused even when they race the reset.
+    unsigned long long part_epoch = 0;
+    // Committed-cursor save. The epoch check and the SQLite write share the
+    // plan mutex, so a reset can never be overwritten by a stale checkpoint.
     auto checkpoint = [&]() {
-        return FlushFileBuffers(file.h) &&
-               db.checkpoint(row.id, part.index, part.current);
+        if (!FlushFileBuffers(file.h)) return false;
+        std::lock_guard<std::mutex> lock(plan->mutex);
+        if (plan->epoch != part_epoch) return false;
+        return db.checkpoint(row.id, part.index, part.current);
     };
     // Reload on each attempt. A stale attempt must never checkpoint after
     // leaving the barrier, even when pause or retry races a reset.
@@ -4354,13 +5887,65 @@ SegmentResult transfer_segment(App* app, Row row, Segment part,
             if (seg.index == part.index) { part = seg; return true; }
         return false;
     };
-    if (part.current > part.end) return SegmentResult::done;
+    if (part.current > part.end) {
+        {
+            std::lock_guard<std::mutex> lock(plan->mutex);
+            if (plan->epoch == part_epoch) {
+                plan->slots[slot].seg = part;
+                plan->slots[slot].complete = true;
+            }
+        }
+        return SegmentResult::done;
+    }
 
     enum class AttemptOutcome { done, retry, fatal, paused };
     std::wstring retry_after;
+    FailureInfo attempt_failure;
     bool attempt_reset_aborted = false;
     int attempts_without_progress = 0;
+    // 403/410 refusals classified SERVER_BUSY because peers kept moving.
+    // Bounded independently: peer progress must not keep this worker alive
+    // forever, while this segment's own progress proves the slot works again.
+    int busy_attempts = 0;
     while (!stop && !abort) {
+        // S7: honour a pending range handoff before starting another attempt.
+        if (plan) {
+            Handoff state;
+            {
+                std::lock_guard<std::mutex> lock(plan->mutex);
+                state = plan->slots[slot].handoff;
+            }
+            if (state == Handoff::acked || state == Handoff::done ||
+                state == Handoff::failed)
+                return SegmentResult::done;
+            if (state == Handoff::requested) {
+                // Pause between attempts at a committed cursor. The ack is
+                // refused when a reset changed the epoch since the request.
+                if (!checkpoint()) {
+                    std::lock_guard<std::mutex> lock(plan->mutex);
+                    DynamicSlot& now = plan->slots[slot];
+                    const bool stale = plan->epoch != part_epoch ||
+                                       now.handoff_epoch != plan->epoch;
+                    if (now.handoff == Handoff::requested)
+                        now.handoff = Handoff::failed;
+                    plan->cv.notify_all();
+                    return stale ? SegmentResult::done : SegmentResult::error;
+                }
+                std::lock_guard<std::mutex> lock(plan->mutex);
+                DynamicSlot& state_now = plan->slots[slot];
+                if (state_now.handoff == Handoff::requested &&
+                    plan->epoch == part_epoch &&
+                    state_now.handoff_epoch == plan->epoch) {
+                    state_now.ack = part.current;
+                    state_now.seg.current = part.current;
+                    state_now.handoff = Handoff::acked;
+                } else if (state_now.handoff == Handoff::requested) {
+                    state_now.handoff = Handoff::failed;
+                }
+                plan->cv.notify_all();
+                return SegmentResult::done;
+            }
+        }
         // Generation captured BEFORE reloading segment/row state for this
         // attempt's snapshot (download_redirect splice step).
         const std::uint64_t expected_generation = barrier
@@ -4371,10 +5956,39 @@ SegmentResult transfer_segment(App* app, Row row, Segment part,
                 return stop ? SegmentResult::paused : SegmentResult::error;
             continue;
         }
+        unsigned long long epoch_before = 0;
+        {
+            std::lock_guard<std::mutex> lock(plan->mutex);
+            epoch_before = plan->epoch;
+        }
         if (!reload_state()) return SegmentResult::error;
-        if (part.current > part.end) return SegmentResult::done;
+        {
+            std::lock_guard<std::mutex> lock(plan->mutex);
+            if (plan->epoch != epoch_before) {
+                // A reset raced the reload: re-enter with the new state.
+                if (!stop && !abort) Sleep(1);
+                continue;
+            }
+            part_epoch = epoch_before;
+        }
+        if (part.current > part.end) {
+            {
+                std::lock_guard<std::mutex> lock(plan->mutex);
+                if (plan->epoch == part_epoch) {
+                    plan->slots[slot].seg = part;
+                    plan->slots[slot].complete = true;
+                }
+            }
+            return SegmentResult::done;
+        }
         long long attempt_start = part.current;
         long long progress_before = progress_counter.load();
+        // Peer signal for this attempt only: a shared monotonic epoch plus
+        // this worker's own byte count. It is NOT progress_counter, which
+        // includes this segment's writes and is zeroed by reset_ex.
+        unsigned long long peer_epoch_before =
+            peer_epoch ? peer_epoch->load() : 0;
+        unsigned long long own_written = 0;
         retry_after.clear();
         attempt_reset_aborted = false;
         AttemptOutcome outcome = [&]() -> AttemptOutcome {
@@ -4386,6 +6000,7 @@ SegmentResult transfer_segment(App* app, Row row, Segment part,
             req.known_total = row.size > 0 ? std::uint64_t(row.size) : 0;
             req.has_saved_bytes = true; // another segment may already be committed
             req.saved_validator = row.validator;
+            req.ignore_last_modified = app->ignore_last_modified;
             req.headers = headers_with_site_login(
                 app, row.url, parse_replay_headers(row.headers));
             req.user_agent = app->user_agent;
@@ -4414,23 +6029,70 @@ SegmentResult transfer_segment(App* app, Row row, Segment part,
             ULONGLONG last_save = GetTickCount64();
             cb.sink = [&, last_save](const void* data, std::size_t size,
                                      std::uint64_t offset) mutable {
-                if (part.current < part.start || part.current > part.end ||
-                    offset != std::uint64_t(part.current) ||
-                    size > std::uint64_t(part.end - part.current + 1)) return false;
-                LARGE_INTEGER seek{};
-                seek.QuadPart = static_cast<long long>(offset);
-                DWORD written = 0;
-                if (!SetFilePointerEx(file.h, seek, nullptr, FILE_BEGIN) ||
-                    !WriteFile(file.h, data, DWORD(size), &written, nullptr) ||
-                    written != size)
+                // The write and the handoff state share plan->mutex, so a
+                // split can never overlap a donor write: a chunk is written
+                // only while no handoff is pending, and once a yield is
+                // acknowledged this sink refuses everything.
+                bool pause_now = false, save_now = false;
+                {
+                    std::lock_guard<std::mutex> lock(plan->mutex);
+                    DynamicSlot& state = plan->slots[slot];
+                    // Never write for a representation reset underneath us.
+                    if (plan->epoch != part_epoch) return false;
+                    if (state.handoff == Handoff::acked ||
+                        state.handoff == Handoff::done) return false;
+                    if (state.handoff == Handoff::requested) pause_now = true;
+                    else {
+                        if (part.current < part.start || part.current > part.end ||
+                            offset != std::uint64_t(part.current) ||
+                            size > std::uint64_t(part.end - part.current + 1))
+                            return false;
+                        LARGE_INTEGER seek{};
+                        seek.QuadPart = static_cast<long long>(offset);
+                        DWORD written = 0;
+                        if (!SetFilePointerEx(file.h, seek, nullptr, FILE_BEGIN) ||
+                            !WriteFile(file.h, data, DWORD(size), &written, nullptr) ||
+                            written != size)
+                            return false;
+                        part.current = static_cast<long long>(offset + size);
+                        state.live = part.current;
+                        save_now = GetTickCount64() - last_save >= 400;
+                    }
+                }
+                if (pause_now) {
+                    // Yield only at a committed cursor: flush the written
+                    // prefix and persist it before the tail is handed off.
+                    // checkpoint() re-checks the epoch under the mutex.
+                    if (!checkpoint()) {
+                        std::lock_guard<std::mutex> lock(plan->mutex);
+                        plan->slots[slot].handoff = Handoff::failed;
+                        plan->cv.notify_all();
+                        return false;
+                    }
+                    std::lock_guard<std::mutex> lock(plan->mutex);
+                    DynamicSlot& state = plan->slots[slot];
+                    if (plan->epoch != part_epoch ||
+                        state.handoff != Handoff::requested ||
+                        state.handoff_epoch != plan->epoch) {
+                        if (state.handoff == Handoff::requested)
+                            state.handoff = Handoff::failed;
+                        plan->cv.notify_all();
+                        return false;
+                    }
+                    state.ack = part.current;
+                    state.seg.current = part.current;
+                    state.handoff = Handoff::acked;
+                    plan->cv.notify_all();
                     return false;
-                part.current = static_cast<long long>(offset + size);
-                progress_counter += static_cast<long long>(size);
-                if (GetTickCount64() - last_save >= 400) {
+                }
+                if (save_now) {
                     if (!checkpoint()) return false;
                     PostMessageW(app->window, WM_UPDATED, 0, 0);
                     last_save = GetTickCount64();
                 }
+                progress_counter += static_cast<long long>(size);
+                own_written += size;
+                if (peer_epoch) peer_epoch->fetch_add(size);
                 return true;
             };
             cb.checkpoint = [&](std::uint64_t offset) {
@@ -4444,14 +6106,36 @@ SegmentResult transfer_segment(App* app, Row row, Segment part,
                               const download_redirect::ReprobeResult& hint,
                               bool have_hint) {
                 if (!have_hint || !hint.total || hint.total != std::uint64_t(row.size) ||
-                    !http_parity::saved_validator(std::wstring_view(hint.validator)) ||
-                    !db.reset_segments(row.id, hint.validator)) return false;
+                    !http_parity::saved_validator(std::wstring_view(hint.validator)))
+                    return false;
+                unsigned long long reset_epoch = 0;
+                {
+                    // The persisted reset and the in-memory invalidation are
+                    // one critical section: no donor can checkpoint or ack an
+                    // old cursor between them, and every pending handoff is
+                    // discarded with an epoch bump.
+                    std::lock_guard<std::mutex> lock(plan->mutex);
+                    if (!db.reset_segments(row.id, hint.validator)) return false;
+                    reset_epoch = ++plan->epoch;
+                    for (DynamicSlot& state : plan->slots) {
+                        state.seg.current = state.seg.start;
+                        state.live = state.seg.start;
+                        state.complete = state.seg.current > state.seg.end;
+                        state.handoff = Handoff::none;
+                        state.handoff_epoch = 0;
+                        state.ack = -1;
+                        state.no_steal_through = -1;
+                        state.fetch_closed = false;
+                    }
+                    plan->cv.notify_all();
+                }
                 // Same-size file: every range must be overwritten from its
                 // start. Truncating would only introduce a crash window.
                 row.validator = hint.validator;
                 row.done = 0;
                 progress_counter = 0;
                 part.current = part.start;
+                part_epoch = reset_epoch;
                 new_start = std::uint64_t(part.start);
                 return true;
             };
@@ -4461,6 +6145,17 @@ SegmentResult transfer_segment(App* app, Row row, Segment part,
             download_redirect::TransferOutcome out =
                 download_redirect::fetch_for_segment(req);
             retry_after = out.retry_after;
+            if (out.outcome != download_redirect::CallerOutcome::done &&
+                out.outcome != download_redirect::CallerOutcome::paused) {
+                // Peer progress since this attempt began proves the server is
+                // limiting connections rather than the link expiring. Other
+                // workers only: this attempt's own writes are excluded.
+                bool peer_progress = peer_epoch &&
+                    http_parity::peer_advanced(peer_epoch_before,
+                                               peer_epoch->load(), own_written);
+                FailureInfo info = classify_transfer_failure(out, peer_progress);
+                if (!info.empty()) attempt_failure = std::move(info);
+            }
             if (out.was_reset_aborted) {
                 attempt_reset_aborted = true;
                 return AttemptOutcome::retry;
@@ -4474,12 +6169,41 @@ SegmentResult transfer_segment(App* app, Row row, Segment part,
                     return AttemptOutcome::retry;
                 case download_redirect::CallerOutcome::error:
                 default:
+                    // Python's _download_segment retries a 403/410 refusal
+                    // classified "busy" (backoff, MAX_ATTEMPTS). The fetch
+                    // layer cannot see peer progress, so it reports error;
+                    // recover the retry here. Without peer progress the code
+                    // stays NEEDS_REFRESH and remains fatal for refresh.
+                    if (attempt_failure.code == L"SERVER_BUSY" &&
+                        ++busy_attempts <= 12)
+                        return AttemptOutcome::retry;
                     return AttemptOutcome::fatal;
             }
         }();
 
-        if (outcome == AttemptOutcome::done) return SegmentResult::done;
-        if (outcome == AttemptOutcome::fatal) return SegmentResult::error;
+        if (plan) {
+            std::lock_guard<std::mutex> lock(plan->mutex);
+            const Handoff state = plan->slots[slot].handoff;
+            if (state == Handoff::acked || state == Handoff::done ||
+                state == Handoff::failed)
+                return SegmentResult::done;
+        }
+        if (outcome == AttemptOutcome::done) {
+            if (plan) {
+                std::lock_guard<std::mutex> lock(plan->mutex);
+                if (plan->epoch == part_epoch) {
+                    DynamicSlot& state = plan->slots[slot];
+                    state.seg.current = part.current;
+                    if (state.seg.current > state.seg.end)
+                        state.complete = true;
+                }
+            }
+            return SegmentResult::done;
+        }
+        if (outcome == AttemptOutcome::fatal) {
+            if (failure) *failure = attempt_failure;
+            return SegmentResult::error;
+        }
         if (outcome == AttemptOutcome::paused || stop) {
             return SegmentResult::paused;
         }
@@ -4500,10 +6224,13 @@ SegmentResult transfer_segment(App* app, Row row, Segment part,
         // raw Retry-After, consumed by retry_delay below exactly as before.
         bool any_progress = part.current > attempt_start ||
                             progress_counter.load() > progress_before;
+        if (part.current > attempt_start) busy_attempts = 0;
         if (part.current > attempt_start || any_progress)
             attempts_without_progress = 0;
-        else if (++attempts_without_progress >= 12)
+        else if (++attempts_without_progress >= 12) {
+            if (failure) *failure = attempt_failure;
             return SegmentResult::error;
+        }
         double unit = double((GetTickCount64() ^
                               (ULONGLONG(part.index + 1) * 2654435761ULL)) % 1000) / 1000.0;
         std::chrono::sys_seconds now =
@@ -4521,31 +6248,114 @@ SegmentResult transfer_segment(App* app, Row row, Segment part,
             Sleep(50);
     }
     if (stop) return SegmentResult::paused;
+    if (failure) *failure = attempt_failure;
     return SegmentResult::error;
+}
+
+// S8 64-bit disk guard (GetDiskFreeSpaceExW): remaining bytes plus 5%
+// headroom, checked on the destination volume AND on the temp volume when
+// they differ. A failed query never blocks a download; an insufficient
+// volume reports DISK BEFORE any partial is opened or truncated.
+bool s8_same_volume(const std::wstring& a, const std::wstring& b) {
+    if (a.size() >= 3 && b.size() >= 3 && a[1] == L':' && b[1] == L':')
+        return towlower(a[0]) == towlower(b[0]);
+    return _wcsicmp(a.c_str(), b.c_str()) == 0;
+}
+bool s8_disk_space_for(App* app, const Row& row,
+                       unsigned long long remaining) {
+    const std::wstring dest =
+        row.path.substr(0, row.path.find_last_of(L'\\'));
+    const std::wstring temp = app->temp_dir;
+    const bool same = temp.empty() || s8_same_volume(dest, temp);
+    ULARGE_INTEGER free_dest{}, free_temp{};
+    const bool dest_known = GetDiskFreeSpaceExW(
+        dest.empty() ? L"." : dest.c_str(), &free_dest, nullptr,
+        nullptr) != FALSE;
+    const bool temp_known = same || GetDiskFreeSpaceExW(
+        temp.c_str(), &free_temp, nullptr, nullptr) != FALSE;
+    return queue_persistence::disk_guard_ok(
+        dest_known ? free_dest.QuadPart : ~0ULL,
+        same ? (dest_known ? free_dest.QuadPart : ~0ULL)
+             : (temp_known ? free_temp.QuadPart : ~0ULL),
+        remaining, same);
+}
+unsigned long long s8_existing_file_size(const std::wstring& path) {
+    WIN32_FILE_ATTRIBUTE_DATA data{};
+    if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &data))
+        return 0;
+    return (static_cast<unsigned long long>(data.nFileSizeHigh) << 32) |
+           data.nFileSizeLow;
+}
+// S8 ignore_last_modified: a changed Last-Modified date alone is not a
+// representation change (Python downloader.py:534-537); ETag and size
+// checks remain. Native stores one selected validator, so date-shaped
+// values are recognised by shape.
+bool s8_validator_represents_change(const std::wstring& saved,
+                                    const std::wstring& fresh,
+                                    bool ignore_last_modified) {
+    if (saved == fresh) return false;
+    if (saved.empty() || fresh.empty()) return true;
+    if (ignore_last_modified &&
+        sync_parity::looks_like_http_date(utf8(saved)) &&
+        sync_parity::looks_like_http_date(utf8(fresh)))
+        return false;
+    return true;
+}
+
+// S8: persist the raw Last-Modified header (the server date is applied only
+// when the setting is enabled). An ETag-selected probe still passes it, so
+// the date is not hidden by ETag precedence.
+void s8_remember_last_modified(Store& db, long long id,
+                               const std::wstring& last_modified) {
+    if (!last_modified.empty()) db.set_last_modified(id, last_modified);
+}
+
+// S8 destructive-path resolution. A stored identity is provably owned. With
+// no identity, the legacy computed path may be shared by another job with
+// the same filename (temp_dir drops folders), so it is usable only while no
+// other row has claimed it. Empty means ownership cannot be proven.
+std::wstring s8_operable_partial(App* app, Store& db, const Row& row) {
+    if (!row.partial_path.empty()) return row.partial_path;
+    const std::wstring legacy = app->legacy_partial_path(row);
+    if (!app->temp_dir.empty() && db.partial_path_taken(row.id, legacy))
+        return L"";
+    return legacy;
 }
 
 bool try_segmented(App* app, Row row, Store& db, std::atomic<bool>& stop) {
     auto parts = db.segments(row.id);
     std::wstring partial = app->partial_path(row);
+    // Terminal failures carry a bounded machine code + display reason, never
+    // an exception string or request detail.
+    auto fail = [&](long long done, long long size, const wchar_t* code,
+                    const wchar_t* reason) {
+        db.fail(row.id, done, size, reason, code);
+        return true;
+    };
     if (parts.empty()) {
         // A previous single-stream job retains its original resume semantics.
         if (GetFileAttributesW(partial.c_str()) != INVALID_FILE_ATTRIBUTES) return false;
         long long total = 0;
         std::wstring validator;
-        if (!probe_segment_source(app, row, total, validator)) return false;
+        std::wstring last_modified;
+        if (!probe_segment_source(app, row, total, validator, nullptr, nullptr,
+                                  &last_modified))
+            return false;
+        s8_remember_last_modified(db, row.id, last_modified);
         if (total < 512 * 1024 || total > 100LL * 1024 * 1024 * 1024 ||
             validator.empty()) return false;
         ULARGE_INTEGER free{};
         std::wstring folder = row.path.substr(0, row.path.find_last_of(L'\\'));
         if (!GetDiskFreeSpaceExW(folder.c_str(), &free, nullptr, nullptr) ||
-            free.QuadPart < ULONGLONG(total)) {
-            db.update(row.id, "error", 0, total);
-            return true;
-        }
+            free.QuadPart < ULONGLONG(total))
+            return fail(0, total, L"DISK", L"not enough free disk space");
         long long allowed = std::min<long long>(host_thread_limit(db, row.url),
                                                 total / (256 * 1024));
         int count = int(std::min<long long>(std::clamp(row.threads, 1, 32), allowed));
         if (count < 2) return false;
+        if (!s8_disk_space_for(app, row,
+                               static_cast<unsigned long long>(total)))
+            return fail(0, total, L"DISK", L"not enough free disk space");
         FileHandle target;
         target.h = CreateFileW(partial.c_str(), GENERIC_READ | GENERIC_WRITE,
                                FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
@@ -4554,14 +6364,10 @@ bool try_segmented(App* app, Row row, Store& db, std::atomic<bool>& stop) {
         LARGE_INTEGER length{};
         length.QuadPart = total;
         if (!SetFilePointerEx(target.h, length, nullptr, FILE_BEGIN) ||
-            !SetEndOfFile(target.h) || !FlushFileBuffers(target.h)) {
-            db.update(row.id, "error", 0, total);
-            return true;
-        }
-        if (!db.create_segments(row.id, total, count, validator)) {
-            db.update(row.id, "error", 0, total);
-            return true;
-        }
+            !SetEndOfFile(target.h) || !FlushFileBuffers(target.h))
+            return fail(0, total, L"IO", L"could not prepare the partial file");
+        if (!db.create_segments(row.id, total, count, validator))
+            return fail(0, total, L"IO", L"could not save segment checkpoints");
         row.size = total;
         row.validator = validator;
         row.done = 0;
@@ -4571,29 +6377,37 @@ bool try_segmented(App* app, Row row, Store& db, std::atomic<bool>& stop) {
         // publishing the file; no worker would otherwise make a request.
         long long total = 0;
         std::wstring validator;
-        if (!probe_segment_source(app, row, total, validator) ||
-            total != row.size || validator != row.validator) {
-            db.update(row.id, "error", row.done, row.size);
-            return true;
-        }
+        std::wstring last_modified;
+        const bool probed = probe_segment_source(app, row, total, validator,
+                                                 nullptr, nullptr,
+                                                 &last_modified);
+        if (probed) s8_remember_last_modified(db, row.id, last_modified);
+        if (!probed || total != row.size ||
+            s8_validator_represents_change(row.validator, validator,
+                                           app->ignore_last_modified))
+            return fail(row.done, row.size, L"INTEGRITY",
+                        L"the source changed since the partial download");
     }
-    if (!segment_layout(parts, row.size) || row.validator.empty()) {
-        db.update(row.id, "error", row.done, row.size);
-        return true;
+    if (!segment_layout(parts, row.size) || row.validator.empty())
+        return fail(row.done, row.size, L"INTEGRITY",
+                    L"segment layout does not match the saved size");
+    {
+        const unsigned long long have = s8_existing_file_size(partial);
+        const unsigned long long expected = row.size > 0
+            ? static_cast<unsigned long long>(row.size) : 0;
+        if (expected > have && !s8_disk_space_for(app, row, expected - have))
+            return fail(row.done, row.size, L"DISK",
+                        L"not enough free disk space");
     }
     FileHandle check;
     check.h = CreateFileW(partial.c_str(), GENERIC_READ | GENERIC_WRITE,
                           FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
                           OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (check.h == INVALID_HANDLE_VALUE) {
-        db.update(row.id, "error", row.done, row.size);
-        return true;
-    }
+    if (check.h == INVALID_HANDLE_VALUE)
+        return fail(row.done, row.size, L"IO", L"could not open the partial file");
     LARGE_INTEGER length{};
-    if (!GetFileSizeEx(check.h, &length)) {
-        db.update(row.id, "error", row.done, row.size);
-        return true;
-    }
+    if (!GetFileSizeEx(check.h, &length))
+        return fail(row.done, row.size, L"IO", L"could not read the partial file size");
     if (length.QuadPart != row.size) {
         LARGE_INTEGER zero{}, full{};
         full.QuadPart = row.size;
@@ -4601,10 +6415,9 @@ bool try_segmented(App* app, Row row, Store& db, std::atomic<bool>& stop) {
             !SetFilePointerEx(check.h, zero, nullptr, FILE_BEGIN) ||
             !SetEndOfFile(check.h) ||
             !SetFilePointerEx(check.h, full, nullptr, FILE_BEGIN) ||
-            !SetEndOfFile(check.h) || !FlushFileBuffers(check.h)) {
-            db.update(row.id, "error", db.find(row.id).done, row.size);
-            return true;
-        }
+            !SetEndOfFile(check.h) || !FlushFileBuffers(check.h))
+            return fail(db.find(row.id).done, row.size, L"IO",
+                        L"could not reset the partial file");
         parts = db.segments(row.id);
         row.done = 0;
     }
@@ -4614,28 +6427,218 @@ bool try_segmented(App* app, Row row, Store& db, std::atomic<bool>& stop) {
     check.h = INVALID_HANDLE_VALUE;
     std::atomic<bool> abort{false};
     std::atomic<long long> progress_counter{row.done};
+    // Monotonic peer-progress epoch for this segmented attempt: every worker
+    // adds its committed bytes, so a 403 can tell another segment's progress
+    // from its own. Never reset (reset_ex only resets progress_counter).
+    std::atomic<unsigned long long> peer_epoch{0};
     // One barrier for the whole segmented attempt: declared BEFORE workers
     // spawn and passed into every transfer_segment; its lifetime spans all
     // worker joins below, so a restart_zero reset quiesces peers safely.
     download_redirect::ResetBarrier barrier;
-    std::vector<std::thread> workers;
-    std::vector<SegmentResult> results(parts.size(), SegmentResult::done);
+    // S7: one plan owns the in-memory segment table for this attempt. Every
+    // handoff and in-memory mutation runs under plan.mutex; persisted changes
+    // go through Store::split_segment's single transaction. The worker count
+    // is fixed up front (configured threads bounded by the per-host cap), so a
+    // helper is always an existing idle worker, never a new thread.
+    DynamicPlan plan;
+    for (const Segment& part : parts) {
+        DynamicSlot state;
+        state.seg = part;
+        state.live = part.current;
+        state.complete = part.current > part.end;
+        plan.slots.push_back(state);
+    }
+    const int allowed = int(std::min<long long>(
+        host_thread_limit(db, row.url),
+        std::max<long long>(1, row.size / (256 * 1024))));
+    const int desired = std::max(
+        1, std::min(std::clamp(row.threads, 1, 32), allowed));
+    // Every worker failure is kept (bounded by the segment count); the
+    // terminal persisted result is chosen after the join, not first-writer.
+    std::vector<FailureInfo> failures;
+    std::mutex failure_mutex;
     db.update(row.id, "downloading", row.done, row.size);
+    std::vector<std::thread> workers;
     try {
-        for (size_t i = 0; i < parts.size(); ++i) {
-            if (parts[i].current > parts[i].end) continue;
-            workers.emplace_back([&, i] {
-                results[i] = transfer_segment(app, row, parts[i], abort, stop, progress_counter, &barrier);
-                if (results[i] == SegmentResult::error) abort = true;
-            });
-        }
+        for (int w = 0; w < desired; ++w) workers.emplace_back([&, w] {
+            for (;;) {
+                int work = -1;
+                Segment part;
+                {
+                    std::unique_lock<std::mutex> lock(plan.mutex);
+                    for (;;) {
+                        if (abort || stop || plan.abort) return;
+                        bool pending = false;
+                        int free_slot = -1;
+                        for (size_t i = 0; i < plan.slots.size(); ++i) {
+                            const DynamicSlot& state = plan.slots[i];
+                            if (state.complete) continue;
+                            pending = true;
+                            if (state.owner < 0 &&
+                                state.handoff == Handoff::none) {
+                                free_slot = int(i);
+                                break;
+                            }
+                        }
+                        if (!pending) return;
+                        if (free_slot >= 0) {
+                            plan.slots[free_slot].owner = w;
+                            plan.slots[free_slot].fetch_closed = false;
+                            work = free_slot;
+                            break;
+                        }
+                        // No unowned row: help the largest remaining span by
+                        // stealing its tail at the donor's committed cursor.
+                        int donor = -1;
+                        long long best = 0;
+                        if (plan.slots.size() < kMaxSegments)
+                            for (size_t i = 0; i < plan.slots.size(); ++i) {
+                                DynamicSlot& state = plan.slots[i];
+                                if (state.complete || state.owner == w ||
+                                    state.handoff != Handoff::none) continue;
+                                const long long from =
+                                    std::max(state.seg.current, state.live);
+                                // Only split a donor that has a non-empty
+                                // prefix and has moved since its last failed
+                                // handoff; otherwise the pause could repeat at
+                                // the same cursor forever without progress.
+                                if (from <= state.seg.start ||
+                                    from <= state.no_steal_through)
+                                    continue;
+                                const long long remaining =
+                                    state.seg.end - from + 1;
+                                if (remaining >= kMinSplitBytes &&
+                                    remaining > best) {
+                                    best = remaining;
+                                    donor = int(i);
+                                }
+                            }
+                        if (donor < 0) {
+                            plan.cv.wait(lock);
+                            continue;
+                        }
+                        const int donor_index = plan.slots[donor].seg.index;
+                        const long long old_end = plan.slots[donor].seg.end;
+                        const long long seek_from = std::max(
+                            plan.slots[donor].seg.current, plan.slots[donor].live);
+                        const unsigned long long request_epoch = plan.epoch;
+                        plan.slots[donor].handoff_epoch = request_epoch;
+                        plan.slots[donor].handoff = Handoff::requested;
+                        plan.cv.notify_all();
+                        plan.cv.wait_for(lock, std::chrono::seconds(30), [&] {
+                            return plan.slots[donor].handoff !=
+                                       Handoff::requested ||
+                                   abort || stop || plan.abort;
+                        });
+                        // A reset between request and ack invalidates both the
+                        // donor's cursor and this handoff.
+                        if (plan.slots[donor].handoff != Handoff::acked ||
+                            plan.epoch != request_epoch) {
+                            if (plan.slots[donor].handoff ==
+                                Handoff::requested)
+                                plan.slots[donor].handoff = Handoff::failed;
+                            plan.slots[donor].no_steal_through = std::max(
+                                plan.slots[donor].no_steal_through, seek_from);
+                            continue;
+                        }
+                        const long long cursor = plan.slots[donor].ack;
+                        int new_index = -1;
+                        // The CAS transaction and the in-memory table update
+                        // are one critical section: a reset either precedes
+                        // (epoch check above aborts) or follows the split.
+                        const bool split = db.split_segment(
+                            row.id, donor_index, old_end, cursor, new_index);
+                        if (!split) {
+                            plan.slots[donor].no_steal_through = std::max(
+                                plan.slots[donor].no_steal_through, seek_from);
+                            plan.slots[donor].handoff = Handoff::failed;
+                            plan.slots[donor].owner = -1;
+                            plan.cv.notify_all();
+                            continue;
+                        }
+                        plan.slots[donor].seg.end = cursor - 1;
+                        plan.slots[donor].seg.current = cursor;
+                        plan.slots[donor].complete = true;
+                        plan.slots[donor].owner = -1;
+                        plan.slots[donor].handoff = Handoff::done;
+                        DynamicSlot tail;
+                        tail.seg = Segment{new_index, cursor, old_end, cursor};
+                        tail.live = cursor;
+                        tail.owner = w;
+                        plan.slots.push_back(tail);
+                        work = int(plan.slots.size()) - 1;
+                        // Let the donor's connection finish winding down
+                        // before the helper dials the same range: per-host
+                        // connection accounting stays exact.
+                        plan.cv.wait_for(lock, std::chrono::seconds(5), [&] {
+                            return plan.slots[donor].fetch_closed ||
+                                   abort || stop || plan.abort;
+                        });
+                        plan.cv.notify_all();
+                        break;
+                    }
+                    part = plan.slots[work].seg;
+                    plan.slots[work].live = part.current;
+                }
+                FailureInfo mine;
+                const SegmentResult result = transfer_segment(
+                    app, row, part, abort, stop, progress_counter, &barrier,
+                    &mine, &peer_epoch, &plan, work);
+                {
+                    std::unique_lock<std::mutex> lock(plan.mutex);
+                    if (plan.slots[work].handoff == Handoff::acked)
+                        plan.cv.wait(lock, [&] {
+                            return plan.slots[work].handoff != Handoff::acked ||
+                                   abort || stop || plan.abort;
+                        });
+                    DynamicSlot& state = plan.slots[work];
+                    const bool handoff_failed =
+                        state.handoff == Handoff::failed;
+                    state.handoff = Handoff::none;
+                    // Completion is only trusted when the committed table
+                    // already proves it (a reset may have invalidated the
+                    // attempt that reported done).
+                    if (result == SegmentResult::done && !handoff_failed &&
+                        state.seg.current > state.seg.end)
+                        state.complete = true;
+                    state.owner = -1;
+                    state.fetch_closed = true;
+                    plan.cv.notify_all();
+                }
+                if (result == SegmentResult::error) {
+                    abort = true; // stop peers; their outcomes are recorded too
+                    plan.abort = true;
+                    {
+                        std::lock_guard<std::mutex> lock(failure_mutex);
+                        failures.push_back(std::move(mine));
+                    }
+                    plan.cv.notify_all();
+                    return;
+                }
+                if (result == SegmentResult::paused) return;
+            }
+        });
     } catch (...) {
         abort = true;
+        plan.abort = true;
+        plan.cv.notify_all();
     }
     for (auto& worker : workers) worker.join();
+    // Aggregate: a refreshable link error from any segment wins over a
+    // concurrent disk/HTTP/generic failure (same priority order as
+    // http_parity::failure_priority). Ties keep the first recorded failure.
+    FailureInfo failure;
+    for (const FailureInfo& candidate : failures) {
+        if (http_parity::failure_priority(std::wstring_view(candidate.code)) >
+            http_parity::failure_priority(std::wstring_view(failure.code)))
+            failure = candidate;
+    }
     if (stop || abort) {
-        db.update(row.id, stop ? "paused" : "error",
-                  db.find(row.id).done, row.size);
+        long long done = db.find(row.id).done;
+        if (stop) db.update(row.id, "paused", done, row.size);
+        else if (failure.empty())
+            db.fail(row.id, done, row.size, L"download failed", L"ERROR");
+        else db.fail(row.id, done, row.size, failure.reason, failure.code);
         PostMessageW(app->window, WM_UPDATED, 0, 0);
         return true;
     }
@@ -4644,19 +6647,19 @@ bool try_segmented(App* app, Row row, Store& db, std::atomic<bool>& stop) {
         !std::all_of(parts.begin(), parts.end(), [](const Segment& part) {
             return part.current == part.end + 1;
         }) ||
-        db.find(row.id).done != row.size) {
-        db.update(row.id, "error", db.find(row.id).done, row.size);
-        return true;
-    }
-    if (!MoveFileExW(partial.c_str(), row.path.c_str(), 0)) {
-        db.update(row.id, "error", row.size, row.size);
-        return true;
-    }
+        db.find(row.id).done != row.size)
+        return fail(db.find(row.id).done, row.size, L"INTEGRITY",
+                    L"the downloaded size does not match the expected size");
+    std::wstring publish_detail;
+    if (!publish_completed_partial(partial, row.path, publish_detail))
+        return fail(row.size, row.size, L"IO", publish_detail.c_str());
     std::wstring routed = route_output(app, db, row.id,
         row.path.substr(0, row.path.find_last_of(L'\\')), row.filename);
     if (routed != row.path && MoveFileExW(row.path.c_str(), routed.c_str(), 0))
         db.update_path(row.id, routed);
     stamp_finalize_checksum(db, row.id, db.find(row.id).path);
+    s8_apply_server_file_date(db, row.id, db.find(row.id).path,
+                              app->use_server_date);
     db.update(row.id, "completed", row.size, row.size);
     PostMessageW(app->window, WM_UPDATED, 0, 0);
     return true;
@@ -4709,7 +6712,8 @@ bool fetch_bytes_app(App* app, const Row& row, const std::wstring& url,
         if (stop) return false;
         download_pinned_hop::Request req;
         req.url = current;
-        req.trusted_manual = row.origin == L"manual";
+        req.trusted_manual = row.origin == L"manual" ||
+                             allow_private_validation_skip();
         req.user_agent = app->user_agent;
         req.configure_session = [&](HINTERNET session) {
             return apply_proxy(session, app);
@@ -5199,6 +7203,7 @@ std::string run_media_job(App* app, const Row& row, Store& db,
                 }
                 if (!decrypt_aes128(data, item_key, item.iv.data())) return false;
             }
+            if (!s8_disk_space_for(app, row, data.size())) return false;
             HANDLE out = CreateFileW(seg_path(index).c_str(), GENERIC_WRITE, 0,
                 nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
             if (out == INVALID_HANDLE_VALUE) return false;
@@ -5225,7 +7230,12 @@ std::string run_media_job(App* app, const Row& row, Store& db,
         if (!run_batch(all_fetches)) {
             done_out = fetched_live;
             total_out = 0;
-            db.update(row.id, stop ? "paused" : "error", done_out, total_out);
+            // Publish the terminal state with bounded detail: the caller's
+            // later classification update must never be the only reason an
+            // error row has.
+            if (stop) db.update(row.id, "paused", done_out, total_out);
+            else db.fail(row.id, done_out, total_out,
+                         L"media download failed", L"ERROR");
             return stop ? "paused" : "error";
         }
         done_out = fetched_live;
@@ -5264,7 +7274,9 @@ std::string run_media_job(App* app, const Row& row, Store& db,
             }
             if (!run_batch(new_items)) {
                 done_out = fetched_live;
-                db.update(row.id, stop ? "paused" : "error", done_out, 0);
+                if (stop) db.update(row.id, "paused", done_out, 0);
+                else db.fail(row.id, done_out, 0,
+                             L"media download failed", L"ERROR");
                 return stop ? "paused" : "error";
             }
             all_fetches.insert(all_fetches.end(), new_items.begin(), new_items.end());
@@ -5328,6 +7340,10 @@ std::string run_media_job(App* app, const Row& row, Store& db,
                         return;
                     }
                 }
+                if (!s8_disk_space_for(app, row, data.size())) {
+                    failed = true;
+                    return;
+                }
                 HANDLE out = CreateFileW(target.c_str(), GENERIC_WRITE, 0, nullptr,
                     CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
                 if (out == INVALID_HANDLE_VALUE) { failed = true; return; }
@@ -5348,8 +7364,12 @@ std::string run_media_job(App* app, const Row& row, Store& db,
     }
     done_out = live_mode ? fetched_live : fetched.load();
     total_out = done_out;
-    db.update(row.id, stop ? "paused" : failed.load() ? "error" : "downloading",
-              done_out, total_out);
+    if (stop)
+        db.update(row.id, "paused", done_out, total_out);
+    else if (failed.load())
+        db.fail(row.id, done_out, total_out, L"media download failed", L"ERROR");
+    else
+        db.update(row.id, "downloading", done_out, total_out);
     if (stop) return "paused";
     if (failed.load()) return "error";
     if (done_out == 0 && !plan.segments.empty()) return "error";
@@ -5370,6 +7390,19 @@ std::string run_media_job(App* app, const Row& row, Store& db,
          i < 1000; ++i)
         output = dest_folder + L"\\" + stem + L" (" + std::to_wstring(i) + L")" +
                  (fmp4 ? L".mp4" : L".ts");
+    // S8: the merge rewrites every fetched byte into the destination; check
+    // both volumes before creating anything, keeping the segments on DISK
+    // failure (the old file is never touched).
+    {
+        unsigned long long assembly_bytes = 0;
+        for (size_t i = 0; i < all_fetches.size(); ++i)
+            assembly_bytes += s8_existing_file_size(seg_path(i));
+        if (!s8_disk_space_for(app, row, assembly_bytes)) {
+            db.fail(row.id, done_out, total_out,
+                    L"not enough free disk space", L"DISK");
+            return "error";
+        }
+    }
     HANDLE merged = CreateFileW(output.c_str(), GENERIC_WRITE, 0, nullptr,
         CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (merged == INVALID_HANDLE_VALUE) return "error";
@@ -5485,11 +7518,15 @@ std::string run_media_job(App* app, const Row& row, Store& db,
     }
     db.update_path(row.id, output);
     stamp_finalize_checksum(db, row.id, output);
+    s8_apply_server_file_date(db, row.id, output, app->use_server_date);
     // Remove the segment workdir.
     for (size_t i = 0; i < all_fetches.size(); ++i) DeleteFileW(seg_path(i).c_str());
     RemoveDirectoryW(workdir.c_str());
     return stop ? "paused" : "completed";
 }
+
+void prepare_transfer_metadata(App* app, Row& row, Store& db,
+                               std::atomic<bool>& stop);
 
 void run_download_once(App* app, long long id, std::atomic<bool>& stop) {
     Store db(app->native_path);
@@ -5502,28 +7539,61 @@ void run_download_once(App* app, long long id, std::atomic<bool>& stop) {
             long long done = row.done, total = row.size;
             std::string outcome = run_media_job(app, row, db, stop, done, total);
             if (stop && outcome != "completed") outcome = "paused";
-            db.update(id, outcome.c_str(), done, total);
+            if (outcome == "error")
+                db.fail(id, done, total, L"media download failed", L"ERROR");
+            else
+                db.update(id, outcome.c_str(), done, total);
             return;
         }
     }
+    // S8: the durable work-file identity is persisted before any transfer
+    // can open or truncate a partial.
+    if (!app->ensure_partial_path(row, db)) {
+        db.fail(id, row.done, row.size,
+                L"could not prepare the partial file", L"IO");
+        return;
+    }
+    // Python DownloadTask.prepare(): resolve the server name and a known
+    // total before any transfer opens or truncates a file.
+    prepare_transfer_metadata(app, row, db, stop);
     if (try_segmented(app, row, db, stop)) return;
     long long done = row.done, total = row.size;
     bool resume = false;
     std::string outcome = "error";
+    // Terminal failure detail for the finish path (sanitized by Store::fail).
+    FailureInfo failure;
     std::wstring partial = app->partial_path(row);
     FileHandle file;
+    {
+        const unsigned long long have = s8_existing_file_size(partial);
+        const unsigned long long expected = total > 0
+            ? static_cast<unsigned long long>(total) : 0;
+        if (expected > have && !s8_disk_space_for(app, row, expected - have)) {
+            failure = {L"DISK", L"not enough free disk space"};
+            goto finish;
+        }
+    }
     file.h = CreateFileW(partial.c_str(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ,
                          nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (file.h == INVALID_HANDLE_VALUE) goto finish;
+    if (file.h == INVALID_HANDLE_VALUE) {
+        failure = {L"IO", L"could not open the partial file"};
+        goto finish;
+    }
     {
         LARGE_INTEGER length{};
-        if (!GetFileSizeEx(file.h, &length)) goto finish;
+        if (!GetFileSizeEx(file.h, &length)) {
+            failure = {L"IO", L"could not read the partial file size"};
+            goto finish;
+        }
         // File length is not a checkpoint. Unflushed tails, orphaned files
         // and partials without a saved total must never become a prefix.
         resume = done > 0 && done < total && length.QuadPart == done &&
                  http_parity::saved_validator(std::wstring_view(row.validator));
     }
-    if (!db.update(id, "downloading", done, total)) goto finish;
+    if (!db.update(id, "downloading", done, total)) {
+        failure = {L"IO", L"could not save the download state"};
+        goto finish;
+    }
     {
         download_redirect::ResetBarrier barrier;
         download_redirect::SingleStreamTransferRequest req{};
@@ -5533,6 +7603,7 @@ void run_download_once(App* app, long long id, std::atomic<bool>& stop) {
             req.known_total = std::uint64_t(total);
             req.has_saved_bytes = true;
             req.saved_validator = row.validator;
+            req.ignore_last_modified = app->ignore_last_modified;
         }
         req.headers = headers_with_site_login(
             app, row.url, parse_replay_headers(row.headers));
@@ -5561,7 +7632,18 @@ void run_download_once(App* app, long long id, std::atomic<bool>& stop) {
         };
         // Wait for an accepted 200 before discarding an old prefix. A
         // refused route, failed TLS handshake or redirect cannot erase it.
+        bool disk_full = false;
         cb.begin_full = [&](std::uint64_t length, const std::wstring& validator) {
+            // S8: a representation switch truncates the old partial and
+            // rewrites the FULL new length; check that requirement before
+            // any truncate and keep the old bytes on failure.
+            if (!s8_disk_space_for(app, row, length)) {
+                disk_full = true;
+                return false;
+            }
+            if (!validator.empty() &&
+                sync_parity::looks_like_http_date(utf8(validator)))
+                db.set_last_modified(id, validator);
             LARGE_INTEGER zero{};
             if (stop || length > INT64_MAX ||
                 !SetFilePointerEx(file.h, zero, nullptr, FILE_BEGIN) ||
@@ -5611,22 +7693,47 @@ void run_download_once(App* app, long long id, std::atomic<bool>& stop) {
         };
         download_redirect::TransferOutcome out =
             download_redirect::fetch_for_single_stream(req);
+        if (disk_full) {
+            failure = {L"DISK", L"not enough free disk space"};
+            goto finish;
+        }
         if (out.outcome == download_redirect::CallerOutcome::done) {
             done = static_cast<long long>(out.fetch.sink_offset);
             if (out.fetch.total) total = static_cast<long long>(out.fetch.total);
-            if ((total && done != total) || !FlushFileBuffers(file.h)) goto finish;
+            if (total && done != total) {
+                failure = {L"INTEGRITY",
+                           L"the downloaded size does not match the expected size"};
+                goto finish;
+            }
+            if (!FlushFileBuffers(file.h)) {
+                failure = {L"IO", L"could not flush downloaded data to disk"};
+                goto finish;
+            }
             // Close the file before renaming; never overwrite an unrelated download.
             CloseHandle(file.h);
             file.h = INVALID_HANDLE_VALUE;
-            if (!MoveFileExW(partial.c_str(), row.path.c_str(), 0)) goto finish;
+            {
+                std::wstring publish_detail;
+                if (!publish_completed_partial(partial, row.path,
+                                               publish_detail)) {
+                    failure = {L"IO", publish_detail};
+                    goto finish;
+                }
+            }
             std::wstring routed = route_output(app, db, id,
                 row.path.substr(0, row.path.find_last_of(L'\\')), row.filename, done);
             if (routed != row.path && MoveFileExW(row.path.c_str(), routed.c_str(), 0))
                 db.update_path(id, routed);
             stamp_finalize_checksum(db, id, db.find(id).path);
+            s8_apply_server_file_date(db, id, db.find(id).path,
+                                      app->use_server_date);
             outcome = "completed";
         } else if (out.outcome == download_redirect::CallerOutcome::paused) {
             outcome = "paused";
+        } else {
+            // No concurrent peers for a single stream: 403/410 stays
+            // NEEDS_REFRESH, and 401/407 AUTH_REQUIRED, for link recovery.
+            failure = classify_transfer_failure(out, false);
         }
     }
 finish:
@@ -5636,9 +7743,15 @@ finish:
         done = committed.done;
         total = committed.size;
         outcome = "error";
+        failure = {L"IO", L"could not flush downloaded data to disk"};
     }
     if (stop && outcome != "completed") outcome = "paused";
-    db.update(id, outcome.c_str(), done, total);
+    if (outcome == "error")
+        db.fail(id, done, total,
+                failure.reason.empty() ? L"download failed" : failure.reason,
+                failure.code.empty() ? L"ERROR" : failure.code);
+    else
+        db.update(id, outcome.c_str(), done, total);
 }
 
 // Signed-link refresh, mirroring core/linkrefresh.py + the Python task's
@@ -5662,7 +7775,11 @@ std::wstring header_value(const std::wstring& headers, const wchar_t* name) {
 }
 
 bool refresh_expired_link(App* app, Row& row, Store& db, std::atomic<bool>& stop) {
-    std::wstring source = header_value(row.headers, L"Referer");
+    // The job's captured source page wins; the Referer header is the
+    // fallback for rows that only carry headers (Python refresh_from_source).
+    std::wstring source = row.source_url;
+    if (source.empty() || !valid_url(source))
+        source = header_value(row.headers, L"Referer");
     if (source.empty() || !valid_url(source)) return false;
     std::string page;
     if (!fetch_text_app(app, row, source, page, stop, 4 * 1024 * 1024)) return false;
@@ -5709,18 +7826,53 @@ bool refresh_expired_link(App* app, Row& row, Store& db, std::atomic<bool>& stop
     // A fingerprint is only a candidate selector, not a content validator.
     // Existing single-stream bytes and segment checkpoints can be retained
     // only if the same validator and both known lengths agree.
+    auto saved_live = http_parity::saved_validator(
+        std::wstring_view(row.validator));
+    auto live_validator = http_parity::saved_validator(
+        std::wstring_view(best_validator));
+    // S8 ignore_last_modified: a date-only change is not a representation
+    // change (ETag and size logic unchanged).
+    if (app->ignore_last_modified &&
+        saved_live.kind == http_parity::ValidatorKind::last_modified &&
+        live_validator.kind == http_parity::ValidatorKind::last_modified)
+        live_validator = saved_live;
     bool preserve = row.done > 0 && row.size > 0 && best_total > 0 &&
         http_parity::may_preserve_partial(
             std::uint64_t(row.size), std::uint64_t(best_total),
-            http_parity::saved_validator(std::wstring_view(row.validator)),
-            http_parity::saved_validator(std::wstring_view(best_validator)));
-    if (!preserve) {
-        std::wstring partial = app->partial_path(row);
-        DWORD attributes = GetFileAttributesW(partial.c_str());
-        if (attributes != INVALID_FILE_ATTRIBUTES && !DeleteFileW(partial.c_str()))
-            return false; // Keep old state if the partial cannot be discarded.
+            saved_live, live_validator);
+    // The partial is never deleted before the DB commit: move it aside, and
+    // restore it if replace_refreshed_url fails (same principle as S4 accept).
+    std::wstring partial = s8_operable_partial(app, db, row);
+    std::wstring partial_backup;
+    if (!preserve &&
+        GetFileAttributesW(partial.c_str()) != INVALID_FILE_ATTRIBUTES) {
+        partial_backup = partial + L".refresh-" +
+            std::to_wstring(GetCurrentProcessId()) + L"-" +
+            std::to_wstring(GetTickCount64());
+        if (!MoveFileExW(partial.c_str(), partial_backup.c_str(), 0))
+            return false; // keep old URL/segments and their bytes together
     }
-    if (!db.replace_refreshed_url(row.id, best_url, !preserve)) return false;
+    if (!db.replace_refreshed_url(row.id, best_url, !preserve)) {
+        if (!partial_backup.empty())
+            MoveFileExW(partial_backup.c_str(), partial.c_str(), 0);
+        return false;
+    }
+    // The discarded representation's identity is cleared with its bytes.
+    // If that write fails, restore the backup so the stored path keeps
+    // pointing at real bytes instead of deleting them.
+    if (!partial_backup.empty()) {
+        if (db.set_partial_path(row.id, L""))
+            DeleteFileW(partial_backup.c_str());
+        else
+            MoveFileExW(partial_backup.c_str(), partial.c_str(), 0);
+    } else if (!preserve && !db.set_partial_path(row.id, L"")) {
+        // Nothing existed to back up. Surface the failed identity clear
+        // instead of silently resuming against unknown state.
+        const Row committed = db.find(row.id);
+        db.fail(row.id, committed.done, committed.size,
+                L"could not clear the old partial identity", L"IO");
+        return false;
+    }
     row.url = best_url;
     if (!preserve) {
         row.validator.clear();
@@ -5731,11 +7883,15 @@ bool refresh_expired_link(App* app, Row& row, Store& db, std::atomic<bool>& stop
 
 void run_download(App* app, long long id, std::atomic<bool>& stop) {
     run_download_once(app, id, stop);
-    // Retry once with a fresh source-page link. Preserve partials only when
-    // their validator and known size still match the replacement response.
+    // Retry once with a fresh source-page link, and ONLY for an expired link
+    // or a required sign-in. Disk, fatal HTTP, range, integrity and generic
+    // network errors are not recoverable this way (Python run(): error_code
+    // in ("NEEDS_REFRESH", "AUTH_REQUIRED") and not _refresh_attempted).
+    // run_download is one attempt, so this is at most one refresh per attempt.
     Store db(app->native_path);
     Row row = db.find(id);
     if (row.status == L"error" && !app->shutdown && !stop &&
+        (row.error_code == L"NEEDS_REFRESH" || row.error_code == L"AUTH_REQUIRED") &&
         refresh_expired_link(app, row, db, stop))
         run_download_once(app, id, stop);
 }
@@ -5819,7 +7975,14 @@ void progress_toggle_pause(void* ctx, const std::string& task_id) {
         app->pause_job(id);
     } else {
         Store native(app->native_path);
+        Row before = native.find(id);
         if (native.request_start(id)) {
+            // Starting from an error is an explicit resume (Python
+            // _resumed_for_error): the next failure may offer a refresh.
+            if (before.status == L"error") {
+                app->resumed_for_error.insert(id);
+                app->error_shown.erase(id);
+            }
             Row row = native.find(id);
             bool running = false;
             for (const auto& info : native.queues())
@@ -5903,7 +8066,17 @@ bool schedule_active(const Store::QueueInfo& info, double now) {
     return selected[(weekday + 6) % 7] && minutes < stop_minutes;
 }
 
+// Implemented next to the refresh waiting window; declared here because the
+// queue scheduler must not auto-start a capture the wait is claiming.
+bool refresh_wait_reserves(App* app, long long id, const Row& row);
+// S6 periodic sync checks (defined next to http_fetch_text).
+void process_sync_checks(App* app);
+
 void advance_queue(App* app) {
+    // Python's scheduler loop always ticks, so periodic sync rechecks are
+    // independent of the queue-running gate; at most two run per tick. The
+    // gate below is kept byte-identical for the startup queue invariants.
+    if (!app->shutdown) process_sync_checks(app);
     if (!app->queue_running || app->shutdown) return;
     app->reap();
     Store db(app->native_path);
@@ -5995,10 +8168,25 @@ void advance_queue(App* app) {
                 app->resume_override.erase(id);
                 continue;
             }
+            // A capture from the waiting page stays queued until the refresh
+            // wait claims it (the override is kept for after the wait).
+            if (refresh_wait_reserves(app, id, row)) continue;
             std::wstring name = row.queue.empty() ? L"Default" : row.queue;
-            int limit = app->max_concurrent;
+            const Store::QueueInfo* queue_info = nullptr;
             for (const auto& info : snapshot)
-                if (info.name == name) { limit = info.max_active; break; }
+                if (info.name == name) { queue_info = &info; break; }
+            // Python records the one-job override only for a stopped queue
+            // (request_resume). In a running queue the job must keep its
+            // queue order instead of jumping ahead of older members, so drop
+            // the override and let the normal loop below start it.
+            if (!queue_info ||
+                (queue_info->running && !queue_info->manual_stopped)) {
+                app->resume_override.erase(id);
+                db.clear_resume_override(id);
+                continue;
+            }
+            int limit = queue_info ? queue_info->max_active
+                                   : app->max_concurrent;
             if (app->active.load() < app->max_concurrent &&
                 app->active_in_queue(name) < limit && app->start(id)) {
                 app->resume_override.erase(id);
@@ -6012,6 +8200,7 @@ void advance_queue(App* app) {
         for (long long id : db.queued_ids(&info.name)) {
             if (app->active.load() >= app->max_concurrent) return;
             if (app->active_in_queue(info.name) >= info.max_active) break;
+            if (refresh_wait_reserves(app, id, db.find(id))) continue;
             if (app->start(id)) {
                 app->resume_override.erase(id);
                 db.clear_resume_override(id);
@@ -6021,7 +8210,9 @@ void advance_queue(App* app) {
     // A job whose queue was removed still runs under the default limit.
     for (long long id : db.queued_ids()) {
         if (app->active.load() >= app->max_concurrent) return;
-        std::wstring name = db.find(id).queue;
+        Row queued_row = db.find(id);
+        if (refresh_wait_reserves(app, id, queued_row)) continue;
+        std::wstring name = queued_row.queue;
         bool known = name.empty();
         for (const auto& info : snapshot)
             if (info.name == name) { known = true; break; }
@@ -6203,12 +8394,28 @@ struct LinkPreview {
     bool ok = false;
 };
 
+// Snapshot of the App settings the link probe needs. The probe worker is
+// detached so closing the Add URL dialog never waits on a slow request;
+// copying these strings keeps the worker from touching App afterwards.
+struct LinkProbeSettings {
+    std::wstring user_agent, proxy_url, proxy_bypass;
+};
+LinkProbeSettings link_probe_settings(const App* app) {
+    LinkProbeSettings settings;
+    if (!app) return settings;
+    settings.user_agent = app->user_agent;
+    settings.proxy_url = app->proxy_url;
+    settings.proxy_bypass = app->proxy_bypass;
+    return settings;
+}
+
 // `trusted_manual` is provenance, not a guess: the only current caller is the
 // Add URL dialog, whose URL and source fields are directly user-entered, so it
 // passes true. Any capture-derived caller must leave it false and is then
 // restricted to public destinations. Every redirect hop is re-resolved and
 // re-validated by pinned_hop_fetch.
-LinkPreview inspect_link(const std::wstring& url, App* app,
+LinkPreview inspect_link(const std::wstring& url,
+                         const LinkProbeSettings& settings,
                          const std::wstring& source = L"",
                          bool trusted_manual = false) {
     LinkPreview info;
@@ -6220,15 +8427,28 @@ LinkPreview inspect_link(const std::wstring& url, App* app,
     pinned_hop_fetch::Request req;
     req.url = url;
     req.trusted_manual = trusted_manual;
-    req.user_agent = app->user_agent;
+    req.user_agent = settings.user_agent;
     req.referer = source;
     // Bounded ranged probe: only the first 16 bytes feed signature detection.
     req.headers = {{L"Range", L"bytes=0-15"}};
-    req.configure_session = [&](HINTERNET session) {
-        return apply_proxy(session, app);
+    req.configure_session = [settings](HINTERNET session) {
+        if (settings.proxy_url.empty()) return true;
+        WINHTTP_PROXY_INFO proxy{};
+        proxy.dwAccessType = WINHTTP_ACCESS_TYPE_NAMED_PROXY;
+        proxy.lpszProxy = const_cast<wchar_t*>(settings.proxy_url.c_str());
+        proxy.lpszProxyBypass = const_cast<wchar_t*>(
+            settings.proxy_bypass.empty() ? L"" : settings.proxy_bypass.c_str());
+        return WinHttpSetOption(session, WINHTTP_OPTION_PROXY, &proxy,
+                                sizeof(proxy)) != FALSE;
     };
-    req.proxy_route = [&](HINTERNET session, const std::wstring& target) {
-        return download_route(session, target, app);
+    req.proxy_route = [settings](HINTERNET session, const std::wstring& target) {
+        const auto decision = download_proxy_route::select(
+            session, target, WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+            settings.proxy_url,
+            settings.proxy_url.empty()
+                ? std::wstring_view{}
+                : std::wstring_view(settings.proxy_bypass));
+        return download_proxy_policy::plan(utf8(target), decision);
     };
     // Preserve the previous 4 s connect / 5 s send+receive bounds.
     req.options.timeouts = {4000, 5000, 5000};
@@ -6303,6 +8523,147 @@ LinkPreview inspect_link(const std::wstring& url, App* app,
     return info;
 }
 
+std::wstring filename_of_path(const std::wstring& path) {
+    size_t slash = path.find_last_of(L"\\/");
+    return slash == std::wstring::npos ? path : path.substr(slash + 1);
+}
+std::wstring folder_of_path(const std::wstring& path) {
+    size_t slash = path.find_last_of(L"\\/");
+    return slash == std::wstring::npos ? std::wstring{} : path.substr(0, slash);
+}
+bool same_filename_ci(const std::wstring& left, const std::wstring& right) {
+    if (left.size() != right.size()) return false;
+    for (size_t i = 0; i < left.size(); ++i)
+        if (towlower(left[i]) != towlower(right[i])) return false;
+    return true;
+}
+
+struct PreparationMetadata {
+    bool ok = false;
+    long long total = 0;
+    std::wstring filename;
+    std::wstring last_modified;  // raw Last-Modified for server_file_date
+};
+
+// Preparation probes with the same request identity as the transfer: captured
+// headers plus matching site login are replayed ONLY while the hop stays
+// same-origin with the job URL (pinned_hop_fetch re-sends base headers on
+// every hop, so credentials must never be passed to it). Range is always this
+// probe's own value -- captured Range/If-Range are dropped by
+// droppable_header -- and an https->http downgrade is refused.
+bool probe_preparation_metadata(App* app, const Row& row,
+                                std::atomic<bool>& stop,
+                                PreparationMetadata& out) {
+    const std::wstring original = row.url;
+    ProbeHopResult hop;
+    if (!probe_hop_fetch(
+            original,
+            [app, &row](const std::wstring& current) {
+                return probe_replay_headers(app, current, row.headers);
+            },
+            app->user_agent, app->proxy_url, app->proxy_bypass,
+            row.origin == L"manual", L"bytes=0-15", 16, &stop,
+            [](unsigned code,
+               const std::map<std::string, std::string>& headers) {
+                if (code != 200 && code != 206) return false;
+                auto encoding = headers.find("content-encoding");
+                if (encoding != headers.end() &&
+                    pinned_probe::lower_ascii(pinned_probe::trim_ascii(
+                        encoding->second)) != "identity")
+                    return false;
+                if (code == 206) {
+                    auto range = headers.find("content-range");
+                    if (range == headers.end() ||
+                        !http_parity::parse_content_range(
+                            std::wstring_view(wide(range->second))))
+                        return false;
+                }
+                return true;
+            },
+            hop))
+        return false;
+    auto get = [&](const char* name) {
+        auto it = hop.fields.find(name);
+        return it == hop.fields.end() ? std::wstring{} : wide(it->second);
+    };
+    if (hop.status == 206) {
+        auto range = http_parity::parse_content_range(
+            std::wstring_view(get("content-range")));
+        out.total = range ? static_cast<long long>(range->total) : 0;
+    } else if (auto length = http_parity::parse_content_length(
+                   std::wstring_view(get("content-length")))) {
+        out.total = static_cast<long long>(*length);
+    }
+    link_parity::FilenameInput names;
+    names.content_disposition = utf8(get("content-disposition"));
+    names.final_url = utf8(hop.final_url);
+    names.original_url = utf8(original);
+    names.content_type = utf8(get("content-type"));
+    names.first_bytes.assign(hop.body.begin(), hop.body.end());
+    out.filename = safe_download_name(
+        wide(link_parity::resolve_filename(names)));
+    out.last_modified = get("last-modified");
+    out.ok = true;
+    return true;
+}
+
+// Python DownloadTask.prepare() owns the final name and total, not the Add
+// dialog: a job started before its preview completed still gets the server's
+// Content-Disposition/final-URL/MIME/magic name. Only an untouched row whose
+// stored name is exactly the URL-derived placeholder is eligible -- an
+// explicit name, a saved path, a validator, done bytes, segment checkpoints
+// or an existing partial always win, so preparation cannot orphan resume
+// state. A failed probe changes nothing and leaves the row recoverable.
+void prepare_transfer_metadata(App* app, Row& row, Store& db,
+                               std::atomic<bool>& stop) {
+    if (stop || row.filename.empty()) return;
+    if (row.size > 0 || row.done > 0 || !row.validator.empty()) return;
+    if (!same_filename_ci(row.filename, filename_from_url(row.url))) return;
+    if (!same_filename_ci(filename_of_path(row.path), row.filename)) return;
+    if (!db.segments(row.id).empty()) return;
+    if (GetFileAttributesW(app->partial_path(row).c_str()) !=
+        INVALID_FILE_ATTRIBUTES) return;
+    PreparationMetadata metadata;
+    if (!probe_preparation_metadata(app, row, stop, metadata) || stop) return;
+    if (!metadata.last_modified.empty() &&
+        db.set_last_modified(row.id, metadata.last_modified))
+        row.last_modified = metadata.last_modified;
+    const std::wstring resolved = metadata.filename;
+    const long long known = metadata.total > 0 ? metadata.total : 0;
+    if (!resolved.empty() && !same_filename_ci(resolved, row.filename)) {
+        const std::wstring folder = folder_of_path(row.path);
+        // The partial name is shared across jobs when temp_dir is used; never
+        // adopt a candidate whose partial already exists or belongs to
+        // another job. Numbered auto variants ("name (1)") intentionally are
+        // not recognised as placeholders: keeping a possible user choice is
+        // safer than renaming it.
+        bool partial_taken = false;
+        if (!app->temp_dir.empty()) {
+            const std::wstring candidate = app->temp_dir + L"\\" + resolved +
+                app->work_suffix(row) + L".part";
+            partial_taken =
+                GetFileAttributesW(candidate.c_str()) != INVALID_FILE_ATTRIBUTES;
+            for (const Row& other : db.rows()) {
+                if (partial_taken) break;
+                if (other.id == row.id) continue;
+                partial_taken = same_filename_ci(app->partial_path(other),
+                                                 candidate);
+            }
+        }
+        if (!folder.empty() && !partial_taken) {
+            const std::wstring path = unique_output(db, folder, resolved);
+            if (!path.empty() &&
+                db.set_prepared_identity(row.id, resolved, path, known)) {
+                row.filename = resolved;
+                row.path = path;
+                if (known > 0) row.size = known;
+                return;
+            }
+        }
+    }
+    if (known > 0 && db.set_known_size(row.id, known)) row.size = known;
+}
+
 void add_from_input(App* app, bool save_as) {
     int length = GetWindowTextLengthW(app->input);
     std::wstring url(size_t(length + 1), L'\0');
@@ -6340,9 +8701,17 @@ void add_from_input(App* app, bool save_as) {
                 L"MyDM", MB_ICONWARNING);
             return;
         }
-    } else if (!resolve_manual_add_output(app->window, store, app->folder,
-                                           filename, url, output)) {
-        return;  // duplicate-dialog Cancel, or no free output name
+    } else {
+        std::wstring destination;
+        if (!manual_destination(app, filename, url, 0, destination)) {
+            MessageBoxW(app->window,
+                (L"Could not create the download folder:\n" +
+                 destination).c_str(), L"MyDM", MB_ICONERROR);
+            return;
+        }
+        if (!resolve_manual_add_output(app->window, store, destination,
+                                       filename, url, output))
+            return;  // duplicate-dialog Cancel, or no free output name
     }
     if (output.empty()) return;
     Row row;
@@ -6358,9 +8727,14 @@ void add_from_input(App* app, bool save_as) {
         return;
     }
     SetWindowTextW(app->input, L"");
-    // Fresh jobs are persisted paused; mark this one queued so the scheduler
-    // can start it alongside any other queued work.
-    store.update(id, "queued", 0, 0);
+    // Queue admission instead of a bare queued flag (Python add_url uses
+    // request_resume + start_requested): a stopped queue starts only this
+    // file through its one-job override and keeps its other members paused.
+    if (!store.request_start(id)) store.update(id, "queued", 0, 0);
+    bool queue_is_running = false;
+    for (const auto& info : store.queues())
+        if (info.name == L"Default") queue_is_running = info.running;
+    if (!queue_is_running) app->resume_override.insert(id);
     app->queue_running = true;
     advance_queue(app);
 }
@@ -6370,14 +8744,22 @@ constexpr int ID_LINK_URL = 601, ID_LINK_NAME = 602, ID_LINK_SOURCE = 603,
               ID_LINK_BROWSE = 607, ID_LINK_INFO = 608, ID_LINK_CANCEL = 609,
               ID_LINK_THREADS = 610, ID_LINK_QUEUE = 611, ID_LINK_SPEED = 612;
 constexpr UINT WM_LINK_PROBED = WM_APP + 25;
+// Shared with the detached probe worker: the Add URL dialog may close while a
+// slow request is still in flight, so the worker owns this through a
+// shared_ptr instead of the window's AddLinkState.
+struct AddLinkProbe {
+    std::mutex mutex;
+    LinkPreview result;
+    unsigned long long generation = 0;  // latest launched probe
+    bool abandoned = false;
+};
 struct AddLinkState {
     App* app;
     HWND url = nullptr, name = nullptr, source = nullptr, info = nullptr,
          threads = nullptr, queue = nullptr, speed = nullptr;
     std::wstring auto_name, requested_url, initial_url;
-    std::thread worker;
-    std::mutex mutex;
-    LinkPreview result;
+    std::shared_ptr<AddLinkProbe> probe = std::make_shared<AddLinkProbe>();
+    unsigned long long generation = 0;
     bool working = false;
 };
 std::wstring edit_value(HWND edit) {
@@ -6386,6 +8768,39 @@ std::wstring edit_value(HWND edit) {
     GetWindowTextW(edit, result.data(), count + 1);
     result.resize(count);
     return result;
+}
+// Globally unique so a late probe message can never match a recreated
+// dialog's own generation counter.
+unsigned long long next_probe_generation() {
+    static std::atomic<unsigned long long> next{0};
+    return ++next;
+}
+void reset_link_preview(AddLinkState* state) {
+    // Python resets the label and bumps _preview_token on every URL edit
+    // (app/main.py:251-255), so a late result for the old URL is discarded.
+    if (!state) return;
+    // Invalidate any in-flight probe: the worker re-checks probe->generation
+    // under the mutex before publishing, so a stale result can neither refill
+    // the label nor overwrite the name after the URL it described is gone.
+    // Without this the old probe stays "working" and blocks the new one.
+    const unsigned long long stale = next_probe_generation();
+    {
+        std::lock_guard<std::mutex> lock(state->probe->mutex);
+        state->probe->generation = stale;
+    }
+    state->generation = stale;
+    state->working = false;
+    if (state->info) SetWindowTextW(state->info, L"Size: \u2014");
+    // The auto-filled filename belongs to the previous URL: clear it so a
+    // failed new probe cannot leave the old URL's metadata behind. A name the
+    // user edited (different from auto_name) is preserved.
+    if (state->name) {
+        const std::wstring current = edit_value(state->name);
+        if (current.empty() || current == state->auto_name) {
+            SetWindowTextW(state->name, L"");
+            state->auto_name.clear();
+        }
+    }
 }
 void schedule_link_probe(HWND hwnd) {
     KillTimer(hwnd, 1);
@@ -6396,21 +8811,37 @@ void launch_link_probe(HWND hwnd, AddLinkState* state) {
     if (state->working) return;
     std::wstring url = edit_value(state->url);
     if (!valid_url(url)) return;
-    if (state->worker.joinable()) state->worker.join();
     state->working = true;
     state->requested_url = url;
     std::wstring source = edit_value(state->source);
-    state->worker = std::thread([state, hwnd, url, source]() {
+    LinkProbeSettings settings = link_probe_settings(state->app);
+    auto probe = state->probe;
+    unsigned long long generation = next_probe_generation();
+    {
+        std::lock_guard<std::mutex> lock(probe->mutex);
+        probe->generation = generation;
+    }
+    state->generation = generation;
+    // Detached on purpose: closing the dialog must never block the UI thread
+    // on network I/O. The worker touches only `probe` (kept alive by the
+    // shared_ptr) and its own copies.
+    std::thread([probe, generation, hwnd, url, source, settings]() {
         // The Add URL dialog's URL/source fields are user-entered, so this
         // probe may reach an explicitly requested LAN address.
-        LinkPreview preview = inspect_link(url, state->app, source, true);
+        LinkPreview preview = inspect_link(url, settings, source, true);
         {
-            std::lock_guard<std::mutex> lock(state->mutex);
-            state->result = std::move(preview);
+            std::lock_guard<std::mutex> lock(probe->mutex);
+            if (probe->abandoned || probe->generation != generation) return;
+            probe->result = std::move(preview);
         }
-        PostMessageW(hwnd, WM_LINK_PROBED, 0, 0);
-    });
+        PostMessageW(hwnd, WM_LINK_PROBED, 0,
+                     static_cast<LPARAM>(generation));
+    }).detach();
 }
+// Implemented next to the refresh waiting window: discovers a newly added
+// row (Add URL or capture) that belongs to the active wait.
+void scan_refresh_candidates(App* app);
+
 void submit_link(HWND hwnd, AddLinkState* state) {
     std::wstring url = edit_value(state->url);
     if (!valid_url(url)) {
@@ -6456,13 +8887,30 @@ void submit_link(HWND hwnd, AddLinkState* state) {
         }
         row.headers = L"Referer: " + source + L"\r\n";
     }
+    // A completed preview already knows the exact total (Content-Range total
+    // for a 206, full Content-Length for a 200). Persist it with the job; an
+    // in-flight/stale preview is ignored and transfer preparation resolves it.
+    {
+        std::lock_guard<std::mutex> lock(state->probe->mutex);
+        const LinkPreview& preview = state->probe->result;
+        if (preview.ok && preview.url == url && preview.source == source &&
+            preview.size > 0)
+            row.size = preview.size;
+    }
     // Duplicate resolution runs after the validation above (so an
     // Overwrite choice cannot delete rows before a bad field aborts the
     // add) and before persistence. The Add URL dialog itself is the
     // modal parent, so it is disabled while the prompt is up; it is
     // owned by app->window, which is the parent add_from_input passes.
+    std::wstring destination;
+    if (!manual_destination(state->app, name, url, row.size, destination)) {
+        MessageBoxW(hwnd,
+            (L"Could not create the download folder:\n" + destination).c_str(),
+            L"MyDM", MB_ICONERROR);
+        return;
+    }
     std::wstring output;
-    if (!resolve_manual_add_output(hwnd, store, state->app->folder, name,
+    if (!resolve_manual_add_output(hwnd, store, destination, name,
                                     url, output))
         return;  // duplicate-dialog Cancel: no row added, dialog stays open
     row.path = output;
@@ -6473,15 +8921,23 @@ void submit_link(HWND hwnd, AddLinkState* state) {
         return;
     }
     App* app = state->app;
+    std::wstring queue_name = row.queue.empty() ? L"Default" : row.queue;
     SetWindowTextW(app->input, L"");
     DestroyWindow(hwnd);
-    if (!app->start(id)) {
-        // Explicit Start should not silently leave a new job paused when all
-        // worker slots are occupied; keep it queued for the next free slot.
-        store.update(id, "queued", 0, 0);
-        app->queue_running = true;
-        advance_queue(app);
-    }
+    // Queue admission instead of an unrestricted worker launch:
+    // request_start marks this job queued with a one-job resume override, so
+    // a stopped queue starts only this file and keeps its other members
+    // paused (same path as Resume/Redownload in the row menu).
+    if (!store.request_start(id)) store.update(id, "queued", 0, 0);
+    bool queue_is_running = false;
+    for (const auto& info : store.queues())
+        if (info.name == queue_name) queue_is_running = info.running;
+    if (!queue_is_running) app->resume_override.insert(id);
+    app->queue_running = true;
+    advance_queue(app);
+    // A manual Add URL is another row-creating path: let an active wait
+    // discover it (reservation kept it from starting).
+    scan_refresh_candidates(app);
     app->refresh();
 }
 LRESULT CALLBACK add_link_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
@@ -6570,12 +9026,13 @@ LRESULT CALLBACK add_link_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam
         return 0;
     }
     if (msg == WM_LINK_PROBED) {
-        if (state->worker.joinable()) state->worker.join();
+        if (static_cast<unsigned long long>(lparam) != state->generation)
+            return 0;  // a later probe superseded this result
         state->working = false;
         LinkPreview preview;
         {
-            std::lock_guard<std::mutex> lock(state->mutex);
-            preview = state->result;
+            std::lock_guard<std::mutex> lock(state->probe->mutex);
+            preview = state->probe->result;
         }
         if (edit_value(state->url) != preview.url ||
             edit_value(state->source) != preview.source) {
@@ -6589,9 +9046,16 @@ LRESULT CALLBACK add_link_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam
                 state->auto_name = preview.filename;
             }
             // Python's preview label carries only the size
-            // (app/main.py:302-303); failures leave "Size: —" in place.
+            // (app/main.py:302-303).
             std::wstring details = L"Size: " +
                 (preview.size > 0 ? format_size_py(preview.size) : L"unknown");
+            SetWindowTextW(state->info, details.c_str());
+        } else {
+            // Python shows "unknown" on a failed probe; keep the probe's
+            // reason visible instead of silently leaving the old preview.
+            std::wstring details = L"Size: unknown";
+            if (!preview.error.empty())
+                details += L" (" + preview.error + L")";
             SetWindowTextW(state->info, details.c_str());
         }
         return 0;
@@ -6600,7 +9064,10 @@ LRESULT CALLBACK add_link_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam
         switch (LOWORD(wparam)) {
             case ID_LINK_URL:
             case ID_LINK_SOURCE:
-                if (HIWORD(wparam) == EN_CHANGE) schedule_link_probe(hwnd);
+                if (HIWORD(wparam) == EN_CHANGE) {
+                    reset_link_preview(state);
+                    schedule_link_probe(hwnd);
+                }
                 return 0;
             case ID_LINK_START: submit_link(hwnd, state); return 0;
             case ID_LINK_CANCEL: DestroyWindow(hwnd); return 0;
@@ -6610,7 +9077,12 @@ LRESULT CALLBACK add_link_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam
     if (msg == WM_CLOSE) { DestroyWindow(hwnd); return 0; }
     if (msg == WM_NCDESTROY) {
         KillTimer(hwnd, 1);
-        if (state->worker.joinable()) state->worker.join();
+        {
+            std::lock_guard<std::mutex> lock(state->probe->mutex);
+            state->probe->abandoned = true;
+        }
+        // The detached probe owns its shared state and copies, so closing
+        // the dialog never waits for a slow request to finish.
         state->app->add_dialog_window = nullptr;
         delete state;
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
@@ -6857,7 +9329,9 @@ bool http_fetch_text(const std::wstring& url, const std::wstring& referer,
                       size_t limit = 512 * 1024,
                       bool block_redirects = false,
                       std::string* content_length = nullptr,
-                      bool proxy_configured = false) {
+                      bool proxy_configured = false,
+                      const std::map<std::string, std::string>* extra_headers = nullptr,
+                      std::map<std::string, std::string>* response_headers_out = nullptr) {
     (void)block_redirects;  // validated manual following replaces both modes
     if (proxy_configured) return false;  // proxied plan: refuse pinned path
     const bool allow_private = allow_private_validation_skip();
@@ -6911,6 +9385,10 @@ bool http_fetch_text(const std::wstring& url, const std::wstring& referer,
             headers["Referer"] = utf8(current_referer);
         if (!range.empty())
             headers["Range"] = utf8(range);
+        // Conditional sync-check headers (If-None-Match / If-Modified-Since).
+        if (extra_headers)
+            for (const auto& [name, value] : *extra_headers)
+                headers[name] = value;
         pinned_probe::Options options;
         options.direct_only_attested = true;
         options.use_proxy = false;
@@ -6984,6 +9462,7 @@ bool http_fetch_text(const std::wstring& url, const std::wstring& referer,
             auto it = res.headers.find("content-length");
             *content_length = it == res.headers.end() ? std::string() : it->second;
         }
+        if (response_headers_out) *response_headers_out = res.headers;
         body = res.body;  // truncated at `limit` when too_large, as before
         return true;
     }
@@ -7002,6 +9481,141 @@ long long probe_size(const std::wstring& url, const std::wstring& referer,
     return capture_parity::probe_response_size(status, range_header, length_header);
 }
 
+// File Info size probe (Python FileInfoDialog._probe_size): the captured
+// request identity (Referer/Cookie carried in row.headers plus the matching
+// site-login Basic value) is replayed only while the hop stays same-origin.
+// Range 0-0 is this probe's own -- captured Range/If-Range/Host/framing
+// headers never reach the request -- and a configured proxy follows the same
+// route as a transfer: download_pinned_hop supports a named proxy, while an
+// unsupported route refuses instead of falling back to a direct anonymous
+// fetch.
+long long probe_size_authenticated(
+        const std::wstring& original, const ProbeReplay& replay,
+        const std::wstring& user_agent, const std::wstring& proxy_url,
+        const std::wstring& proxy_bypass, bool trusted_manual) {
+    ProbeHopResult hop;
+    if (!probe_hop_fetch(
+            original, [replay](const std::wstring&) { return replay; },
+            user_agent, proxy_url, proxy_bypass, trusted_manual,
+            L"bytes=0-0", 1, nullptr,
+            [](unsigned code, const std::map<std::string, std::string>&) {
+                return code == 200 || code == 206;
+            },
+            hop))
+        return 0;
+    auto get = [&](const char* name) {
+        auto it = hop.fields.find(name);
+        return it == hop.fields.end() ? std::string() : it->second;
+    };
+    return capture_parity::probe_response_size(
+        hop.status, get("content-range"), get("content-length"));
+}
+
+// S6 one sync recheck. Pinned HTTP GET with Range 0-0 and the stored
+// conditional validators; the decision is pure (sync_parity.h) and the
+// outcome is committed in one transaction. Callers pass everything in
+// (database path and settings), so no test ever opens the live app state.
+struct SyncCheckSettings {
+    std::wstring native_path, proxy_url, proxy_bypass;
+    HWND notify = nullptr;
+    bool ignore_last_modified = false;
+};
+enum class SyncCheckResult { none, rescheduled, changed };
+SyncCheckResult run_sync_check(const SyncCheckSettings& settings, long long id) {
+    Store db(settings.native_path);
+    if (!db.valid()) return SyncCheckResult::none;
+    Store::SyncJob job = db.sync_job(id);
+    if (!job.valid || !db.queue_is_sync(job.queue)) return SyncCheckResult::none;
+    const double now = epoch_seconds();
+    // Due gate: also checked by the scheduler query, repeated here so a
+    // second process cannot re-check a job whose next_check was just set.
+    if (job.next_check > now) return SyncCheckResult::none;
+    const int interval = db.queue_sync_interval(job.queue);
+    std::map<std::string, std::string> extra;
+    if (!job.etag.empty()) extra["If-None-Match"] = job.etag;
+    // S8: ignore_last_modified suppresses the date conditional; ETag and
+    // size checks still decide a change (Python downloader.py:534-537).
+    if (!settings.ignore_last_modified && !job.last_modified.empty())
+        extra["If-Modified-Since"] = job.last_modified;
+    std::string body, content_range, content_length;
+    DWORD status = 0;
+    std::map<std::string, std::string> response_headers;
+    const bool transport_ok = http_fetch_text(
+        job.url, L"", L"bytes=0-0", body, &status, &content_range, nullptr,
+        64 * 1024, false, &content_length, !settings.proxy_url.empty(),
+        &extra, &response_headers);
+    sync_parity::HttpResponse response;
+    response.transport_ok = transport_ok;
+    response.status = status;
+    auto header = [&](const char* name) {
+        auto it = response_headers.find(name);
+        return it == response_headers.end() ? std::string() : it->second;
+    };
+    response.etag = header("etag");
+    response.last_modified = header("last-modified");
+    if (!content_range.empty())
+        response.total_size = sync_parity::parse_content_range_total(content_range);
+    else if (!content_length.empty())
+        response.total_size = std::strtoll(content_length.c_str(), nullptr, 10);
+    response.total_known = response.total_size > 0;
+    sync_parity::PriorSyncState prior;
+    prior.validators = {job.etag, job.last_modified};
+    prior.total_size = job.size;
+    prior.ignore_last_modified = settings.ignore_last_modified;
+    auto decision = sync_parity::decide_sync_check(prior, response, now, interval);
+    if (decision.backup) {
+        // Python _reset_sync_task: dated copy of the final file; the original
+        // is never deleted (a failed copy still resets the row).
+        DWORD attributes = job.path.empty() ? INVALID_FILE_ATTRIBUTES :
+            GetFileAttributesW(job.path.c_str());
+        if (attributes != INVALID_FILE_ATTRIBUTES &&
+            !(attributes & FILE_ATTRIBUTE_DIRECTORY)) {
+            std::time_t moment = static_cast<std::time_t>(now);
+            std::tm local{};
+            localtime_s(&local, &moment);
+            std::wstring backup = sync_parity::backup_path(job.path, local);
+            if (!backup.empty())
+                CopyFileW(job.path.c_str(), backup.c_str(), FALSE);
+        }
+    }
+    if (!db.apply_sync_decision(id, decision, now))
+        return SyncCheckResult::none;
+    if (decision.action == sync_parity::CheckAction::changed) {
+        if (settings.notify) PostMessageW(settings.notify, WM_UPDATED, 0, 0);
+        return SyncCheckResult::changed;
+    }
+    return SyncCheckResult::rescheduled;
+}
+
+// Scheduler hook (Python _process_sync_checks): claim at most two due sync
+// members per tick and run each on its own detached worker. The shared
+// in-progress set guarantees one check per job at a time.
+void process_sync_checks(App* app) {
+    if (!app || app->shutdown) return;
+    auto state = app->sync_state;
+    Store db(app->native_path);
+    if (!db.valid()) return;
+    const std::vector<long long> due = db.sync_due_ids(epoch_seconds(), 2);
+    if (due.empty()) return;
+    SyncCheckSettings settings;
+    settings.native_path = app->native_path;
+    settings.proxy_url = app->proxy_url;
+    settings.proxy_bypass = app->proxy_bypass;
+    settings.notify = app->window;
+    settings.ignore_last_modified = app->ignore_last_modified;
+    for (long long id : due) {
+        {
+            std::lock_guard<std::mutex> lock(state->mutex);
+            if (!state->in_progress.insert(id).second) continue;
+        }
+        std::thread([settings, id, state]() {
+            run_sync_check(settings, id);
+            std::lock_guard<std::mutex> lock(state->mutex);
+            state->in_progress.erase(id);
+        }).detach();
+    }
+}
+
 double json_number(const Json& object, const char* key) {
     const Json* value = object.get(key);
     if (!value) return 0;
@@ -7017,7 +9631,7 @@ std::string json_scalar(const Json& object, const char* key) {
 }
 
 struct Capture {
-    std::wstring url, filename, headers, referer;
+    std::wstring url, filename, headers, referer, tab_url;
     // Facts surfaced for the File Info prompt (Task 4): captured source page,
     // description (explicit payload description, else tab title), category,
     // and the reported file size.
@@ -7127,6 +9741,7 @@ std::string normalize_capture(const Json& source, Capture& out,
     out.cookies = captured.cookies;
     out.referer = wide(captured.referer);
     out.source_url = wide(captured.source_url);
+    out.tab_url = wide(captured.tab_url);
     out.mime_type = captured.mime_type;
     out.file_size = captured.file_size;
     out.has_file_size = captured.has_file_size;
@@ -7177,21 +9792,25 @@ std::string enqueue_capture(Store& store, const Capture& capture,
                             std::string& filename,
                             bool awaiting_file_info = false,
                             const capture_prompt_service::JobInfoFields* info = nullptr) {
-    std::wstring folder = profile + L"\\Downloads";
+    std::wstring root = profile + L"\\Downloads";
     std::wstring saved = store.setting("download_dir");
     DWORD attributes = saved.empty() ? INVALID_FILE_ATTRIBUTES :
         GetFileAttributesW(saved.c_str());
     if (attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_DIRECTORY))
-        folder = saved;
-    CreateDirectoryW(folder.c_str(), nullptr);
+        root = saved;
+    CreateDirectoryW(root.c_str(), nullptr);
     long long id = store.find_capture(capture.capture_id, capture.url);
     if (!id) {
         Row row;
         row.url = capture.url;
         row.headers = capture.headers;
-        row.path = unique_output(store, folder, capture.filename);
-        if (row.path.empty()) return "no free output name";
-        row.filename = row.path.substr(row.path.find_last_of(L'\\') + 1);
+        // Capture metadata survives into the awaiting/queued row: the File
+        // Info dialog reads the reported size back from the database, and
+        // the job starts with the persisted default thread count instead of
+        // the struct fallback.
+        if (capture.has_file_size && capture.file_size > 0)
+            row.size = capture.file_size;
+        row.threads = store.default_threads();
         if (info) {
             row.description = wide(info->description);
             row.source_url = wide(info->source_url);
@@ -7199,10 +9818,26 @@ std::string enqueue_capture(Store& store, const Capture& capture,
             row.created_at = info->created_at;
         } else {
             row.description = capture.description;
-            row.source_url = capture.source_url.empty()
-                ? capture.referer : capture.source_url;
+            // Capture.tab_url is the page the user was on; it is the best
+            // page key for a later Refresh Address match.
+            row.source_url = !capture.tab_url.empty()
+                ? capture.tab_url
+                : (capture.source_url.empty()
+                       ? capture.referer : capture.source_url);
             row.category = capture.category;
         }
+        // Same destination policy as a manual add: the category folder under
+        // the download root (containment-checked, created) is where both the
+        // placeholder and the eventual file live.
+        const std::wstring capture_name = capture.filename.empty()
+            ? filename_from_url(capture.url) : capture.filename;
+        std::wstring folder;
+        if (!category_destination(store, root, capture_name, row.category,
+                                  capture.url, row.size, folder))
+            return "could not create the download folder";
+        row.path = automatic_output(store, folder, capture_name, capture.url);
+        if (row.path.empty()) return "no free output name";
+        row.filename = row.path.substr(row.path.find_last_of(L'\\') + 1);
         row.prompt_kind = awaiting_file_info ? L"file_info" : L"";
         id = store.add_capture(row, capture.capture_id,
                                awaiting_file_info ? L"awaiting" : L"queued");
@@ -7236,14 +9871,15 @@ std::string native_message(const Json& request, const std::wstring& db_path,
     Store store(db_path);
     if (!store.valid()) return fail("cannot open native database");
     if (action == "sync") {
-        // Real policy from native_settings (shape unchanged from the former
-        // hardcoded reply): enabled follows the persisted show_file_info
-        // setting, and the allowed/blocked lists are the stored settings
-        // tokenized exactly like app/ipc.py _sync_payload. This host is
-        // still opt-in only and never replaces the installed native host.
-        auto prompt_settings = load_prompt_settings(store);
+        // Capture enablement is deliberately independent of the File Info
+        // prompt: app/ipc.py _sync_payload advertises the host as enabled
+        // while it runs, and turning File Info off must not silently disable
+        // captures. `capture_enabled` (default on) is the dedicated switch;
+        // the allowed/blocked lists are the stored settings tokenized exactly
+        // like app/ipc.py. This host is still opt-in only and never replaces
+        // the installed native host.
         return prefix + "\"ok\":true,\"enabled\":" +
-            std::string(prompt_settings.show_file_info ? "true" : "false") +
+            std::string(store.setting("capture_enabled") != L"0" ? "true" : "false") +
             ",\"allowed_extensions\":" +
             setting_tokens_json(store.setting("allowed_extensions"), false) +
             ",\"blocked_sites\":" +
@@ -7717,7 +10353,13 @@ LRESULT CALLBACK prompt_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
 // --- Refresh waiting window (Python RefreshWaitingWindow, main.py:659) ---
 struct RefreshWaitingState {
     App* app;
+    ULONGLONG started = GetTickCount64();
 };
+
+// Abandons the active wait (Stop waiting, window close, timeout or browser
+// failure), drains a parked capture into a normal download and, when asked,
+// explicitly reports that no replacement was found.  Implemented below.
+void stop_refresh_wait(App* app, bool report);
 LRESULT CALLBACK refresh_waiting_proc(HWND hwnd, UINT msg, WPARAM wparam,
                                       LPARAM lparam) {
     auto* state = reinterpret_cast<RefreshWaitingState*>(
@@ -7755,15 +10397,25 @@ LRESULT CALLBACK refresh_waiting_proc(HWND hwnd, UINT msg, WPARAM wparam,
         CreateWindowW(L"BUTTON", L"Stop waiting",
                       WS_CHILD | WS_VISIBLE | WS_TABSTOP, 125, 72, 110, 26,
                       hwnd, reinterpret_cast<HMENU>(902), nullptr, nullptr);
+        // A wait cannot scan forever: the old silent HTML refresh is gone, so
+        // an unanswered browser wait times out and reports honestly.
+        SetTimer(hwnd, 1, static_cast<UINT>(refresh_wait::kTimeoutMs), nullptr);
         return 0;
     }
     if (!state) return DefWindowProcW(hwnd, msg, wparam, lparam);
     if ((msg == WM_COMMAND && LOWORD(wparam) == 902) || msg == WM_CLOSE) {
-        state->app->manual_refresh_stop = true;
-        DestroyWindow(hwnd);
+        stop_refresh_wait(state->app, true);
+        return 0;
+    }
+    if (msg == WM_TIMER && wparam == 1) {
+        if (refresh_wait::timeout_expired(state->started, GetTickCount64()))
+            stop_refresh_wait(state->app, true);
+        else
+            SetTimer(hwnd, 1, 1000, nullptr);
         return 0;
     }
     if (msg == WM_DESTROY) {
+        KillTimer(hwnd, 1);
         if (state->app && state->app->refresh_wait_window == hwnd)
             state->app->refresh_wait_window = nullptr;
         delete state;
@@ -7811,6 +10463,201 @@ void show_refresh_waiting_window(App* app, const std::wstring& filename) {
     theme_popup(window, app->dark_theme);
     ShowWindow(window, SW_SHOW);
     SetForegroundWindow(window);
+}
+
+// --- Interactive Refresh Address claim (S4, Python RefreshWait) ------------
+// The wait is UI-only and in memory.  The capture host inserts captures
+// normally (atomic row insert; headers stay in native_jobs), and this UI
+// discovers NEW rows from the waiting page and claims one into the EXISTING
+// job.  advance_queue reserves matching queued rows meanwhile.  Nothing about
+// a wait is persisted, so a process restart cannot resurrect it and no
+// credential is ever copied into native_settings.
+
+// Legacy keys from the removed mailbox/wait draft are cleared at startup.
+void clear_refresh_wait_settings(Store& store) {
+    for (const char* key :
+         {refresh_wait::kActiveKey, refresh_wait::kTaskKey,
+          refresh_wait::kPageKey, refresh_wait::kFilenameKey,
+          refresh_wait::kSizeKey, refresh_wait::kMaxIdKey})
+        store.set_setting(key, L"");
+    for (const char* key : refresh_wait::kLegacyOfferKeys)
+        store.set_setting(key, L"");
+}
+
+// true when a queued row belongs to the waiting page and must stay queued
+// until the wait claims or rejects it.
+bool refresh_wait_reserves(App* app, long long id, const Row& row) {
+    if (!app) return false;
+    std::lock_guard<std::mutex> lock(app->refresh_wait_mutex);
+    if (!app->refresh_wait.active) return false;
+    if (app->refresh_rejected.count(id)) return false;
+    return refresh_wait::reserve_from_auto_start(
+        app->refresh_wait, id, utf8(row.source_url),
+        utf8(header_value(row.headers, L"Referer")));
+}
+
+bool confirm_refresh_capture(App* app, const refresh_wait::Wait& wait,
+                             const std::wstring& received) {
+    std::wstring expected = wait.expected_filename.empty()
+        ? std::wstring(L"(unknown name)") : wide(wait.expected_filename);
+    std::wstring text =
+        L"Is this the new address for your expired download?\n\n"
+        L"Expected: " + expected + L"\nReceived: " +
+        (received.empty() ? std::wstring(L"(unknown name)") : received);
+    return MessageBoxW(app->window, text.c_str(), L"Waiting for new data",
+                       MB_YESNO | MB_ICONQUESTION) == IDYES;
+}
+
+// Claim an existing capture row into the waiting job.  The capture row is
+// removed ONLY after the waiting job has been updated and queued; every
+// failure leaves it in place as a normal separate download and reports so.
+bool accept_refresh_offer(App* app, const Row& capture) {
+    if (!app) return false;
+    refresh_wait::Wait wait;
+    {
+        std::lock_guard<std::mutex> lock(app->refresh_wait_mutex);
+        if (!app->refresh_wait.active) return false;
+        wait = app->refresh_wait;
+    }
+    Store db(app->native_path);
+    auto fail = [&](const std::wstring& detail, bool stop) {
+        app->refresh_rejected.insert(capture.id);
+        if (stop) stop_refresh_wait(app, false);
+        else advance_queue(app);
+        app->refresh();
+        SetWindowTextW(app->status,
+            L"Refresh failed: the capture was kept as a separate download.");
+        MessageBoxW(app->window, detail.c_str(), L"Refresh address",
+                    MB_OK | MB_ICONERROR);
+        return false;
+    };
+    Row task = db.find(wait.task_id);
+    if (task.id != wait.task_id)
+        return fail(L"The download is no longer in the list.", true);
+    // Move the old partial aside first.  The atomic acceptance below can
+    // then fail without destroying bytes, and a committed acceptance never
+    // leaves stale bytes at the live partial path.
+    std::wstring partial = s8_operable_partial(app, db, task);
+    std::wstring backup = partial + L".refresh-old";
+    bool moved = false;
+    DWORD attributes = GetFileAttributesW(partial.c_str());
+    if (attributes != INVALID_FILE_ATTRIBUTES) {
+        DeleteFileW(backup.c_str());
+        if (!MoveFileExW(partial.c_str(), backup.c_str(),
+                         MOVEFILE_REPLACE_EXISTING))
+            return fail(L"The old partial file is in use. Close any program "
+                        L"using it and try again.", false);
+        moved = true;
+    }
+    if (!db.accept_refreshed_capture(task.id, capture.id, capture.url,
+                                    capture.headers)) {
+        if (moved)
+            MoveFileExW(backup.c_str(), partial.c_str(),
+                        MOVEFILE_REPLACE_EXISTING);
+        return fail(L"The new address could not be saved atomically. The "
+                    L"existing download was left unchanged.", false);
+    }
+    if (!db.set_partial_path(task.id, L""))
+        MessageBoxW(app->window,
+            (L"The new address was saved, but the old partial path could "
+             L"not be cleared:\n" + partial).c_str(),
+            L"Refresh address", MB_OK | MB_ICONWARNING);
+    else if (moved && !DeleteFileW(backup.c_str()))
+        MessageBoxW(app->window,
+            (L"The new address was saved, but the old partial backup could "
+             L"not be removed:\n" + backup).c_str(),
+            L"Refresh address", MB_OK | MB_ICONWARNING);
+    {
+        std::lock_guard<std::mutex> lock(app->refresh_wait_mutex);
+        app->refresh_wait = refresh_wait::Wait{};
+    }
+    app->refresh_rejected.clear();
+    if (app->refresh_wait_window && IsWindow(app->refresh_wait_window))
+        DestroyWindow(app->refresh_wait_window);
+    app->queue_running = true;
+    advance_queue(app);
+    app->refresh();
+    SetWindowTextW(app->status,
+                   L"New address accepted. Resuming the download.");
+    return true;
+}
+
+// UI-thread discovery of matching rows added after the wait began.  Exact
+// matches auto-accept; others ask.  A No keeps the row as a normal download,
+// releases its reservation and the wait continues.
+void scan_refresh_candidates(App* app) {
+    if (!app || app->refresh_wait_scanning) return;
+    app->refresh_wait_scanning = true;
+    for (;;) {
+        refresh_wait::Wait wait;
+        {
+            std::lock_guard<std::mutex> lock(app->refresh_wait_mutex);
+            wait = app->refresh_wait;
+        }
+        if (!wait.active) break;
+        Store db(app->native_path);
+        if (!db.valid()) break;
+        Row candidate;
+        refresh_wait::Offer offer;
+        bool found = false;
+        for (const Row& row : db.rows()) {
+            if (app->refresh_rejected.count(row.id)) continue;
+            // A File Info placeholder owned by the prompt queue is never
+            // claimed by the refresh wait.
+            if (row.status == L"awaiting" &&
+                (app->prompting_ids.count(row.id) ||
+                 app->prompt_queue.contains(row.id)))
+                continue;
+            if (row.status != L"queued" && row.status != L"awaiting") continue;
+            offer = refresh_wait::Offer{};
+            offer.filename = utf8(row.filename);
+            offer.source_url = utf8(row.source_url);
+            offer.referer = utf8(header_value(row.headers, L"Referer"));
+            offer.file_size = row.size > 0 ? row.size : -1;
+            offer.row_id = row.id;
+            offer.created_at = row.created_at;
+            if (refresh_wait::match(wait, offer) == refresh_wait::Match::reject)
+                continue;
+            candidate = row;
+            found = true;
+            break;
+        }
+        if (!found) break;
+        bool accept = refresh_wait::auto_accept(wait, offer) ||
+                      confirm_refresh_capture(app, wait, candidate.filename);
+        if (accept) {
+            accept_refresh_offer(app, candidate);
+            break;
+        }
+        app->refresh_rejected.insert(candidate.id);
+        advance_queue(app);  // a rejected row is an ordinary download again
+        app->refresh();
+    }
+    app->refresh_wait_scanning = false;
+}
+
+void stop_refresh_wait(App* app, bool report) {
+    if (!app) return;
+    bool was_active = false;
+    {
+        std::lock_guard<std::mutex> lock(app->refresh_wait_mutex);
+        was_active = app->refresh_wait.active;
+        app->refresh_wait = refresh_wait::Wait{};
+        app->refresh_rejected.clear();
+    }
+    if (was_active && app->refresh_wait_window &&
+        IsWindow(app->refresh_wait_window))
+        DestroyWindow(app->refresh_wait_window);
+    // Reserved rows must not be stranded when the wait ends for any reason.
+    advance_queue(app);
+    app->refresh();
+    if (was_active && report) {
+        SetWindowTextW(app->status,
+            L"Refresh stopped: no replacement address was found.");
+        MessageBoxW(app->window,
+            L"No replacement address was found. The download was not resumed.",
+            L"Refresh address", MB_OK | MB_ICONINFORMATION);
+    }
 }
 
 // --- Remove confirmation (Python _confirm_remove, main.py:3090-3127) ---
@@ -7967,11 +10814,13 @@ void finish_download_removals(App* app) {
             continue;
         }
         Row row = native.find(id);
+        const std::wstring recyclable = row.status == L"completed"
+            ? row.path : s8_operable_partial(app, native, row);
         if (!native.valid()) {
             failed = true;
         } else if (row.id && recycle && row.legacy_key.empty() &&
-                   !recycle_file_to_bin(app->window, row.status == L"completed"
-                       ? row.path : app->partial_path(row))) {
+                   !recyclable.empty() &&
+                   !recycle_file_to_bin(app->window, recyclable)) {
             recycle_failed = true;
         } else if (row.id && !native.remove(id, true)) {
             failed = true;
@@ -8628,9 +11477,15 @@ LRESULT CALLBACK grabber_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam)
                         ? "General" : candidate.category);
                     row.source_url = wide(candidate.source_page);
                     row.filename = filename_from_url(row.url);
+                    // Duplicate checks run in the FINAL category folder
+                    // (same policy as manual adds), never the download root.
+                    std::wstring folder;
+                    if (!category_destination(store, state->app->folder,
+                                              row.filename, row.category,
+                                              row.url, 0, folder))
+                        continue;
                     std::wstring output;
-                    if (!resolve_manual_add_output(hwnd, store,
-                                                   state->app->folder,
+                    if (!resolve_manual_add_output(hwnd, store, folder,
                                                    row.filename, row.url,
                                                    output, 0, batch_taken))
                         continue;  // duplicate-dialog Cancel: skip this file
@@ -9161,6 +12016,11 @@ void open_grabber(App* app, const std::string& project_name = "") {
 // then the category rule's folder under the base folder, with unsafe
 // folders rejected to the base. (category_folder() routes by extension
 // and is the wrong shape here.)
+// Name-keyed folder for the File Info dialog, mirroring Python _folder()
+// (app/main.py:421-438): a remembered path wins, then the category rule's
+// folder (or the category name) under the base, and finally -- for an
+// unknown or unsafe custom folder -- base\category. Every candidate is
+// containment-checked against the download root.
 std::string prompt_folder_for_category(
         App* app,
         const capture_prompt_service::CapturePromptSettingsModel& model,
@@ -9174,39 +12034,26 @@ std::string prompt_folder_for_category(
             (attributes & FILE_ATTRIBUTE_DIRECTORY))
             return *remembered;
     }
-    std::string base = utf8(app->folder);
-    if (cat.empty() || cat == "General") return base;
-    std::string folder = cat;
-    {
-        Store store(app->native_path);
-        std::string text = utf8(store.setting("categories"));
-        std::vector<ui_parity::NormalizedCategory> rules;
-        size_t first = text.find_first_not_of(" \t\r\n");
-        if (first != std::string::npos && text[first] == '{') {
-            auto converted =
-                category_parity::convert_python_categories(text);
-            if (converted.ok) rules = converted.categories;
-        } else if (!text.empty()) {
-            auto normalized =
-                category_parity::normalize_native_categories(text);
-            if (normalized.ok) rules = normalized.categories;
-        }
-        for (const auto& rule : rules) {
-            if (rule.name != cat) continue;
-            folder = rule.folder;
-            size_t tag = 0;
-            while ((tag = folder.find("{category}", tag)) !=
-                   std::string::npos) {
-                folder.replace(tag, 10, rule.name);
-                tag += rule.name.size();
-            }
-            break;
-        }
-    }
-    if (folder.empty() || ui_parity::folder_is_unsafe(folder))
-        folder = cat;
-    if (ui_parity::folder_is_unsafe(folder)) return base;
-    return ui_parity::join_path(base, folder);
+    const std::wstring base = app->folder;
+    if (cat.empty() || cat == "General") return utf8(base);
+    Store store(app->native_path);
+    std::wstring folder = category_named_folder(store, wide(cat));
+    if (folder.empty()) folder = wide(cat);
+    auto resolve = [&](const std::wstring& sub) -> std::wstring {
+        if (sub.empty()) return L"";
+        const bool absolute = (sub.size() > 2 && sub[1] == L':' &&
+                               (sub[2] == L'\\' || sub[2] == L'/')) ||
+                              sub.starts_with(L"\\\\");
+        std::wstring resolved;
+        if (!path_under_root(base, absolute ? sub : base + L"\\" + sub,
+                             &resolved))
+            return L"";
+        return resolved;
+    };
+    std::wstring target = resolve(folder);
+    if (!target.empty()) return utf8(target);
+    target = resolve(wide(cat));
+    return utf8(target.empty() ? base : target);
 }
 
 void prompt_for_awaiting_rows(App* app) {
@@ -9251,7 +12098,7 @@ void prompt_for_awaiting_rows(App* app) {
                 capture_prompt_service::to_ui_parity_settings(
                     model, utf8(app->folder), true),
                 ui_parity::CaptureChannel::file_info,
-                utf8(dest_dir), utf8(category_folder(app, row)));
+                utf8(dest_dir), utf8(category_folder(store, row)));
         if (decision.action ==
             ui_parity::CapturePromptAction::auto_reject) {
             // Never loop on a row the prompt cannot handle: park it paused
@@ -9292,19 +12139,58 @@ void prompt_for_awaiting_rows(App* app) {
         if (!drained) continue;
         app->prompting_file_info = true;
         app->prompting_ids.insert(row.id);
+        // The size is probed on a worker, never on the UI thread: the dialog
+        // polls the service's result slot while it runs (Python does the
+        // same with a thread + after(), app/main.py:464-499).
+        std::shared_ptr<capture_prompt_service::ProbeResultSlot> probe_slot;
         if (drained->decision.fields.probe_size_on_prompt) {
-            long long probed = probe_size(
-                row.url, referer_from_headers(row.headers),
-                !app->proxy_url.empty());
-            if (probed > 0) {
-                drained->decision.fields.size_known = true;
-                drained->decision.fields.supplied_file_size = probed;
-            }
+            probe_slot =
+                std::make_shared<capture_prompt_service::ProbeResultSlot>();
+            ui_parity::PromptFields probe_fields = drained->decision.fields;
+            std::wstring probe_url = row.url;
+            // Size probe identity (Python FileInfoDialog._probe_size): the
+            // job's captured Referer/Cookie plus the matching site login,
+            // replayed same-origin only by probe_size_authenticated. Values
+            // are copied so the detached worker never touches App or Row;
+            // run_probe_callback invokes its callback synchronously in this
+            // worker, so the by-reference captures below stay valid for the
+            // whole call.
+            ProbeReplay probe_replay =
+                probe_replay_headers(app, row.url, row.headers);
+            std::wstring probe_agent = app->user_agent;
+            std::wstring probe_proxy_url = app->proxy_url;
+            std::wstring probe_proxy_bypass = app->proxy_bypass;
+            bool probe_trusted_manual = row.origin == L"manual";
+            std::thread([probe_slot, probe_fields, probe_url, probe_replay,
+                         probe_agent, probe_proxy_url, probe_proxy_bypass,
+                         probe_trusted_manual] {
+                capture_prompt_service::run_probe_callback(
+                    [&](const ui_parity::PromptFields&) {
+                        capture_prompt_service::ProbeFacts facts;
+                        long long probed = probe_size_authenticated(
+                            probe_url, probe_replay, probe_agent,
+                            probe_proxy_url, probe_proxy_bypass,
+                            probe_trusted_manual);
+                        if (probed > 0) {
+                            facts.completed = true;
+                            facts.size_bytes = probed;
+                            facts.size_display =
+                                ui_dialogs::format_size_display(probed);
+                        }
+                        return facts;
+                    },
+                    probe_fields, probe_slot);
+            }).detach();
         }
         ui_dialogs::FileInfoDialogInput dialog_input =
             ui_dialogs::make_file_info_dialog_input(
                 drained->decision, category_choices, queue_choices);
         dialog_input.show_queue_panel = model.show_queue_panel;
+        dialog_input.poll_probed_size = [probe_slot](std::int64_t& bytes) {
+            if (!probe_slot || !probe_slot->ready()) return false;
+            bytes = probe_slot->get().size_bytes;
+            return true;
+        };
         dialog_input.folder_for_category =
             [app, model](const std::string& cat) {
                 return prompt_folder_for_category(app, model, cat);
@@ -9320,6 +12206,16 @@ void prompt_for_awaiting_rows(App* app) {
                 dialog_input.fields.supplied_file_size);
         ui_dialogs::FileInfoDialogResult dialog_result =
             ui_dialogs::show_file_info_dialog(app->window, dialog_input);
+        if (probe_slot && probe_slot->ready()) {
+            auto facts = probe_slot->get();
+            if (facts.size_bytes > 0) {
+                // Keep the probed size on the decision even though the
+                // current Store API cannot persist it (see report).
+                drained->decision.fields.size_known = true;
+                drained->decision.fields.supplied_file_size =
+                    facts.size_bytes;
+            }
+        }
         ui_parity::CapturePromptChoice choice = dialog_result.choice;
         bool applied_start = false;
         if (choice == ui_parity::CapturePromptChoice::start ||
@@ -9673,6 +12569,8 @@ void open_options_dialog(App* app) {
     app->folder = wide(n.download_dir);
     CreateDirectoryW(app->folder.c_str(), nullptr);
     app->temp_dir = wide(n.temp_dir);
+    app->use_server_date = v.server_file_date;
+    app->ignore_last_modified = v.ignore_last_modified;
     {
         DWORD attributes = app->temp_dir.empty() ? INVALID_FILE_ATTRIBUTES
             : GetFileAttributesW(app->temp_dir.c_str());
@@ -9835,7 +12733,10 @@ void open_scheduler_dialog(App* app, const std::wstring& queue_name) {
             if (!extra.empty() && merged.size() > 1 && merged.back() == '}')
                 merged = merged.substr(0, merged.size() - 1) + extra + "}";
         }
-        if (!store.set_queue_schedule(name, wide(merged)) || !store.exec("COMMIT")) {
+        // The dialog's sync_enabled choice also persists the queue kind, so
+        // the recheck engine and the UI can never disagree.
+        if (!store.set_queue_schedule(name, wide(merged)) ||
+            !store.set_queue_sync(name, sync) || !store.exec("COMMIT")) {
             store.exec("ROLLBACK");
             return false;
         }
@@ -10070,9 +12971,18 @@ int add_batch_items(App* app, const std::vector<BatchAddItem>& items,
     for (const auto& item : items) {
         std::wstring url = wide(item.url);
         if (!valid_url(url)) continue;
-        std::wstring folder = item.dest_dir.empty()
-            ? app->folder : wide(item.dest_dir);
         std::wstring filename = filename_from_url(url);
+        std::wstring folder;
+        if (item.dest_dir.empty()) {
+            // Same category destination policy as the other add paths.
+            if (!category_destination(store, app->folder, filename,
+                                      wide(item.category.empty()
+                                          ? "General" : item.category),
+                                      url, 0, folder))
+                continue;
+        } else {
+            folder = wide(item.dest_dir);
+        }
         std::wstring output;
         if (!resolve_manual_add_output(app->window, store, folder, filename,
                                        url, output, 0, batch_taken))
@@ -10241,11 +13151,19 @@ bool properties_move(void* ctx, std::string& new_path) {
         Row moved = row;
         moved.filename = picked.substr(picked.find_last_of(L"\\/") + 1);
         moved.path = picked;
-        std::wstring old_partial = app->partial_path(row);
-        std::wstring new_partial = app->partial_path(moved);
-        if (GetFileAttributesW(old_partial.c_str()) !=
-            INVALID_FILE_ATTRIBUTES)
-            ok = MoveFileExW(old_partial.c_str(), new_partial.c_str(), 0) != FALSE;
+        std::wstring old_partial = s8_operable_partial(app, store, row);
+        // A stored identity is per job, not per display name, so it stays.
+        // Only a legacy computed path follows the rename, and the new value
+        // is persisted with the moved file.
+        std::wstring new_partial = row.partial_path.empty()
+            ? app->legacy_partial_path(moved) : old_partial;
+        if (old_partial != new_partial &&
+            GetFileAttributesW(old_partial.c_str()) !=
+            INVALID_FILE_ATTRIBUTES) {
+            ok = MoveFileExW(old_partial.c_str(), new_partial.c_str(),
+                             MOVEFILE_REPLACE_EXISTING) != FALSE;
+            if (ok) store.set_partial_path(row.id, new_partial);
+        }
     }
     if (!ok) {
         MessageBoxW(app->window, L"Could not move the file.", L"MyDM",
@@ -10778,39 +13696,126 @@ void start_update_check(App* app, bool feed_only) {
     SetWindowTextW(app->status, L"Checking for updates…");
     std::thread(&update_phase_a, app).detach();
 }
+bool process_elevated_or_unknown() {
+    HANDLE token = nullptr;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) return true;
+    TOKEN_ELEVATION elevation{};
+    DWORD size = 0;
+    bool elevated = !GetTokenInformation(token, TokenElevation, &elevation,
+                                         sizeof(elevation), &size) ||
+                    elevation.TokenIsElevated != 0;
+    CloseHandle(token);
+    return elevated;
+}
+bool path_has_reparse(const std::wstring& path) {
+    for (size_t i = 3; i <= path.size(); ++i) {
+        if (i < path.size() && path[i] != L'\\') continue;
+        std::wstring part = path.substr(0, i);
+        DWORD attributes = GetFileAttributesW(part.c_str());
+        if (attributes != INVALID_FILE_ATTRIBUTES &&
+                (attributes & FILE_ATTRIBUTE_REPARSE_POINT)) return true;
+    }
+    return false;
+}
 bool launch_detached_updater(App* app,
                              const updater_service::ServiceResult& result,
                              std::wstring& failure) {
     std::wstring exe_path = current_module_path();
     std::wstring exe_dir = exe_path.substr(
         0, exe_path.find_last_of(L'\\'));
-    std::wstring detached = exe_dir + L"\\MyDMDetachedUpdater.exe";
-    if (GetFileAttributesW(detached.c_str()) == INVALID_FILE_ATTRIBUTES) {
-        failure = L"The update is staged and backed up, but "
-                  L"MyDMDetachedUpdater.exe was not found beside MyDM.exe. "
-                  L"The install step is deferred until that helper is present.";
+    install_identity::Identity identity =
+        install_identity::read(std::filesystem::path(exe_path));
+    if (!install_identity::native(identity)) {
+        failure = L"The target folder is not a recognized native MyDM installation.";
         return false;
     }
-    std::vector<std::string> argv = {
-        utf8(detached),
-        "--pid", std::to_string(GetCurrentProcessId()),
-        "--staged", utf8(result.staged_path),
-        "--target", utf8(exe_path),
-        "--backup-exe", utf8(result.backup_exe_path),
-        "--backup-db", utf8(result.backup_db_path),
-        "--health-db", utf8(result.health_db_path),
-        "--sha256", result.manifest.sha256,
-        "--target-db", utf8(app->native_path),
-        "--payload", "MyDM.exe",
-    };
-    std::wstring parameters = wide(remux::join_command_line(
-        std::vector<std::string>(argv.begin() + 1, argv.end())));
+    // Decide protection before copying or launching anything. An elevated
+    // caller, an uninspectable token, or a Program Files install must use the
+    // setup wizard; the helper is user-writable and is never elevated.
+    bool protected_install = process_elevated_or_unknown() || result.elevation_required;
+    wchar_t program_files[32768]{};
+    DWORD program_length = GetEnvironmentVariableW(L"ProgramFiles", program_files, 32768);
+    if (program_length && program_length < 32768 &&
+            !_wcsnicmp(exe_dir.c_str(), program_files, program_length))
+        protected_install = true;
+    if (protected_install) {
+        failure = L"Use the setup wizard to update this protected installation.";
+        return false;
+    }
+    if (path_has_reparse(exe_dir)) {
+        failure = L"Refusing to update through a linked installation folder.";
+        return false;
+    }
+    std::wstring adjacent = exe_dir + L"\\MyDMUpdater.exe";
+    if (GetFileAttributesW(adjacent.c_str()) == INVALID_FILE_ATTRIBUTES) {
+        failure = L"MyDMUpdater.exe was not found beside MyDM.exe.";
+        return false;
+    }
+    wchar_t local_buffer[32768]{};
+    DWORD local_length = GetEnvironmentVariableW(L"LOCALAPPDATA", local_buffer, 32768);
+    if (!local_length || local_length >= 32768) {
+        failure = L"The updater folder is unavailable.";
+        return false;
+    }
+    std::wstring helper_dir = std::wstring(local_buffer) + L"\\MyDM\\updater";
+    if (!exe_dir.empty() &&
+            !_wcsnicmp(helper_dir.c_str(), exe_dir.c_str(), exe_dir.size())) {
+        failure = L"The updater helper must run outside the installation folder.";
+        return false;
+    }
+    if (path_has_reparse(helper_dir)) {
+        failure = L"Refusing to use a linked updater folder.";
+        return false;
+    }
+    std::wstring helper = helper_dir + L"\\MyDMUpdater.exe";
+    if (GetFileAttributesW(helper.c_str()) != INVALID_FILE_ATTRIBUTES) {
+        // Never clobber another installation's external helper (for example
+        // a Python Beta copy): use a unique private staging folder instead.
+        helper_dir += L"\\staging-" + std::to_wstring(GetCurrentProcessId()) +
+                      L"-" + std::to_wstring(GetTickCount64());
+        helper = helper_dir + L"\\MyDMUpdater.exe";
+    }
+    int created = SHCreateDirectoryExW(nullptr, helper_dir.c_str(), nullptr);
+    if (created != ERROR_SUCCESS && created != ERROR_ALREADY_EXISTS &&
+            created != ERROR_FILE_EXISTS) {
+        failure = L"The updater staging folder could not be created.";
+        return false;
+    }
+    if (!CopyFileW(adjacent.c_str(), helper.c_str(), FALSE)) {
+        failure = L"The update helper could not be staged (Windows error " +
+                  std::to_wstring(GetLastError()) + L").";
+        return false;
+    }
+    if (GetFileAttributesW(helper.c_str()) == INVALID_FILE_ATTRIBUTES) {
+        failure = L"The staged update helper is missing.";
+        return false;
+    }
+    update_handoff::Input input;
+    input.pid = GetCurrentProcessId();
+    input.helper = utf8(helper);
+    input.target = utf8(exe_path);
+    input.staged = utf8(result.staged_path);
+    input.backupExe = utf8(result.backup_exe_path);
+    input.backupDb = utf8(result.backup_db_path);
+    input.healthDb = utf8(result.health_db_path);
+    input.targetDb = utf8(app->native_path);
+    input.sha256 = result.manifest.sha256;
+    input.version = result.manifest.version;
+    input.cwd = helper_dir;
+    input.restart = true;
+    update_handoff::Result handoff = update_handoff::build(input, protected_install);
+    if (!handoff.ok) {
+        failure = handoff.failure;
+        return false;
+    }
+    std::wstring parameters = wide(remux::join_command_line(handoff.args));
     SHELLEXECUTEINFOW exec{};
     exec.cbSize = sizeof(exec);
     exec.fMask = SEE_MASK_NOCLOSEPROCESS;
-    exec.lpVerb = L"runas";
-    exec.lpFile = detached.c_str();
+    exec.lpVerb = L"open";
+    exec.lpFile = helper.c_str();
     exec.lpParameters = parameters.c_str();
+    exec.lpDirectory = handoff.cwd.c_str();
     exec.nShow = SW_HIDE;
     if (!ShellExecuteExW(&exec)) {
         failure = L"The detached updater could not be launched (Windows "
@@ -10882,6 +13887,442 @@ void handle_update_stage_done(App* app, UpdateStageOutcome* outcome) {
     MessageBoxW(app->window, body.c_str(), L"MyDM update",
                 MB_OK | MB_ICONERROR);
     app->refresh();
+}
+
+// Source page offered to link refresh: the captured source URL, else a valid
+// Referer header (same preference as refresh_expired_link).
+std::wstring row_source_page(const Row& row) {
+    if (!row.source_url.empty() && valid_url(row.source_url)) return row.source_url;
+    std::wstring referer = referer_from_headers(row.headers);
+    return valid_url(referer) ? referer : L"";
+}
+
+// Shared Refresh Address command path (ID_REFRESH_ADDRESS and the error
+// popup's Yes answer).  Interactive replacement of the old silent HTML scan:
+// resolve/save the source page, confirm, pause a queued task, register ONE
+// wait, open the page and let a browser capture or Add URL submission claim it
+// (Python refresh_link / RefreshWait / _process_refresh_offers).
+void request_refresh_address(App* app, HWND hwnd, Row row, bool prompt_source) {
+    if (!app || !hwnd || row.legacy || app->is_running(row.id)) return;
+    if (row.status != L"paused" && row.status != L"error" &&
+        row.status != L"canceled" && row.status != L"queued") return;
+    std::wstring source = !row.source_url.empty()
+        ? row.source_url
+        : referer_from_headers(row.headers);
+    Store native(app->native_path);
+    if (!native.valid()) return;
+    if (source.empty()) {
+        if (!prompt_source) return;
+        std::wstring page;
+        if (!prompt_number(hwnd, L"", page,
+                L"Enter the web page where this download was captured:",
+                L"Original download page")) return;
+        while (!page.empty() &&
+               (page.front() == L' ' || page.front() == L'\t'))
+            page.erase(page.begin());
+        while (!page.empty() &&
+               (page.back() == L' ' || page.back() == L'\t'))
+            page.pop_back();
+        if (!valid_url(page)) {
+            MessageBoxW(hwnd,
+                L"Enter a http:// or https:// page URL.",
+                L"MyDM", MB_ICONWARNING);
+            return;
+        }
+        source = page;
+        native.set_job_info(row.id, row.description, source,
+                            row.category, row.created_at, L"",
+                            L"", L"", L"", row.prompt_kind);
+    }
+    std::wstring page = wide(refresh_wait::page_key(utf8(source)));
+    if (page.empty()) {
+        MessageBoxW(hwnd, L"Enter a http:// or https:// page URL.",
+                    L"MyDM", MB_ICONWARNING);
+        return;
+    }
+    if (referer_from_headers(row.headers).empty()) {
+        std::wstring headers = row.headers;
+        if (!headers.empty() &&
+            !headers.ends_with(L"\n")) headers += L"\r\n";
+        headers += L"Referer: " + source + L"\r\n";
+        native.update_url(row.id, row.url, headers, Store::UrlSource::local_edit);
+        row.headers = headers;
+    }
+    row.source_url = source;
+    std::wstring question =
+        L"MyDM will open the page where this download was captured.\n"
+        L"Start the download again in your browser. MyDM will wait for "
+        L"the extension to send a new address or session data.";
+    if (MessageBoxW(hwnd, question.c_str(), row.filename.c_str(),
+                    MB_OKCANCEL | MB_ICONINFORMATION) != IDOK)
+        return;
+    stop_refresh_wait(app, false);  // close any previous wait silently
+    if (row.status == L"queued")
+        native.update(row.id, "paused", row.done, row.size);
+    refresh_wait::Wait wait;
+    wait.task_id = row.id;
+    wait.page_key = utf8(page);
+    wait.expected_filename = utf8(row.filename);
+    wait.expected_size = row.size > 0 ? row.size : 0;
+    for (const Row& other : native.rows()) {
+        wait.max_id = std::max(wait.max_id, other.id);
+        // INTEGER PRIMARY KEY may reuse a deleted maximum id; created_at
+        // distinguishes a reused id from the row that existed at wait start.
+        wait.max_created_at = std::max(wait.max_created_at, other.created_at);
+    }
+    wait.active = true;
+    {
+        std::lock_guard<std::mutex> lock(app->refresh_wait_mutex);
+        app->refresh_wait = wait;
+    }
+    show_refresh_waiting_window(app, row.filename);
+    if (!app->refresh_wait_window) {
+        stop_refresh_wait(app, false);
+        std::lock_guard<std::mutex> lock(app->refresh_wait_mutex);
+        app->refresh_wait = refresh_wait::Wait{};
+        MessageBoxW(hwnd, L"The waiting window could not be shown.",
+                    L"MyDM", MB_OK | MB_ICONERROR);
+        return;
+    }
+    HINSTANCE opened = ShellExecuteW(hwnd, L"open", source.c_str(),
+                                    nullptr, nullptr, SW_SHOWNORMAL);
+    if (reinterpret_cast<INT_PTR>(opened) <= 32) {
+        stop_refresh_wait(app, false);
+        {
+            std::lock_guard<std::mutex> lock(app->refresh_wait_mutex);
+            app->refresh_wait = refresh_wait::Wait{};
+        }
+        MessageBoxW(hwnd,
+            L"The page could not be opened in your browser. "
+            L"The refresh was stopped.",
+            L"MyDM", MB_OK | MB_ICONERROR);
+        return;
+    }
+    SetWindowTextW(app->status,
+                   L"Waiting for a new address from the original page...");
+    app->refresh();
+}
+
+// One-time terminal-error presentation, matching Python _show_download_error:
+// a resumed job with a source page is offered a link refresh; everything else
+// gets an ordinary error box. Deduped by App::error_shown per attempt.
+void show_download_error(App* app, const Row& row) {
+    if (!app || !app->window || app->error_shown.count(row.id)) return;
+    app->error_shown.insert(row.id);
+    std::wstring detail = row.error_message.empty()
+        ? L"The download could not be completed." : row.error_message;
+    bool resumed = app->resumed_for_error.erase(row.id) != 0;
+    if (resumed && !row_source_page(row).empty()) {
+        std::wstring text = row.filename + L" failed to resume.\n\n" + detail +
+            L"\n\nRefresh its download address from the original page?";
+        if (MessageBoxW(app->window, text.c_str(), L"Download failed",
+                        MB_YESNO | MB_ICONWARNING) == IDYES)
+            request_refresh_address(app, app->window, row, false);
+        return;
+    }
+    MessageBoxW(app->window,
+        (row.filename + L" could not be downloaded.\n\n" + detail).c_str(),
+        L"Download failed", MB_ICONERROR);
+}
+
+// S10b: drag-out of completed download files to Explorer (Python
+// app/main.py _file_drag_init/_file_drag_end and app/windows_drag.py).
+// Explorer performs the file operation; MyDM only records where the file went
+// and never moves or deletes it. The drag-in path (WM_DROPFILES) is untouched.
+std::wstring final_path_of(HANDLE handle) {
+    if (handle == nullptr || handle == INVALID_HANDLE_VALUE) return L"";
+    std::vector<wchar_t> buffer(32768, L'\0');
+    const DWORD size = GetFinalPathNameByHandleW(handle, buffer.data(),
+                                                DWORD(buffer.size()), 0);
+    if (!size || size >= buffer.size()) return L"";
+    return file_relocation::strip_extended_prefix(
+        std::wstring(buffer.data(), size));
+}
+
+// CF_HDROP data object: a DROPFILES header followed by a double-NUL-terminated
+// wide path list in global memory, exactly what Explorer's drop target reads.
+class FileDropData final : public IDataObject {
+    LONG refs_ = 1;
+    std::vector<std::wstring> paths_;
+
+    class Formats final : public IEnumFORMATETC {
+        LONG refs_ = 1;
+        ULONG index_ = 0;
+        FORMATETC format_{};
+    public:
+        explicit Formats(FORMATETC format) : format_(format) {}
+        HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid,
+                                                 void** out) override {
+            if (!out) return E_INVALIDARG;
+            *out = nullptr;
+            if (iid == IID_IUnknown || iid == IID_IEnumFORMATETC) {
+                *out = static_cast<IEnumFORMATETC*>(this);
+                AddRef();
+                return S_OK;
+            }
+            return E_NOINTERFACE;
+        }
+        ULONG STDMETHODCALLTYPE AddRef() override {
+            return ULONG(InterlockedIncrement(&refs_));
+        }
+        ULONG STDMETHODCALLTYPE Release() override {
+            const LONG left = InterlockedDecrement(&refs_);
+            if (!left) delete this;
+            return ULONG(left);
+        }
+        HRESULT STDMETHODCALLTYPE Next(ULONG count, FORMATETC* out,
+                                       ULONG* fetched) override {
+            ULONG done = 0;
+            if (index_ == 0 && count > 0 && out) {
+                out[0] = format_;
+                done = 1;
+                index_ = 1;
+            }
+            if (fetched) *fetched = done;
+            return done == count ? S_OK : S_FALSE;
+        }
+        HRESULT STDMETHODCALLTYPE Skip(ULONG count) override {
+            index_ += count;
+            return index_ <= 1 ? S_OK : S_FALSE;
+        }
+        HRESULT STDMETHODCALLTYPE Reset() override {
+            index_ = 0;
+            return S_OK;
+        }
+        HRESULT STDMETHODCALLTYPE Clone(IEnumFORMATETC** out) override {
+            if (!out) return E_INVALIDARG;
+            *out = new Formats(format_);
+            return S_OK;
+        }
+    };
+
+public:
+    explicit FileDropData(std::vector<std::wstring> paths)
+        : paths_(std::move(paths)) {}
+
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid,
+                                             void** out) override {
+        if (!out) return E_INVALIDARG;
+        *out = nullptr;
+        if (iid == IID_IUnknown || iid == IID_IDataObject) {
+            *out = static_cast<IDataObject*>(this);
+            AddRef();
+            return S_OK;
+        }
+        return E_NOINTERFACE;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override {
+        return ULONG(InterlockedIncrement(&refs_));
+    }
+    ULONG STDMETHODCALLTYPE Release() override {
+        const LONG left = InterlockedDecrement(&refs_);
+        if (!left) delete this;
+        return ULONG(left);
+    }
+    HRESULT STDMETHODCALLTYPE GetData(FORMATETC* format,
+                                      STGMEDIUM* medium) override {
+        if (!format || !medium) return E_INVALIDARG;
+        if (format->cfFormat != CF_HDROP || !(format->tymed & TYMED_HGLOBAL))
+            return DV_E_FORMATETC;
+        SIZE_T bytes = sizeof(DROPFILES) + sizeof(wchar_t);
+        for (const std::wstring& path : paths_)
+            bytes += (path.size() + 1) * sizeof(wchar_t);
+        HGLOBAL memory = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, bytes);
+        if (!memory) return E_OUTOFMEMORY;
+        auto* drop = static_cast<DROPFILES*>(GlobalLock(memory));
+        if (!drop) {
+            GlobalFree(memory);
+            return E_OUTOFMEMORY;
+        }
+        drop->pFiles = sizeof(DROPFILES);
+        drop->fWide = TRUE;
+        wchar_t* cursor = reinterpret_cast<wchar_t*>(
+            reinterpret_cast<char*>(drop) + sizeof(DROPFILES));
+        for (const std::wstring& path : paths_) {
+            memcpy(cursor, path.c_str(), (path.size() + 1) * sizeof(wchar_t));
+            cursor += path.size() + 1;
+        }
+        *cursor = L'\0';  // double-NUL terminator (GMEM_ZEROINIT covers it)
+        GlobalUnlock(memory);
+        medium->tymed = TYMED_HGLOBAL;
+        medium->hGlobal = memory;
+        medium->pUnkForRelease = nullptr;
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE GetDataHere(FORMATETC*,
+                                          STGMEDIUM*) override {
+        return E_NOTIMPL;
+    }
+    HRESULT STDMETHODCALLTYPE QueryGetData(FORMATETC* format) override {
+        if (!format) return E_INVALIDARG;
+        return format->cfFormat == CF_HDROP &&
+               (format->tymed & TYMED_HGLOBAL) ? S_OK : DV_E_FORMATETC;
+    }
+    HRESULT STDMETHODCALLTYPE GetCanonicalFormatEtc(FORMATETC*,
+                                                    FORMATETC* out) override {
+        if (out) out->ptd = nullptr;
+        return E_NOTIMPL;
+    }
+    HRESULT STDMETHODCALLTYPE SetData(FORMATETC*, STGMEDIUM*,
+                                      BOOL) override {
+        return E_NOTIMPL;
+    }
+    HRESULT STDMETHODCALLTYPE EnumFormatEtc(DWORD direction,
+                                            IEnumFORMATETC** out) override {
+        if (!out) return E_INVALIDARG;
+        *out = nullptr;
+        if (direction != DATADIR_GET) return E_NOTIMPL;
+        FORMATETC format{};
+        format.cfFormat = CF_HDROP;
+        format.ptd = nullptr;
+        format.dwAspect = DVASPECT_CONTENT;
+        format.lindex = -1;
+        format.tymed = TYMED_HGLOBAL;
+        *out = new Formats(format);
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE DAdvise(FORMATETC*, DWORD, IAdviseSink*,
+                                      DWORD*) override {
+        return OLE_E_ADVISENOTSUPPORTED;
+    }
+    HRESULT STDMETHODCALLTYPE DUnadvise(DWORD) override {
+        return OLE_E_ADVISENOTSUPPORTED;
+    }
+    HRESULT STDMETHODCALLTYPE EnumDAdvise(IEnumSTATDATA** out) override {
+        if (out) *out = nullptr;
+        return OLE_E_ADVISENOTSUPPORTED;
+    }
+};
+
+// Offers COPY|MOVE (Python returns ("copy", "move")); Esc cancels the OLE loop.
+class FileDropSource final : public IDropSource {
+    LONG refs_ = 1;
+public:
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid,
+                                             void** out) override {
+        if (!out) return E_INVALIDARG;
+        *out = nullptr;
+        if (iid == IID_IUnknown || iid == IID_IDropSource) {
+            *out = static_cast<IDropSource*>(this);
+            AddRef();
+            return S_OK;
+        }
+        return E_NOINTERFACE;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override {
+        return ULONG(InterlockedIncrement(&refs_));
+    }
+    ULONG STDMETHODCALLTYPE Release() override {
+        const LONG left = InterlockedDecrement(&refs_);
+        if (!left) delete this;
+        return ULONG(left);
+    }
+    HRESULT STDMETHODCALLTYPE QueryContinueDrag(BOOL escape,
+                                                DWORD keys) override {
+        if (escape) return DRAGDROP_S_CANCEL;
+        if (!(keys & MK_LBUTTON)) return DRAGDROP_S_DROP;
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE GiveFeedback(DWORD) override {
+        return DRAGDROP_S_USEDEFAULTCURSORS;
+    }
+};
+
+void close_dragged_files(App* app) {
+    for (DraggedFile& file : app->dragged_files)
+        if (file.handle && file.handle != INVALID_HANDLE_VALUE)
+            CloseHandle(file.handle);
+    app->dragged_files.clear();
+}
+
+// Python _file_drag_end: read each handle's CURRENT path after the drop, adopt
+// it into the task when it proves a move, warn when a vanished file cannot be
+// located, then refresh the list. Handles are always closed.
+void finish_file_drag(App* app) {
+    std::vector<DraggedFile> entries;
+    entries.swap(app->dragged_files);
+    int missing = 0;
+    Store native(app->native_path);
+    for (const DraggedFile& entry : entries) {
+        const std::wstring current = final_path_of(entry.handle);
+        const bool source_exists =
+            GetFileAttributesW(entry.source.c_str()) != INVALID_FILE_ATTRIBUTES;
+        const DWORD current_attributes = current.empty()
+            ? INVALID_FILE_ATTRIBUTES : GetFileAttributesW(current.c_str());
+        const bool current_is_file =
+            current_attributes != INVALID_FILE_ATTRIBUTES &&
+            !(current_attributes & FILE_ATTRIBUTE_DIRECTORY);
+        const std::optional<std::wstring> destination =
+            file_relocation::relocated_path(entry.source, current,
+                                            source_exists, current_is_file);
+        if (destination) {
+            if (!native.adopt_moved_file(entry.id, entry.source, *destination))
+                ++missing;
+        } else if (!source_exists) {
+            // The file vanished and the handle could not prove where it went
+            // (cross-volume move or a handle that no longer resolves).
+            ++missing;
+        }
+    }
+    close_dragged_files(app);
+    if (missing) {
+        const std::wstring warning = L"Could not locate " +
+            std::to_wstring(missing) + L" moved file(s). "
+            L"Use Move/Rename to update the saved location.";
+        MessageBoxW(app->window, warning.c_str(), L"MyDM",
+                    MB_ICONWARNING | MB_OK);
+    }
+    if (!entries.empty()) app->refresh();
+}
+
+// Python _file_drag_init: only completed jobs whose final file exists can be
+// dragged, and each one gets an open FILE_SHARE_DELETE handle before the OLE
+// loop so a same-volume move stays resolvable after the drop.
+void begin_file_drag(App* app, int item) {
+    if (!app || !app->list || item < 0 ||
+        size_t(item) >= app->shown.size())
+        return;
+    if ((ListView_GetItemState(app->list, item, LVIS_SELECTED) &
+         LVIS_SELECTED) == 0) {
+        ListView_SetItemState(app->list, -1, 0, LVIS_SELECTED);
+        ListView_SetItemState(app->list, item,
+                              LVIS_SELECTED | LVIS_FOCUSED,
+                              LVIS_SELECTED | LVIS_FOCUSED);
+        app->selection_changed();
+    }
+    close_dragged_files(app);
+    std::vector<std::wstring> paths;
+    for (int index = ListView_GetNextItem(app->list, -1, LVNI_SELECTED);
+         index >= 0;
+         index = ListView_GetNextItem(app->list, index, LVNI_SELECTED)) {
+        if (size_t(index) >= app->shown.size()) continue;
+        const Row& row = app->shown[index];
+        if (row.legacy || !row.id || row.status != L"completed" ||
+            row.path.empty())
+            continue;
+        const DWORD attributes = GetFileAttributesW(row.path.c_str());
+        if (attributes == INVALID_FILE_ATTRIBUTES ||
+            (attributes & FILE_ATTRIBUTE_DIRECTORY))
+            continue;
+        const HANDLE handle = CreateFileW(
+            row.path.c_str(), 0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+            OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (handle == INVALID_HANDLE_VALUE) continue;
+        app->dragged_files.push_back({row.id, row.path, handle});
+        paths.push_back(row.path);
+    }
+    if (paths.empty()) {
+        close_dragged_files(app);
+        return;
+    }
+    auto* data = new FileDropData(std::move(paths));
+    auto* source = new FileDropSource();
+    DWORD effect = DROPEFFECT_NONE;
+    DoDragDrop(data, source, DROPEFFECT_COPY | DROPEFFECT_MOVE, &effect);
+    source->Release();
+    data->Release();
+    finish_file_drag(app);
 }
 
 LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
@@ -11553,16 +14994,16 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
             return 0;
         }
         case WM_REFRESH_DONE:
-            if (app->refresh_wait_window &&
-                IsWindow(app->refresh_wait_window))
-                DestroyWindow(app->refresh_wait_window);
-            app->refresh();
+            stop_refresh_wait(app, false);
             return 0;
         case WM_UPDATED:
             app->reap();
             finish_download_removals(app);
             app->refresh();
             prompt_for_awaiting_rows(app);
+            // Discover matching new rows before the queue runs, so claim and
+            // reservation observe the same state.
+            scan_refresh_candidates(app);
             advance_queue(app);
             return 0;
         case WM_COMMAND:
@@ -12129,6 +15570,10 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
                     row.path.substr(row.path.find_last_of(L'\\') + 1);
                 long long id = native.add(row);
                 if (!id) return 0;
+                // Python _redownload marks the replacement as resumed so a
+                // failure can offer to refresh its address.
+                app->resumed_for_error.insert(id);
+                app->error_shown.erase(id);
                 if (native.request_start(id)) {
                     bool running = false;
                     for (const auto& info : native.queues())
@@ -12142,62 +15587,7 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
             }
             if (LOWORD(wparam) == ID_REFRESH_ADDRESS) {
                 const Row* selected_row = app->selected();
-                if (!selected_row || selected_row->legacy ||
-                    app->is_running(selected_row->id)) return 0;
-                if (selected_row->status != L"paused" &&
-                    selected_row->status != L"error" &&
-                    selected_row->status != L"canceled" &&
-                    selected_row->status != L"queued") return 0;
-                Row row = *selected_row;
-                std::wstring source = !row.source_url.empty()
-                    ? row.source_url
-                    : referer_from_headers(row.headers);
-                Store native(app->native_path);
-                if (source.empty()) {
-                    std::wstring page;
-                    if (!prompt_number(hwnd, L"", page,
-                            L"Enter the web page where this download was captured:",
-                            L"Original download page")) return 0;
-                    while (!page.empty() &&
-                           (page.front() == L' ' || page.front() == L'\t'))
-                        page.erase(page.begin());
-                    while (!page.empty() &&
-                           (page.back() == L' ' || page.back() == L'\t'))
-                        page.pop_back();
-                    if (!valid_url(page)) {
-                        MessageBoxW(hwnd,
-                            L"Enter a http:// or https:// page URL.",
-                            L"MyDM", MB_ICONWARNING);
-                        return 0;
-                    }
-                    source = page;
-                    native.set_job_info(row.id, row.description, source,
-                                        row.category, row.created_at, L"",
-                                        L"", L"", L"", row.prompt_kind);
-                }
-                if (referer_from_headers(row.headers).empty()) {
-                    std::wstring headers = row.headers;
-                    if (!headers.empty() &&
-                        !headers.ends_with(L"\n")) headers += L"\r\n";
-                    headers += L"Referer: " + source + L"\r\n";
-                    native.update_url(row.id, row.url, headers, Store::UrlSource::local_edit);
-                    row.headers = headers;
-                }
-                row.source_url = source;
-                if (app->manual_refresh_worker.joinable())
-                    app->manual_refresh_worker.join();
-                app->manual_refresh_stop = false;
-                long long id = row.id;
-                show_refresh_waiting_window(app, row.filename);
-                app->manual_refresh_worker = std::thread([app, id] {
-                    Store db(app->native_path);
-                    Row current = db.find(id);
-                    if (current.id != id) return;
-                    refresh_expired_link(app, current, db,
-                                         app->manual_refresh_stop);
-                    PostMessageW(app->window, WM_REFRESH_DONE, 0, 0);
-                    PostMessageW(app->window, WM_UPDATED, 0, 0);
-                });
+                if (selected_row) request_refresh_address(app, hwnd, *selected_row, true);
                 return 0;
             }
             if (LOWORD(wparam) == ID_MOVE_RENAME) {
@@ -12288,12 +15678,19 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
                     moved.filename =
                         picked.substr(picked.find_last_of(L"\\/") + 1);
                     moved.path = picked;
-                    std::wstring old_partial = app->partial_path(row);
-                    std::wstring new_partial = app->partial_path(moved);
-                    if (GetFileAttributesW(old_partial.c_str()) !=
-                        INVALID_FILE_ATTRIBUTES)
+                    std::wstring old_partial = s8_operable_partial(app, native, row);
+                    // Same rule as the context-menu move: a stored identity
+                    // stays with the job; a legacy path follows the name.
+                    std::wstring new_partial = row.partial_path.empty()
+                        ? app->legacy_partial_path(moved) : old_partial;
+                    if (old_partial != new_partial &&
+                        GetFileAttributesW(old_partial.c_str()) !=
+                        INVALID_FILE_ATTRIBUTES) {
                         ok = MoveFileExW(old_partial.c_str(),
-                                         new_partial.c_str(), 0) != FALSE;
+                                         new_partial.c_str(),
+                                         MOVEFILE_REPLACE_EXISTING) != FALSE;
+                        if (ok) native.set_partial_path(row.id, new_partial);
+                    }
                 }
                 if (!ok) {
                     MessageBoxW(hwnd, L"Could not move the file.", L"MyDM",
@@ -12393,6 +15790,12 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
                      row->status == L"queued")) {
                     Store native(app->native_path);
                     if (native.request_start(row->id)) {
+                        // Python _resumed_for_error: a failure after an
+                        // explicit resume may offer a link refresh.
+                        if (row->status == L"error") {
+                            app->resumed_for_error.insert(row->id);
+                            app->error_shown.erase(row->id);
+                        }
                         bool running = false;
                         for (const auto& info : native.queues())
                             if (info.name == row->queue) running = info.running;
@@ -12793,6 +16196,11 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
                 }
                 return 0;
             }
+            if (notice->idFrom == ID_LIST && notice->code == LVN_BEGINDRAG) {
+                auto* drag = reinterpret_cast<NMLISTVIEW*>(lparam);
+                begin_file_drag(app, drag->iItem);
+                return 0;
+            }
             if (notice->idFrom == ID_LIST && notice->code == LVN_ITEMCHANGED) {
                 app->selection_changed();
                 return 0;
@@ -12986,6 +16394,9 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
             return 0;
         case WM_DESTROY:
             KillTimer(hwnd, 1);
+            // A drag is synchronous, but never leak a handle if the window is
+            // destroyed while one is still held.
+            close_dragged_files(app);
             // Release the DPI-bound image lists (and their cached shell
             // icon indexes) with the window instead of at process exit.
             if (app->tree)
@@ -13193,7 +16604,10 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t*, int show) {
         queued.filename = L"selected.bin";
         queued.path = L"C:\\test\\selected.bin";
         queued.queue = L"Stopped";
+        queued.size = 77;
         long long selected = test.add(queued);
+        // A known size supplied by the Add URL preview must reach the insert.
+        bool size_ok = selected && test.find(selected).size == 77;
         bool queue_ok = test.save_queue(L"Stopped", 1, false) &&
                         selected && test.request_start(selected) &&
                         test.find(selected).status == L"queued" &&
@@ -13203,9 +16617,23 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t*, int show) {
         bool remains_stopped = false;
         for (const auto& info : test.queues())
             if (info.name == L"Stopped") remains_stopped = !info.running;
+        // Terminal error detail: persisted code/message are sanitized (no
+        // URL path/query, credentials or header secrets), and a retry/start
+        // clears them again.
+        bool error_ok = selected &&
+            test.fail(selected, 0, 0,
+                      L"HTTP 403 https://user:pw@example.test/x?token=secret",
+                      L"NEEDS_REFRESH") &&
+            test.find(selected).error_code == L"NEEDS_REFRESH" &&
+            test.find(selected).error_message.find(L"secret") == std::wstring::npos &&
+            test.find(selected).error_message.find(L"token=") == std::wstring::npos &&
+            test.find(selected).error_message.find(L"user:pw") == std::wstring::npos &&
+            test.request_start(selected) &&
+            test.find(selected).error_code.empty() &&
+            test.find(selected).error_message.empty();
         Row restored = test.find(id);
         int result = settings_ok && speed_ok && queue_ok && remains_stopped &&
-                      id && restored.done == 25 &&
+                      error_ok && size_ok && id && restored.done == 25 &&
                      restored.size == 100 && restored.path == row.path &&
                      restored.speed_limit == 131072 ? 0 : 2;
         LocalFree(argv);
@@ -13216,6 +16644,258 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t*, int show) {
         int result = run_python_migration(argc, argv);
         LocalFree(argv);
         return result;
+    }
+    // Test hook: run exactly one sync recheck synchronously against the given
+    // database (local HTTP fixtures only) and exit 3 when the job was not a
+    // due sync member, 0 otherwise.
+    if (argv && argc == 4 && wcscmp(argv[1], L"--sync-check") == 0) {
+        SyncCheckSettings settings;
+        settings.native_path = argv[2];
+        Store store(settings.native_path);
+        settings.proxy_url = store.setting("proxy_url");
+        settings.proxy_bypass = store.setting("proxy_bypass");
+        settings.ignore_last_modified =
+            store.setting("ignore_last_modified") == L"1";
+        SyncCheckResult result = run_sync_check(settings, number(argv[3]));
+        LocalFree(argv);
+        return result == SyncCheckResult::none ? 3 : 0;
+    }
+    // Test hook: S8 partial identity/ownership against a scratch database
+    // (never the live app state). Exit 0 only when every expectation holds.
+    if (argv && argc == 4 && wcscmp(argv[1], L"--s8-partial") == 0) {
+        App probe;
+        probe.native_path = argv[2];
+        const std::wstring sentinel = argv[3];
+        probe.temp_dir = sentinel + L"\\temp";
+        CreateDirectoryW(probe.temp_dir.c_str(), nullptr);
+        Store store(probe.native_path);
+        int result = 0;
+        auto expect = [&](bool condition) { if (!condition) result = 1; };
+        auto make_row = [&](const std::wstring& folder,
+                            const std::wstring& name) {
+            CreateDirectoryW((sentinel + L"\\" + folder).c_str(), nullptr);
+            Row row;
+            row.url = L"https://example.test/" + folder + L"/" + name;
+            row.filename = name;
+            row.path = sentinel + L"\\" + folder + L"\\" + name;
+            row.queue = L"Default";
+            row.id = store.add(row);
+            return row;
+        };
+        Row a = make_row(L"one", L"a.bin");
+        Row b = make_row(L"two", L"a.bin");
+        const std::wstring owned = probe.temp_dir + L"\\a.bin.part";
+        expect(store.set_partial_path(a.id, owned));
+        {
+            HANDLE handle = CreateFileW(owned.c_str(), GENERIC_WRITE, 0,
+                nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+            DWORD written = 0;
+            if (handle != INVALID_HANDLE_VALUE) {
+                WriteFile(handle, "resume", 6, &written, nullptr);
+                CloseHandle(handle);
+            }
+        }
+        // B has no identity: it must never resolve to A's owned file.
+        expect(probe.partial_path(store.find(b.id)).empty());
+        // An unowned legacy partial is adopted with its bytes intact.
+        Row c = make_row(L"three", L"c.bin");
+        const std::wstring legacy_c =
+            probe.legacy_partial_path(store.find(c.id));
+        {
+            HANDLE handle = CreateFileW(legacy_c.c_str(), GENERIC_WRITE, 0,
+                nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+            DWORD written = 0;
+            if (handle != INVALID_HANDLE_VALUE) {
+                WriteFile(handle, "legacy", 6, &written, nullptr);
+                CloseHandle(handle);
+            }
+        }
+        Row fresh_c = store.find(c.id);
+        expect(probe.ensure_partial_path(fresh_c, store));
+        expect(store.find(c.id).partial_path == legacy_c);
+        expect(s8_existing_file_size(legacy_c) == 6);
+        // A legacy file owned by another row is never adopted.
+        Row d = make_row(L"four", L"d.bin");
+        Row e = make_row(L"five", L"d.bin");
+        const std::wstring owned_d = probe.temp_dir + L"\\d.bin.part";
+        expect(store.set_partial_path(d.id, owned_d));
+        {
+            HANDLE handle = CreateFileW(owned_d.c_str(), GENERIC_WRITE, 0,
+                nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+            if (handle != INVALID_HANDLE_VALUE) CloseHandle(handle);
+        }
+        Row fresh_e = store.find(e.id);
+        expect(probe.ensure_partial_path(fresh_e, store));
+        expect(store.find(e.id).partial_path != owned_d);
+        // Persistence plus idempotent re-open (migration probes run again).
+        expect(store.set_last_modified(a.id,
+            L"Sun, 06 Nov 1994 08:49:37 GMT"));
+        {
+            Store again(probe.native_path);
+            expect(again.valid());
+            expect(again.find(a.id).partial_path == owned);
+            expect(again.find(a.id).last_modified ==
+                   L"Sun, 06 Nov 1994 08:49:37 GMT");
+        }
+        LocalFree(argv);
+        return result;
+    }
+    // Test hook: S9 shared destination / thread default / duplicate
+    // classifier against a scratch database and sentinel directory (never
+    // the live app state). Exit 0 only when every expectation holds.
+    if (argv && argc == 4 && wcscmp(argv[1], L"--s9-unify") == 0) {
+        App probe;
+        probe.native_path = argv[2];
+        const std::wstring sentinel = argv[3];
+        CreateDirectoryW(sentinel.c_str(), nullptr);
+        Store store(probe.native_path);
+        int result = 0;
+        auto expect = [&](bool condition) { if (!condition) result = 1; };
+        // Unset threads resolve to the configured default (never the SQL
+        // column default) on both insert paths, and clamp 1..32.
+        {
+            expect(store.set_setting("threads", L"5"));
+            Row unset;
+            unset.url = L"https://example.test/threads.bin";
+            unset.filename = L"threads.bin";
+            unset.path = sentinel + L"\\threads.bin";
+            long long unset_id = store.add(unset);
+            Row capture_unset = unset;
+            capture_unset.filename = L"threads-capture.bin";
+            capture_unset.path = sentinel + L"\\threads-capture.bin";
+            long long capture_id =
+                store.add_capture(capture_unset, "s9-threads");
+            Row explicit_choice = unset;
+            explicit_choice.filename = L"threads-choice.bin";
+            explicit_choice.path = sentinel + L"\\threads-choice.bin";
+            explicit_choice.threads = 3;
+            long long choice_id = store.add(explicit_choice);
+            expect(unset_id && capture_id && choice_id);
+            expect(store.find(unset_id).threads == 5);
+            expect(store.find(capture_id).threads == 5);
+            expect(store.find(choice_id).threads == 3);
+            expect(store.set_setting("threads", L"99"));
+            Row high = unset;
+            high.filename = L"threads-high.bin";
+            high.path = sentinel + L"\\threads-high.bin";
+            long long high_id = store.add(high);
+            expect(high_id && store.find(high_id).threads == 32);
+            expect(store.set_setting("threads", L"8"));
+        }
+        // One category destination policy; unsafe/absolute folders fall
+        // back to the root exactly like the manual add, and the same name
+        // in different categories does not collide.
+        {
+            const std::wstring base = sentinel + L"\\root";
+            CreateDirectoryW(base.c_str(), nullptr);
+            expect(store.set_setting("categories", L""));
+            std::wstring video, music, general, unsafe_folder, absolute_folder;
+            expect(category_destination(store, base, L"clip.mp4", L"Video",
+                L"https://example.test/clip.mp4", 0, video));
+            expect(category_destination(store, base, L"clip.mp4", L"Music",
+                L"https://example.test/clip.mp4", 0, music));
+            expect(category_destination(store, base, L"file.mp4", L"General",
+                L"https://example.test/file.mp4", 0, general));
+            expect(store.set_setting("categories",
+                L"[{\"name\":\"Evil\",\"folder\":\"..\\\\escape\"},"
+                L"{\"name\":\"Abs\",\"folder\":\"C:\\\\Windows\"}]"));
+            expect(category_destination(store, base, L"x.bin", L"Evil",
+                L"https://example.test/x.bin", 0, unsafe_folder));
+            expect(category_destination(store, base, L"x.bin", L"Abs",
+                L"https://example.test/x.bin", 0, absolute_folder));
+            std::wstring base_resolved;
+            path_under_root(base, base, &base_resolved);
+            expect(folded(video) == folded(base_resolved + L"\\Video"));
+            expect(folded(music) == folded(base_resolved + L"\\Music"));
+            expect(folded(video) != folded(music));
+            expect(folded(general) == folded(base_resolved + L"\\Video"));
+            expect(folded(unsafe_folder) == folded(base_resolved));
+            expect(folded(absolute_folder) == folded(base_resolved));
+            expect(store.set_setting("categories", L""));
+        }
+        // One shared duplicate classifier: same name+dir decides in_list
+        // regardless of URL, URL only selects same_url, a different folder is
+        // not a duplicate, automatic paths number instead of prompting and
+        // never overwrite an existing file.
+        {
+            const std::wstring dir = sentinel + L"\\dups";
+            CreateDirectoryW(dir.c_str(), nullptr);
+            Row first;
+            first.url = L"https://example.test/same.bin";
+            first.filename = L"same.bin";
+            first.path = dir + L"\\same.bin";
+            first.origin = L"manual";
+            long long first_id = store.add(first);
+            auto same = classify_output(store, dir, L"same.bin", first.url);
+            auto other_url = classify_output(store, dir, L"same.bin",
+                                             L"https://example.test/other.bin");
+            auto other_dir = classify_output(store, sentinel + L"\\elsewhere",
+                                             L"same.bin", first.url);
+            std::wstring numbered = automatic_output(store, dir, L"same.bin",
+                                                     first.url);
+            expect(first_id != 0);
+            expect(same.kind == ui_parity::DuplicateKind::in_list_duplicate);
+            expect(same.same_url);
+            expect(same.prompt_kind == ui_parity::DuplicatePromptKind::same_url);
+            expect(other_url.kind ==
+                   ui_parity::DuplicateKind::in_list_duplicate);
+            expect(!other_url.same_url);
+            expect(other_dir.kind == ui_parity::DuplicateKind::none);
+            expect(folded(numbered) == folded(dir + L"\\same (1).bin"));
+            expect(GetFileAttributesW(numbered.c_str()) ==
+                   INVALID_FILE_ATTRIBUTES);
+            HANDLE handle = CreateFileW((dir + L"\\disk.bin").c_str(),
+                GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+                FILE_ATTRIBUTE_NORMAL, nullptr);
+            if (handle != INVALID_HANDLE_VALUE) CloseHandle(handle);
+            std::wstring disk_pick = automatic_output(
+                store, dir, L"disk.bin", L"https://example.test/disk.bin");
+            expect(folded(disk_pick) == folded(dir + L"\\disk (1).bin"));
+            expect(GetFileAttributesW(disk_pick.c_str()) ==
+                   INVALID_FILE_ATTRIBUTES);
+        }
+        LocalFree(argv);
+        return result;
+    }
+    // Test hook: run the File Info dialog size probe for one persisted row
+    // against a local fixture and print only the byte count. No header,
+    // cookie or authorization value is ever echoed to stdout.
+    // Test hook: adopt a moved completed file into a scratch database through
+    // the same guarded Store transaction the Explorer drag-out uses. Exit 0
+    // when adopted, 4 when nothing changed (wrong row/path, active job or a
+    // file pair that cannot be verified). Prints the outcome only.
+    if (argv && argc == 6 && wcscmp(argv[1], L"--s10b-adopt") == 0) {
+        Store native(argv[2]);
+        const bool adopted = native.adopt_moved_file(
+            number(argv[3]), argv[4], argv[5]);
+        printf("%s\n", adopted ? "adopted" : "no-change");
+        fflush(stdout);
+        LocalFree(argv);
+        return adopted ? 0 : 4;
+    }
+    if (argv && argc == 4 && wcscmp(argv[1], L"--file-info-probe") == 0) {
+        Store store(argv[3]);
+        Row row = store.find(number(argv[2]));
+        if (!row.id) {
+            LocalFree(argv);
+            return 3;
+        }
+        App probe;
+        probe.native_path = argv[3];
+        probe.site_logins = load_site_logins(store);
+        probe.proxy_url = store.setting("proxy_url");
+        probe.proxy_bypass = store.setting("proxy_bypass");
+        const std::wstring agent = store.setting("manual_user_agent");
+        probe.user_agent = agent.empty()
+            ? std::wstring(L"MyDM Native Preview/0.1") : agent;
+        const long long size = probe_size_authenticated(
+            row.url, probe_replay_headers(&probe, row.url, row.headers),
+            probe.user_agent, probe.proxy_url, probe.proxy_bypass,
+            row.origin == L"manual");
+        printf("%lld\n", size);
+        fflush(stdout);
+        LocalFree(argv);
+        return 0;
     }
     if (argv && argc == 5 && wcscmp(argv[1], L"--download") == 0) {
         App probe;
@@ -13233,6 +16913,9 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t*, int show) {
         probe.site_logins = load_site_logins(store);
         probe.proxy_url = store.setting("proxy_url");
         probe.proxy_bypass = store.setting("proxy_bypass");
+        probe.use_server_date = store.setting("server_file_date") == L"1";
+        probe.ignore_last_modified =
+            store.setting("ignore_last_modified") == L"1";
         long long id = store.add(row);
         if (id) {
             std::atomic<bool> stop{false};
@@ -13250,12 +16933,22 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t*, int show) {
         probe.site_logins = load_site_logins(store);
         probe.proxy_url = store.setting("proxy_url");
         probe.proxy_bypass = store.setting("proxy_bypass");
+        probe.use_server_date = store.setting("server_file_date") == L"1";
+        probe.ignore_last_modified =
+            store.setting("ignore_last_modified") == L"1";
         Row row = store.find(id);
         if (!id || row.id != id ||
             (row.status != L"paused" && row.status != L"error")) {
             LocalFree(argv);
             return 3;
         }
+        // Only a real configured download root may re-route a finished file.
+        // Faking one from the row's parent made finalize append the category
+        // to an already-routed path (Downloads\Video\Video).
+        probe.folder = store.setting("download_dir");
+        // GUI startup applies every persisted per-job limit; a CLI resume
+        // must do the same so the transfer can be throttled/interrupted.
+        if (row.speed_limit > 0) probe.limiter.set_job(id, row.speed_limit);
         std::atomic<bool> stop{false};
         run_download(&probe, id, stop);
         int result = store.find(id).status == L"completed" ? 0 : 4;
@@ -13333,6 +17026,18 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t*, int show) {
             if (row.speed_limit > 0) app.limiter.set_job(row.id, row.speed_limit);
         }
         app.queues = native.queues();
+        // Python DownloadEngine.__init__ restores every queue's persisted
+        // running flag and its scheduler loop always ticks afterwards. Open
+        // the native scheduler gate here for the same state: a queue left
+        // running resumes, and a queue with a schedule stays eligible for an
+        // in-window or start_on_startup fire. An explicit manual Stop still
+        // wins, and schedule_active() keeps gating downloads by window.
+        for (const auto& info : app.queues)
+            if (!info.manual_stopped &&
+                (info.running || !info.schedule.empty())) {
+                app.queue_running = true;
+                break;
+            }
         if (app.queues.empty())
             app.queues.push_back({L"Default", app.max_concurrent, true});
         std::wstring agent = native.setting("manual_user_agent");
@@ -13340,6 +17045,9 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t*, int show) {
         app.proxy_url = native.setting("proxy_url");
         app.proxy_bypass = native.setting("proxy_bypass");
         app.temp_dir = native.setting("temp_dir");
+        app.use_server_date = native.setting("server_file_date") == L"1";
+        app.ignore_last_modified =
+            native.setting("ignore_last_modified") == L"1";
         // sort_key is loaded (with 9-index translation) by the main
         // window's column-layout loader in WM_CREATE.
         app.sort_ascending = native.setting("sort_ascending") != L"0";
@@ -13390,6 +17098,9 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t*, int show) {
         }
     }
     CreateDirectoryW(app.folder.c_str(), nullptr);
+    // S10b drag-out uses OLE; initialize once on the UI thread (CLI hooks
+    // return above and never need it).
+    if (FAILED(OleInitialize(nullptr))) return 1;
     INITCOMMONCONTROLSEX controls{sizeof(controls), ICC_LISTVIEW_CLASSES | ICC_TREEVIEW_CLASSES};
     InitCommonControlsEx(&controls);
     WNDCLASSW klass{};
@@ -13402,12 +17113,18 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t*, int show) {
     // class brush would briefly expose a white toolbar on invalidation.
     klass.hbrBackground = nullptr;
     klass.lpszClassName = L"MyDMNativePreview";
-    if (!RegisterClassW(&klass)) return 1;
+    if (!RegisterClassW(&klass)) {
+        OleUninitialize();
+        return 1;
+    }
     HWND window = CreateWindowW(klass.lpszClassName, L"MyDM Beta",
         main_window_geometry::style,
         window_x, window_y, window_width, window_height,
         nullptr, nullptr, instance, &app);
-    if (!window) return 1;
+    if (!window) {
+        OleUninitialize();
+        return 1;
+    }
     HICON small_icon = static_cast<HICON>(LoadImageW(
         instance, MAKEINTRESOURCEW(1), IMAGE_ICON,
         icon_px_for_dpi(dpi_system()), icon_px_for_dpi(dpi_system()),
@@ -13450,6 +17167,17 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t*, int show) {
             PostMessageW(window, WM_COMMAND, ID_ADD, reinterpret_cast<LPARAM>(app.add));
         }
     }
+    // Python's scheduler starts ticking during engine startup. Run the first
+    // pass here (window and controls exist) instead of waiting for the 10s
+    // WM_TIMER: a persisted running queue resumes immediately and the
+    // one-shot start_on_startup pass is consumed exactly once per process.
+    // A refresh wait is UI-only and cannot survive a restart.  Clear legacy
+    // persisted keys (and stale mailbox secrets) before the queue runs.
+    {
+        Store store(app.native_path);
+        if (store.valid()) clear_refresh_wait_settings(store);
+    }
+    advance_queue(&app);
     MSG message;
     ACCEL accel[] = {{FVIRTKEY | FCONTROL, 'F', ID_FIND},
                      {FVIRTKEY, VK_F3, ID_FIND_NEXT},
@@ -13473,5 +17201,6 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t*, int show) {
     if (keys) DestroyAcceleratorTable(keys);
     if (small_icon) DestroyIcon(small_icon);
     if (single) CloseHandle(single);
+    OleUninitialize();
     return 0;
 }

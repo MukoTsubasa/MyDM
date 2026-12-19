@@ -2088,15 +2088,22 @@ class NativePreviewTests(unittest.TestCase):
             lambda p=proc: (p.kill(), p.wait()) if p.poll() is None else None)
         routed = (pathlib.Path(env["USERPROFILE"]) / "Downloads" / "Compressed" /
                   "archive.zip")
+        # The routed file appears when finalize moves it, before the completed
+        # status is persisted; file existence is not a completion signal.
+        # Poll for the persisted (status, path) pair the test is about.
         deadline = time.monotonic() + 12
-        while not routed.exists() and time.monotonic() < deadline:
+        state = None
+        while time.monotonic() < deadline:
+            if routed.exists() and db.exists():
+                with closing(sqlite3.connect(db)) as conn:
+                    state = conn.execute(
+                        "SELECT status,path FROM native_jobs").fetchone()
+                if state == ("completed", str(routed)):
+                    break
             time.sleep(.05)
         self.assertTrue(routed.exists())
         self.assertEqual(read_bytes_shared(routed), DATA)
-        with closing(sqlite3.connect(db)) as conn:
-            self.assertEqual(conn.execute(
-                "SELECT status,path FROM native_jobs").fetchone(),
-                ("completed", str(routed)))
+        self.assertEqual(state, ("completed", str(routed)))
         import ctypes
         from ctypes import wintypes
         user32 = ctypes.WinDLL("user32", use_last_error=True)
@@ -2582,11 +2589,10 @@ class NativePreviewTests(unittest.TestCase):
         self.assertEqual(len(rows), 1)
         self.assertEqual(rows[0][0], "my-report.pdf")
         self.assertEqual(rows[0][3:], (2, 128 * 1024))
-        # A small response may complete and be category-routed before this
-        # query; an in-flight job still points at the original download root.
-        expected_parent = (download_dir / "Documents"
-                           if rows[0][2] == "completed" else download_dir)
-        self.assertEqual(pathlib.Path(rows[0][1]).parent, expected_parent)
+        # The destination/category is resolved before the duplicate check
+        # (Python destination_for), so the job starts in its category folder.
+        self.assertEqual(pathlib.Path(rows[0][1]).parent,
+                         download_dir / "Documents")
         user32.IsWindow.argtypes = (wintypes.HWND,)
         deadline = time.monotonic() + 5
         while user32.IsWindow(dialog) and time.monotonic() < deadline:
@@ -3209,11 +3215,19 @@ class NativePreviewTests(unittest.TestCase):
         proc = subprocess.Popen((str(EXE), "--ui-test"), env=env)
         self.addCleanup(
             lambda p=proc: (p.kill(), p.wait()) if p.poll() is None else None)
-        partial = temp_dir / "settings-check.bin.part"
+        # S8 durable partial identity: with temp_dir set the work file lives
+        # in a per-job folder under it (temp_dir\mydm-<id>\<name>.part), so
+        # look for the name anywhere below temp_dir instead of the legacy
+        # flat path.
+        partial = None
         deadline = time.monotonic() + 6
-        while not partial.exists() and time.monotonic() < deadline:
-            time.sleep(.05)
-        self.assertTrue(partial.exists(), "temp_dir was not used for partial bytes")
+        while partial is None and time.monotonic() < deadline:
+            matches = list(temp_dir.rglob("settings-check.bin.part"))
+            if matches:
+                partial = matches[0]
+            else:
+                time.sleep(.05)
+        self.assertIsNotNone(partial, "temp_dir was not used for partial bytes")
         output = pathlib.Path(env["USERPROFILE"]) / "Downloads" / "settings-check.bin"
         deadline = time.monotonic() + 12
         while not output.exists() and time.monotonic() < deadline:

@@ -68,8 +68,13 @@
 #include <bcrypt.h>
 
 #include "zip_extract.h"
+#include "full_package_update.h"
+#ifdef MYDM_UPDATER_TEST_HANDOFF
+#include "update_handoff.h"
+#endif
 
 #include <cstdint>
+#include <filesystem>
 #include <cstdio>
 #include <cstdlib>
 #include <string>
@@ -144,6 +149,34 @@ bool copy_overwrite_w(const std::wstring& src, const std::wstring& dest) {
     return ok;
 }
 
+bool sha256_handle_w(HANDLE file, std::string& hex_out) {
+    hex_out.clear();
+    if (!file || file == INVALID_HANDLE_VALUE) return false;
+    BCRYPT_ALG_HANDLE alg = nullptr;
+    BCRYPT_HASH_HANDLE hash = nullptr;
+    bool ok = BCryptOpenAlgorithmProvider(&alg, BCRYPT_SHA256_ALGORITHM,
+                                          nullptr, 0) == 0 &&
+              BCryptCreateHash(alg, &hash, nullptr, 0, nullptr, 0, 0) == 0;
+    std::vector<unsigned char> buf(64 * 1024);
+    while (ok) {
+        DWORD got = 0;
+        if (!ReadFile(file, buf.data(), DWORD(buf.size()), &got, nullptr)) { ok = false; break; }
+        if (got == 0) break;
+        if (BCryptHashData(hash, buf.data(), got, 0) != 0) { ok = false; break; }
+    }
+    unsigned char digest[32];
+    if (ok) ok = BCryptFinishHash(hash, digest, sizeof(digest), 0) == 0;
+    if (hash) BCryptDestroyHash(hash);
+    if (alg) BCryptCloseAlgorithmProvider(alg, 0);
+    if (!ok) return false;
+    static const char* kHex = "0123456789abcdef";
+    hex_out.resize(64);
+    for (size_t i = 0; i < sizeof(digest); ++i) {
+        hex_out[2 * i] = kHex[digest[i] >> 4];
+        hex_out[2 * i + 1] = kHex[digest[i] & 0xf];
+    }
+    return true;
+}
 bool sha256_file_w(const std::wstring& path, std::string& hex_out) {
     hex_out.clear();
     HANDLE file = CreateFileW(path.c_str(), GENERIC_READ,
@@ -210,6 +243,8 @@ struct WrapperArgs {
     std::string sha256;      // may be empty -> plan will refuse
     std::string payload;     // may be empty -> target basename
     std::string target_db;   // may be empty -> db rollback skipped
+    std::string full_package; // --full-package <expected-version>
+    bool restart = false;
     DWORD wait_timeout_ms = 120000;
     DWORD health_timeout_ms = 30000;
     bool ok = true;
@@ -220,7 +255,7 @@ struct WrapperArgs {
 WrapperArgs strip_wrapper_flags(const std::vector<std::string>& argv,
                                 std::vector<std::string>& core) {
     WrapperArgs w;
-    bool have_sha = false, have_payload = false, have_tdb = false;
+    bool have_sha = false, have_payload = false, have_tdb = false, have_full = false;
     bool have_wait = false, have_health = false;
     for (size_t i = 0; i < argv.size(); ++i) {
         const std::string& tok = argv[i];
@@ -230,8 +265,14 @@ WrapperArgs strip_wrapper_flags(const std::vector<std::string>& argv,
         if (tok == "--sha256") { dst = &w.sha256; seen = &have_sha; }
         else if (tok == "--payload") { dst = &w.payload; seen = &have_payload; }
         else if (tok == "--target-db") { dst = &w.target_db; seen = &have_tdb; }
+        else if (tok == "--full-package") { dst = &w.full_package; seen = &have_full; }
         else if (tok == "--wait-timeout-ms") { timeout_dst = &w.wait_timeout_ms; seen = &have_wait; }
         else if (tok == "--health-timeout-ms") { timeout_dst = &w.health_timeout_ms; seen = &have_health; }
+        else if (tok == "--restart") {
+            if (w.restart) { w.ok = false; return w; }
+            w.restart = true;
+            continue;
+        }
         else { core.push_back(tok); continue; }
         if (*seen || i + 1 >= argv.size() || argv[i + 1].rfind("--", 0) == 0) {
             w.ok = false;
@@ -256,7 +297,9 @@ bool run_health_self_test(const std::wstring& target_exe,
                           const std::wstring& health_db,
                           DWORD timeout_ms, DWORD& exit_code_out) {
     exit_code_out = 0;
-    DeleteFileW(health_db.c_str()); // stale probe db must not pass us
+    if (GetFileAttributesW(health_db.c_str()) != INVALID_FILE_ATTRIBUTES &&
+            !DeleteFileW(health_db.c_str()))
+        return false; // a locked stale db must not count as a fresh health result
     ensure_parent_w(health_db);
     std::wstring command = L"\"" + target_exe + L"\" --self-test \"" +
                            health_db + L"\"";
@@ -293,6 +336,29 @@ bool run_health_self_test(const std::wstring& target_exe,
 } // namespace
 
 int wmain(int argc, wchar_t** argv) {
+#ifdef MYDM_UPDATER_TEST_HANDOFF
+    if (argc == 2 && !wcscmp(argv[1], L"--test-handoff")) {
+        update_handoff::Input in;
+        in.pid = 4242;
+        in.helper = "C:\\Users\\u\\AppData\\Local\\MyDM\\updater\\MyDMUpdater.exe";
+        in.target = "C:\\Program Files\\MyDM\\MyDM.exe";
+        in.staged = "C:\\Users\\u\\AppData\\Local\\MyDM\\updates\\MyDM-1.1.0.zip";
+        in.backupExe = "C:\\Users\\u\\AppData\\Local\\MyDM\\backups\\MyDM.exe";
+        in.backupDb = "C:\\Users\\u\\AppData\\Local\\MyDM\\backups\\db.bak";
+        in.healthDb = "C:\\Users\\u\\AppData\\Local\\MyDM\\health.sqlite3";
+        in.targetDb = "C:\\Users\\u\\AppData\\Local\\MyDM\\downloads.sqlite3";
+        in.sha256 = std::string(64, 'a');
+        in.version = "1.1.0";
+        in.cwd = L"C:\\Users\\u\\AppData\\Local\\MyDM\\updater";
+        in.restart = true;
+        auto ok = update_handoff::build(in, false);
+        auto refused = update_handoff::build(in, true);
+        std::printf("cwd=%s\n", wide8(ok.cwd).c_str());
+        for (const auto& arg : ok.args) std::printf("arg=%s\n", arg.c_str());
+        std::printf("refused=%s\n", refused.ok ? "no" : wide8(refused.failure).c_str());
+        return ok.ok && !refused.ok ? 0 : 1;
+    }
+#endif
     std::vector<std::string> tokens;
     for (int i = 1; i < argc; ++i) tokens.push_back(wide8(argv[i]));
     std::vector<std::string> core;
@@ -317,6 +383,37 @@ int wmain(int argc, wchar_t** argv) {
     std::wstring target_db = utf8w(wrap.target_db);
     std::string payload = !wrap.payload.empty()
         ? wrap.payload : basename_of_any(args.target_exe);
+
+    if (!wrap.full_package.empty()) {
+        full_package_update::Request request;
+        request.install = std::filesystem::path(target).parent_path();
+        request.target = target;
+        request.staged = staged;
+        request.backupExe = backup_exe;
+        request.backupDb = backup_db;
+        request.healthDb = health_db;
+        request.database = target_db;
+        request.expectedVersion = utf8w(wrap.full_package);
+        request.expectedSha256 = utf8w(wrap.sha256);
+        request.restart = wrap.restart;
+        request.pid = args.pid;
+        request.waitTimeoutMs = wrap.wait_timeout_ms;
+        request.healthTimeoutMs = wrap.health_timeout_ms;
+        request.hash = [](HANDLE file, std::string& out) {
+            return sha256_handle_w(file, out);
+        };
+        request.health = [](const std::filesystem::path& exe,
+                            const std::filesystem::path& db,
+                            DWORD timeout, DWORD& code) {
+            return run_health_self_test(exe.wstring(), db.wstring(), timeout, code);
+        };
+        std::string detail;
+        int code = full_package_update::run(request, detail);
+        if (code) note("full_package", detail);
+        else std::fprintf(stderr, "mydm-detached: ok full-package target=%s\n",
+                          args.target_exe.c_str());
+        return code;
+    }
 
     // The plan builder needs the parent-backups fact; measure it now so
     // a missing backup gets its own exit class instead of a generic

@@ -1,0 +1,39 @@
+#include <winres.h>
+// The wizard manifest is embedded by build_setup.ps1 so the same dialog
+// resources can be linked into the requireAdministrator production wizards
+// and the asInvoker, sandbox-only test wizards.
+1 ICON "app.ico"
+100 DIALOGEX 0, 0, 332, 228
+STYLE DS_SETFONT | DS_MODALFRAME | WS_CAPTION | WS_SYSMENU
+CAPTION "Install MyDM Native Beta"
+FONT 9, "Segoe UI"
+BEGIN
+    LTEXT "Install MyDM Native Beta", 101, 12, 10, 307, 15
+    LTEXT "Destination folder:", 102, 12, 30, 307, 11
+    EDITTEXT 103, 12, 43, 250, 15, ES_AUTOHSCROLL
+    PUSHBUTTON "&Browse...", 104, 266, 42, 54, 17
+    LTEXT "", 105, 12, 64, 308, 12
+    AUTORADIOBUTTON "&Update existing installation", 106, 12, 78, 140, 13, WS_GROUP
+    AUTORADIOBUTTON "&Overwrite / repair installation", 107, 155, 78, 164, 13
+    AUTOCHECKBOX "Create &Desktop shortcut", 108, 12, 97, 305, 13, WS_GROUP
+    AUTOCHECKBOX "Create &Start Menu folder", 109, 12, 114, 305, 13
+    AUTOCHECKBOX "&Register browser native host", 110, 12, 131, 305, 13
+    AUTOCHECKBOX "&Launch on Windows startup", 111, 12, 148, 305, 13
+    AUTOCHECKBOX "Open &MyDM after install", 112, 12, 165, 305, 13
+    CONTROL "", 113, "msctls_progress32", WS_CHILD | NOT WS_VISIBLE, 12, 80, 308, 12
+    LTEXT "", 114, 12, 101, 308, 81
+    PUSHBUTTON "Cancel", IDCANCEL, 196, 198, 58, 18
+    DEFPUSHBUTTON "&Install", IDOK, 261, 198, 59, 18
+END
+120 DIALOGEX 0, 0, 290, 149
+STYLE DS_SETFONT | DS_MODALFRAME | WS_CAPTION | WS_SYSMENU
+CAPTION "Uninstall MyDM Native Beta"
+FONT 9, "Segoe UI"
+BEGIN
+    LTEXT "Uninstall MyDM Native Beta", 101, 12, 10, 265, 15
+    LTEXT "", 102, 12, 31, 266, 34
+    AUTOCHECKBOX "&Keep settings and download history", 108, 12, 68, 260, 14
+    LTEXT "Downloaded files and the Python Beta will be preserved.", 105, 12, 88, 266, 23
+    DEFPUSHBUTTON "&Uninstall", IDOK, 151, 119, 60, 18
+    PUSHBUTTON "Cancel", IDCANCEL, 218, 119, 60, 18
+END

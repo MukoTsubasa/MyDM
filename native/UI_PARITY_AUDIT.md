@@ -1,5 +1,14 @@
 # UI parity audit — live Python UI vs native preview
 
+> **Status update (18 December 2026):** Retained as a historical log. For
+> current packaged Edge/Chromium extension and native-host claims
+> (native-only `com.mydm.host`, popup status wording, size kinds,
+> manual/bulk durable-ack rules, cold-start sync and extension-only
+> staging), [`BROWSER_EXTENSION.md`](BROWSER_EXTENSION.md) is
+> authoritative; earlier popup/desktop-window/HTTP-link statements below
+> are superseded where they conflict. Nothing here clears the parity gate
+> or claims a native rebuild.
+
 > **Historical log, not the current parity verdict.** Several early tables
 > below predate stages K–N and some "implemented" entries only assert
 > structural similarity. See `UI_PARITY_REMEDIATION_PLAN.md` for the current

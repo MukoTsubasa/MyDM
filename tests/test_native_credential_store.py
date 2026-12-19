@@ -29,6 +29,8 @@ import unittest
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
+# The Python reference implementation now lives under old-python-build/.
+sys.path.insert(0, str(ROOT / "old-python-build"))
 from core.credentials import decrypt, make_blob  # noqa: E402
 
 HARNESS = r"""
