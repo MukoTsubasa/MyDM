@@ -647,9 +647,30 @@ inline HlsPlaylist parse_hls(std::string_view text, const std::string& base) {
     } else if (out.segments.empty()) throw Error("HLS playlist contains no media segments");
     return out;
 }
-inline const Variant& select_variant(const HlsPlaylist& playlist) {
+// Height from a "WIDTHxHEIGHT" RESOLUTION label; 0 when absent/unparseable.
+inline unsigned variant_height(const std::string& resolution) {
+    size_t x = resolution.find_first_of("xX");
+    if (x == std::string::npos || x + 1 >= resolution.size()) return 0;
+    unsigned height = 0;
+    for (size_t i = x + 1; i < resolution.size(); ++i) {
+        if (!std::isdigit(static_cast<unsigned char>(resolution[i]))) break;
+        height = height * 10 + unsigned(resolution[i] - '0');
+    }
+    return height;
+}
+// Variants are bandwidth-sorted. max_height == 0 keeps the old behaviour
+// (highest bandwidth). With a cap, the highest-bandwidth variant at or below
+// it wins; if the cap excludes everything, the lowest variant is used so a
+// download still happens instead of failing.
+inline const Variant& select_variant(const HlsPlaylist& playlist,
+                                     unsigned max_height = 0) {
     if (!playlist.master || playlist.variants.empty()) throw Error("not an HLS master playlist");
-    return playlist.variants.front();
+    if (max_height == 0) return playlist.variants.front();
+    for (const Variant& v : playlist.variants) {
+        unsigned height = variant_height(v.resolution);
+        if (height == 0 || height <= max_height) return v;
+    }
+    return playlist.variants.back();
 }
 // Build the reload descriptor for one media-playlist snapshot. `playlist_url`
 // must be the final (post-redirect) URL the snapshot was fetched from.
@@ -964,7 +985,8 @@ inline std::string render(std::string_view templ, uint64_t number, uint64_t time
 // (minimumUpdatePeriod subset/bound, Period start/duration subset) and
 // rejects unknown MPD types; segment expansion/selection is identical.
 inline DashPlan parse_dash_impl(std::string_view text, const std::string& base,
-                                bool allow_dynamic_live) {
+                                bool allow_dynamic_live,
+                                unsigned max_height = 0) {
     detail::Xml xml(text);
     size_t root = xml.nodes[0].children[0];
     const std::string mpd_type = xml.get(root, "type");
@@ -1014,7 +1036,8 @@ inline DashPlan parse_dash_impl(std::string_view text, const std::string& base,
         if (n.name == "ContentProtection")
             throw Error("DRM-protected DASH is not supported");
     size_t adaptation = 0, best = 0, populated_sets = 0;
-    uint64_t bandwidth = 0;
+    size_t adaptation_any = 0, best_any = 0;
+    uint64_t bandwidth = 0, bandwidth_any = 0;
     for (size_t a : xml.nodes[period].children) {
         if (xml.nodes[a].name != "AdaptationSet") continue;
         bool contains_representation = false;
@@ -1022,11 +1045,22 @@ inline DashPlan parse_dash_impl(std::string_view text, const std::string& base,
             if (xml.nodes[r].name != "Representation") continue;
             contains_representation = true;
             uint64_t bw = detail::get_number(xml, r, "bandwidth", 0);
-            if (!best || bw > bandwidth) { best = r; adaptation = a; bandwidth = bw; }
+            if (!best_any || bw > bandwidth_any) {
+                best_any = r; adaptation_any = a; bandwidth_any = bw;
+            }
+            // height may sit on the Representation or be inherited from the
+            // AdaptationSet; an unknown height never excludes a candidate.
+            unsigned height = unsigned(detail::get_number(xml, r, "height", 0));
+            if (!height) height = unsigned(detail::get_number(xml, a, "height", 0));
+            bool within_cap = max_height == 0 || height == 0 || height <= max_height;
+            if (within_cap && (!best || bw > bandwidth)) {
+                best = r; adaptation = a; bandwidth = bw;
+            }
         }
         if (contains_representation) ++populated_sets;
     }
-    if (!best) throw Error("MPD contains no Representation");
+    if (!best_any) throw Error("MPD contains no Representation");
+    if (!best) { best = best_any; adaptation = adaptation_any; bandwidth = bandwidth_any; }
     if (populated_sets > 1)
         throw Error("DASH multiple AdaptationSets require A/V muxing");
     DashPlan plan;
@@ -1394,21 +1428,24 @@ inline DashPlan parse_dash_impl(std::string_view text, const std::string& base,
     return plan;
 }
 // Legacy static-only entry: dynamic MPDs still fail closed here.
-inline DashPlan parse_dash(std::string_view text, const std::string& base) {
-    return parse_dash_impl(text, base, false);
+inline DashPlan parse_dash(std::string_view text, const std::string& base,
+                           unsigned max_height = 0) {
+    return parse_dash_impl(text, base, false, max_height);
 }
 // Live entry: dynamic (and static) MPDs, with the strict DashLiveDescriptor
 // parsing described on DashLiveDescriptor. Segment expansion and
 // Representation selection are exactly parse_dash()'s.
-inline DashPlan parse_dash_live(std::string_view text, const std::string& base) {
-    return parse_dash_impl(text, base, true);
+inline DashPlan parse_dash_live(std::string_view text, const std::string& base,
+                                unsigned max_height = 0) {
+    return parse_dash_impl(text, base, true, max_height);
 }
 
 // fetch(url) must return {manifest_text, final_redirected_url}. Keep the
 // caller's headers, cookies, limits, cancellation, and redirect policy in
 // that callback. The initial manifest is already fetched by the caller.
 template <typename Fetch>
-ManifestPlan plan_manifest(std::string text, std::string final_url, Fetch fetch) {
+ManifestPlan plan_manifest(std::string text, std::string final_url, Fetch fetch,
+                           unsigned max_height = 0) {
     for (size_t depth = 0; depth < 4; ++depth) {
         cap(text);
         // Validate the supplied final URL before resolving any child URI.
@@ -1416,7 +1453,7 @@ ManifestPlan plan_manifest(std::string text, std::string final_url, Fetch fetch)
         std::string leading = trim(text);
         if (starts(leading, "\xef\xbb\xbf")) leading.erase(0, 3);
         if (!leading.empty() && leading[0] == '<') {
-            DashPlan dash = parse_dash(text, final_url);
+            DashPlan dash = parse_dash(text, final_url, max_height);
             ManifestPlan plan;
             plan.kind = "dash";
             plan.source_url = final_url;
@@ -1444,7 +1481,7 @@ ManifestPlan plan_manifest(std::string text, std::string final_url, Fetch fetch)
             plan.complete = hls.end_list;
             return plan;
         }
-        std::string requested = select_variant(hls).url;
+        std::string requested = select_variant(hls, max_height).url;
         auto response = fetch(requested);
         text = std::move(response.first);
         final_url = response.second.empty() ? requested : std::move(response.second);
@@ -1556,9 +1593,10 @@ inline AssemblyPlan to_assembly_plan(const ManifestPlan& plan) {
 // DRM, dynamic DASH, or any unsupported construct -- fail closed.
 template <typename Fetch>
 AssemblyPlan build_assembly_plan(std::string text, std::string final_url,
-                                 Fetch fetch) {
+                                 Fetch fetch, unsigned max_height = 0) {
     return to_assembly_plan(plan_manifest(std::move(text),
-                                          std::move(final_url), fetch));
+                                          std::move(final_url), fetch,
+                                          max_height));
 }
 
 // DASH live entry point (least-invasive split: build_assembly_plan above

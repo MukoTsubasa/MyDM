@@ -41,6 +41,18 @@ int main() {
     assert(master.master && master.variants.size() == 2);
     assert(select_variant(master).url == "https://cdn.example/x/hi.m3u8?x=1");
     assert(select_variant(master).bandwidth == 12);
+    // Max-resolution cap: highest variant at/below the cap, default unchanged.
+    assert(variant_height("1920x1080") == 1080);
+    assert(variant_height("1920X720") == 720);
+    assert(variant_height("") == 0 && variant_height("garbage") == 0);
+    auto capped = parse_hls(
+        "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=900,RESOLUTION=1920x1080\nhi.m3u8\n"
+        "#EXT-X-STREAM-INF:BANDWIDTH=500,RESOLUTION=1280x720\nmid.m3u8\n"
+        "#EXT-X-STREAM-INF:BANDWIDTH=200,RESOLUTION=640x360\nlo.m3u8\n", base);
+    assert(select_variant(capped).bandwidth == 900);           // no cap
+    assert(select_variant(capped, 720).bandwidth == 500);      // at/below cap
+    assert(select_variant(capped, 1080).bandwidth == 900);
+    assert(select_variant(capped, 100).bandwidth == 200);      // nothing fits: lowest
     auto live = parse_hls(
         "#EXTM3U\r\n#EXT-X-MEDIA-SEQUENCE:87\r\n"
         "#EXT-X-KEY:METHOD=AES-128,URI=\"keys/a&amp;b\",IV=0x2\r\n"
@@ -219,6 +231,17 @@ int main() {
         "media=\"l-$Number$.m4s\"/></Representation></AdaptationSet></Period></MPD>",
         base);
     assert(multi.representation_id == "long" && multi.segments.size() == 10);
+    // Max-resolution cap for DASH representations (height on Representation).
+    const std::string mixed =
+        "<MPD><Period><AdaptationSet>"
+        "<Representation id=\"uhd\" bandwidth=\"900\" height=\"2160\">"
+        "<SegmentList><SegmentURL media=\"a.m4s\"/></SegmentList></Representation>"
+        "<Representation id=\"hd\" bandwidth=\"500\" height=\"720\">"
+        "<SegmentList><SegmentURL media=\"b.m4s\"/></SegmentList></Representation>"
+        "</AdaptationSet></Period></MPD>";
+    assert(parse_dash(mixed, base).representation_id == "uhd");
+    assert(parse_dash(mixed, base, 1080).representation_id == "hd");
+    assert(parse_dash(mixed, base, 100).representation_id == "uhd"); // nothing fits
     // Without durations the first Period is the deterministic fallback.
     auto multi_no_span = parse_dash(
         "<MPD><Period><AdaptationSet><Representation id=\"first\" "

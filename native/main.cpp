@@ -7115,9 +7115,17 @@ std::string run_media_job(App* app, const Row& row, Store& db,
             throw media_parity::Error("manifest fetch failed");
         return {text, utf8(final_url)};
     };
+    // Optional "max_resolution" setting (height in pixels; empty/0 = no cap).
+    // Only lowers the picked variant/representation; default behaviour is
+    // unchanged when the setting is absent.
+    unsigned max_height = 0;
+    {
+        std::wstring cap = db.setting("max_resolution");
+        if (!cap.empty()) max_height = unsigned(_wtoi(cap.c_str()));
+    }
     try {
         plan = media_parity::build_assembly_plan(
-            manifest, utf8(manifest_final), fetch_manifest);
+            manifest, utf8(manifest_final), fetch_manifest, max_height);
     } catch (const media_parity::Error&) {
         // Dynamic DASH fails closed in build_assembly_plan; retry through
         // the dedicated live-plan entry point (still fail-closed for HLS
