@@ -131,6 +131,8 @@ Streaming follow-ups:
 - Multi-Period DASH selects the longest Period (live still refuses it).
 - An optional `max_resolution` setting caps the chosen HLS variant / DASH
   Representation height; absent/0 keeps the old highest-bandwidth behaviour.
+  The setting and selection plumbing exist, but there is no File Info picker
+  control for it yet (the dialog UI is part of the deferred UI-parity work).
 - Not done: separate audio/video track download and mux (3.3). `AssemblyPlan`
   is a single byte stream with no track model, so this is a larger design
   change than the other items and was left out deliberately.
