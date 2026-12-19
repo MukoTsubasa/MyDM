@@ -2,6 +2,8 @@
 build/
 dist/
 native/out/
+# Local consolidated work area (build sentinels, temp caches, release workspaces)
+.work/
 *.spec.bak
 
 # Compiled/bytecode caches
