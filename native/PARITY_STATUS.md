@@ -162,3 +162,22 @@ Streaming follow-ups:
 - Verified: zig syntax check (no new warnings), 153-test broad batch and the
   full Python discover suite. Windows-only EXE/bridge tests were skipped (no
   isolated build); the real two-volume copy is a Windows-only manual check.
+
+## 20 December 2026 — completion popup, source link, expired-link refresh
+
+- The "Download complete" popup no longer auto-closes after 8 s; it stays
+  until the user opens the file/folder, dismisses it, or turns notifications
+  off.
+- In File Properties, "The web page from which this file was obtained" is a
+  clickable link (hand cursor, `SS_NOTIFY`) for every row, legacy included, and
+  prefers the page captured by the browser over a Referer fallback.
+- Expired signed links are refreshed from the captured page. When the page
+  only repeats the durable URL (a `get_file`-style link), the durable URL is
+  re-probed once so a fresh signed redirect is obtained, without mutating the
+  stored URL or partial. The existing browser-assisted refresh and the
+  once-per-attempt bound are unchanged.
+- Verified with a local loopback fixture up to 6 MiB: an expired link (403) is
+  refreshed from the page, the fresh link is probed and the 6 MiB file
+  completes with the reported size. No real site is contacted. Source
+  invariants cover the popup, the link and the bounded fallback; the actual
+  link click is UI-only and not automated.

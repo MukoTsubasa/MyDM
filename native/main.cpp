@@ -4700,14 +4700,13 @@ LRESULT CALLBACK done_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
                 nullptr, nullptr);
             SendMessageW(control, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
         }
-        SetTimer(hwnd, 1, 8000, nullptr);
+        // No auto-close timer: the completion popup stays until the user acts
+        // (open, don't-show-again, verify, or close), so a finished download is
+        // never dismissed before it can be read.
         return 0;
     }
     if (!state) return DefWindowProcW(hwnd, msg, wparam, lparam);
     switch (msg) {
-        case WM_TIMER:
-            DestroyWindow(hwnd);
-            return 0;
         case WM_COMMAND:
             if (LOWORD(wparam) == ID_DONE_OPEN) {
                 ShellExecuteW(hwnd, L"open", state->path.c_str(), nullptr, nullptr,
@@ -8016,7 +8015,19 @@ bool refresh_expired_link(App* app, Row& row, Store& db, std::atomic<bool>& stop
             best_total = total;
         }
     }
-    if (!have_best) return false;
+    if (!have_best) {
+        // The captured page may only repeat the durable URL (a KVS get_file
+        // link). Requesting it again is itself a refresh: it re-issues a fresh
+        // signed redirect. Probe it once; if it now answers with the same
+        // total, the caller's retry re-requests it. No DB mutation here.
+        long long total = 0;
+        std::wstring validator;
+        Row durable = row;
+        if (probe_segment_source(app, durable, total, validator) &&
+            (!row.size || !total || total == row.size))
+            return true;
+        return false;
+    }
     // A fingerprint is only a candidate selector, not a content validator.
     // Existing single-stream bytes and segment checkpoints can be retained
     // only if the same validator and both known lengths agree.
@@ -13503,11 +13514,11 @@ void open_properties_dialog(App* app, const Row& selected) {
     for (const auto& pair : parse_replay_headers(row.headers))
         input.headers[utf8(pair.first)] = utf8(pair.second);
     PropertiesCtx ctx{app, row};
-    if (!row.legacy) {
-        input.callback_context = &ctx;
-        input.move_callback = &properties_move;
-        input.open_url_callback = &properties_open_link;
-    }
+    input.callback_context = &ctx;
+    // The source-page link is clickable for every row, legacy included: it
+    // only opens the captured page in the browser and never touches the DB.
+    input.open_url_callback = &properties_open_link;
+    if (!row.legacy) input.move_callback = &properties_move;
     auto result = ui_dialogs2::show_file_properties_dialog(app->window, input);
     if (result.saved && result.description_changed && !row.legacy) {
         Store store(app->native_path);

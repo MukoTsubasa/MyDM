@@ -1913,6 +1913,14 @@ inline LRESULT CALLBACK file_properties_proc(HWND hwnd, UINT msg,
         if (state->description) SetFocus(state->description);
         return 0;
     }
+    if (msg == WM_SETCURSOR && state->input.open_url_callback &&
+        source_is_link(state->input.source_url)) {
+        // Hand cursor over the clickable source-page link.
+        if (reinterpret_cast<HWND>(wparam) == GetDlgItem(hwnd, kPropsSource)) {
+            SetCursor(LoadCursorW(nullptr, IDC_HAND));
+            return TRUE;
+        }
+    }
     if (msg == WM_COMMAND) {
         int id = LOWORD(wparam);
         if (HIWORD(wparam) == STN_CLICKED && id == kPropsSource) {
