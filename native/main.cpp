@@ -1445,6 +1445,7 @@ public:
         if (row.id != id || (row.status != L"paused" &&
                               row.status != L"error" &&
                               row.status != L"awaiting" &&
+                              row.status != L"canceled" &&
                               row.status != L"queued")) {
             exec("ROLLBACK");
             return false;
@@ -1453,7 +1454,7 @@ public:
         bool ok = sql.sqlite3_prepare_v2(db,
             "UPDATE native_jobs SET status='queued',retry_count=0,"
             "next_retry_at=0,resume_override=1,error_message='',error_code='' "
-            "WHERE id=? AND status IN ('paused','error','awaiting','queued')",
+            "WHERE id=? AND status IN ('paused','error','awaiting','canceled','queued')",
             -1, &st, nullptr) == SQLITE_OK;
         if (ok) {
             sql.sqlite3_bind_int64(st, 1, id);
@@ -3839,6 +3840,7 @@ struct App {
                                 L"/" + std::to_wstring(phase.max) + L")";
             return text;
         }
+        if (phase.kind == 3) return L"Refreshing link\u2026";
         return L"";
     }
     ui_dialogs2::DropTargetWindow drop_window;
@@ -9007,7 +9009,22 @@ std::wstring header_value(const std::wstring& headers, const wchar_t* name) {
 
 void clear_signed_hint(Store& db, long long id); // defined with the hint accessors
 
+// Shows "Refreshing link..." in the Status column for exactly the lifetime of
+// the refresh, including every early return. It is an in-memory overlay, never
+// persisted, and is cleared before the refreshed attempt starts.
+struct RefreshPhaseGuard {
+    App* app;
+    long long id;
+    RefreshPhaseGuard(App* owner, long long task) : app(owner), id(task) {
+        if (app) app->set_connect_phase(id, 3);
+    }
+    ~RefreshPhaseGuard() {
+        if (app) app->set_connect_phase(id, 0);
+    }
+};
+
 bool refresh_expired_link(App* app, Row& row, Store& db, std::atomic<bool>& stop) {
+    RefreshPhaseGuard refreshing(app, row.id);
     // The job's captured source page wins; the Referer header is the
     // fallback for rows that only carry headers (Python refresh_from_source).
     std::wstring source = row.source_url;
@@ -9325,9 +9342,13 @@ void download(App* app, long long id, std::atomic<bool>& stop,
     Store db(app->native_path);
     Row row = db.find(id);
     if (row.status == L"error" && !app->shutdown && !stop && max_retries > 0 &&
+        row.error_code != L"NEEDS_REFRESH" &&
+        row.error_code != L"AUTH_REQUIRED" &&
         row.retry_count < max_retries) {
         // Matches the Python scheduler: 30, 60, 120, 240 second backoff, capped
         // at five minutes, with the failure recorded before the job is queued.
+        // Expired/auth links are excluded: retrying the same URL cannot fix
+        // them, and the error plus the refresh offer must surface immediately.
         int retries = row.retry_count + 1;
         int shift = std::min(retries - 1, 3);
         double delay = 30.0;
@@ -9398,9 +9419,12 @@ void progress_toggle_pause(void* ctx, const std::string& task_id) {
         Store native(app->native_path);
         Row before = native.find(id);
         if (native.request_start(id)) {
-            // Starting from an error is an explicit resume (Python
-            // _resumed_for_error): the next failure may offer a refresh.
-            if (before.status == L"error") {
+            // Any explicit resume of a non-completed row (paused, error,
+            // canceled or queued) is a user action (Python _resumed_for_error):
+            // the next failure may offer a refresh. Scheduler/queue starts
+            // never set this, so no dialog appears unbidden.
+            if (before.status == L"paused" || before.status == L"error" ||
+                before.status == L"canceled" || before.status == L"queued") {
                 app->resumed_for_error.insert(id);
                 app->error_shown.erase(id);
             }
@@ -17414,12 +17438,18 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
                 const Row* row = app->selected();
                 if (row && !row->legacy && !app->is_running(row->id) &&
                     (row->status == L"paused" || row->status == L"error" ||
+                     row->status == L"canceled" ||
                      row->status == L"queued")) {
                     Store native(app->native_path);
                     if (native.request_start(row->id)) {
-                        // Python _resumed_for_error: a failure after an
-                        // explicit resume may offer a link refresh.
-                        if (row->status == L"error") {
+                        // Python _resumed_for_error: every explicit user
+                        // resume of a non-completed row may offer a link
+                        // refresh if the next attempt fails. Auto-starts do
+                        // not take this path.
+                        if (row->status == L"paused" ||
+                            row->status == L"error" ||
+                            row->status == L"canceled" ||
+                            row->status == L"queued") {
                             app->resumed_for_error.insert(row->id);
                             app->error_shown.erase(row->id);
                         }

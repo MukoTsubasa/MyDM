@@ -9,6 +9,7 @@ Python reference: core/downloader.py (_classify_error, run's refresh retry),
 app/main.py (_show_download_error, refresh loop).
 """
 
+import ctypes
 import os
 import pathlib
 import re
@@ -17,8 +18,10 @@ import sqlite3
 import subprocess
 import tempfile
 import threading
+import time
 import unittest
 from contextlib import closing
+from ctypes import wintypes
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 
@@ -139,7 +142,9 @@ class SourceInvariantTests(unittest.TestCase):
         # one refresh retry -- each bounded to a single call.
         self.assertEqual(run.count("run_download_once("), 3)
         self.assertEqual(run.count("run_download_once(app, id, stop, hint)"), 1)
-        self.assertEqual(run.count("refreshable_error(row)"), 1)
+        # Two bounded uses: learning the hint's expiry age and the single
+        # durable re-resolve after the hint is dropped.
+        self.assertEqual(run.count("refreshable_error(row)"), 2)
 
     def test_peer_progress_is_fresh_per_attempt_and_busy_retry_is_bounded(self):
         transfer = self.text[self.text.index("SegmentResult transfer_segment("):]
@@ -278,6 +283,22 @@ class SourceInvariantTests(unittest.TestCase):
         self.assertIn("request_refresh_address(app, app->window, row, false)",
                       self.text)
         self.assertNotIn("manual_refresh_worker", self.text)
+
+    def test_refresh_phase_is_shown_in_the_status_column(self):
+        guard = self.text[self.text.index("struct RefreshPhaseGuard"):]
+        guard = guard[:guard.index("bool refresh_expired_link(")]
+        self.assertIn("set_connect_phase(id, 3)", guard)
+        self.assertIn("set_connect_phase(id, 0)", guard)
+        refresh = self.text[self.text.index("bool refresh_expired_link("):]
+        refresh = refresh[:refresh.index("void run_download(")]
+        self.assertIn("RefreshPhaseGuard refreshing(app, row.id);", refresh)
+        self.assertIn('if (phase.kind == 3) return L"Refreshing link', self.text)
+
+    def test_queue_retry_excludes_expired_and_auth_links(self):
+        retry = self.text[self.text.index("void download(App* app"):]
+        retry = retry[:retry.index("bool App::start(")]
+        self.assertIn('row.error_code != L"NEEDS_REFRESH"', retry)
+        self.assertIn('row.error_code != L"AUTH_REQUIRED"', retry)
 
 
 class _Handler(BaseHTTPRequestHandler):
@@ -460,6 +481,166 @@ class NativeErrorParityExecutableTests(unittest.TestCase):
         self.assertNotIn("http://", row["error_message"])
         self.assertNotIn("token=", row["error_message"])
         self.assertLessEqual(len(row["error_message"]), 243)
+
+    def test_explicit_resume_offers_refresh_on_403(self):
+        """A user-resumed paused job that hits 403 gets the refresh offer.
+
+        The durable link always answers 403 and the source page only repeats
+        that same link, so the refresh cannot silently repair the row. The
+        dialog must therefore be the MB_YESNO refresh offer, never the plain
+        MB_ICONERROR box, and the expired link must not enter the queue-level
+        scheduled retry.
+        """
+        server = self.start_server(status=403)
+        # The UI uses the profile database, not the standalone CLI path.
+        self.db = (pathlib.Path(self.env["LOCALAPPDATA"]) / "MyDM" /
+                   "native-preview.sqlite3")
+        self.db.parent.mkdir()
+        job_id = self.insert_job(server, status="paused")
+        with closing(sqlite3.connect(self.db)) as connection:
+            # Manual jobs are the only ones trusted with a loopback fixture.
+            connection.execute(
+                "UPDATE native_jobs SET origin='manual' WHERE id=?", (job_id,))
+            connection.execute(
+                "INSERT OR REPLACE INTO native_queues"
+                "(name,max_active,running,max_retries,manual_stopped) "
+                "VALUES('Default',3,1,2,0)")
+            connection.commit()
+        proc = subprocess.Popen([str(EXE), "--ui-test"], env=self.env)
+        self.addCleanup(
+            lambda: (proc.kill(), proc.wait()) if proc.poll() is None else None)
+
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        enum_cb = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND,
+                                    wintypes.LPARAM)
+        user32.EnumWindows.argtypes = (enum_cb, wintypes.LPARAM)
+        user32.GetWindowThreadProcessId.argtypes = (
+            wintypes.HWND, ctypes.POINTER(wintypes.DWORD))
+        user32.GetClassNameW.argtypes = (wintypes.HWND, wintypes.LPWSTR,
+                                         ctypes.c_int)
+        user32.IsWindowVisible.argtypes = (wintypes.HWND,)
+        user32.IsWindow.argtypes = (wintypes.HWND,)
+        user32.GetDlgItem.argtypes = (wintypes.HWND, ctypes.c_int)
+        user32.GetDlgItem.restype = wintypes.HWND
+        user32.SendMessageW.argtypes = (
+            wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM)
+        user32.SendMessageW.restype = wintypes.LPARAM
+        user32.PostMessageW.argtypes = (
+            wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM)
+
+        def find_window(class_name, timeout):
+            deadline = time.monotonic() + timeout
+            while time.monotonic() < deadline:
+                found = []
+
+                @enum_cb
+                def record(hwnd, _):
+                    pid = wintypes.DWORD()
+                    user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+                    if pid.value != proc.pid:
+                        return True
+                    name = ctypes.create_unicode_buffer(128)
+                    user32.GetClassNameW(hwnd, name, len(name))
+                    if (name.value == class_name and
+                            user32.IsWindowVisible(hwnd)):
+                        found.append(hwnd)
+                    return True
+
+                user32.EnumWindows(record, 0)
+                if found:
+                    return found[0]
+                time.sleep(.05)
+            return None
+
+        window = find_window("MyDMNativePreview", 8)
+        self.assertTrue(window, "preview window did not appear")
+        listing = user32.GetDlgItem(window, 103)
+        self.assertTrue(listing, "download list did not appear")
+        deadline = time.monotonic() + 8
+        while (user32.SendMessageW(listing, 0x1004, 0, 0) == 0 and
+               time.monotonic() < deadline):
+            time.sleep(.05)
+        self.assertGreaterEqual(
+            user32.SendMessageW(listing, 0x1004, 0, 0), 1,
+            "the paused job never reached the download list")
+
+        class LVITEM(ctypes.Structure):
+            _fields_ = [
+                ("mask", wintypes.UINT),
+                ("iItem", ctypes.c_int),
+                ("iSubItem", ctypes.c_int),
+                ("state", wintypes.UINT),
+                ("stateMask", wintypes.UINT),
+                ("pszText", wintypes.LPWSTR),
+                ("cchTextMax", ctypes.c_int),
+                ("iImage", ctypes.c_int),
+                ("lParam", wintypes.LPARAM),
+            ]
+
+        item = LVITEM()
+        item.mask = 0x0002  # LVIF_STATE
+        item.iItem = 0
+        item.state = 0x0003  # LVIS_FOCUSED | LVIS_SELECTED
+        item.stateMask = 0x0003
+        # Cross-process SendMessage does not marshal the LVITEM pointer, so
+        # place the struct in the target process before sending it.
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.OpenProcess.restype = wintypes.HANDLE
+        kernel32.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL,
+                                         wintypes.DWORD)
+        kernel32.VirtualAllocEx.restype = ctypes.c_void_p
+        kernel32.VirtualAllocEx.argtypes = (
+            wintypes.HANDLE, ctypes.c_void_p, ctypes.c_size_t,
+            wintypes.DWORD, wintypes.DWORD)
+        kernel32.WriteProcessMemory.argtypes = (
+            wintypes.HANDLE, ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_size_t, ctypes.POINTER(ctypes.c_size_t))
+        kernel32.VirtualFreeEx.argtypes = (
+            wintypes.HANDLE, ctypes.c_void_p, ctypes.c_size_t,
+            wintypes.DWORD)
+        process = kernel32.OpenProcess(0x0008 | 0x0010 | 0x0020, False,
+                                       proc.pid)
+        self.assertTrue(process, "could not open the preview process")
+        remote = kernel32.VirtualAllocEx(process, None, ctypes.sizeof(item),
+                                        0x3000, 0x04)  # COMMIT, READWRITE
+        self.assertTrue(remote, "could not allocate remote LVITEM")
+        written = ctypes.c_size_t()
+        self.assertTrue(kernel32.WriteProcessMemory(
+            process, remote, ctypes.byref(item), ctypes.sizeof(item),
+            ctypes.byref(written)))
+        user32.SendMessageW(listing, 0x102B, 0, remote)
+        kernel32.VirtualFreeEx(process, remote, 0, 0x8000)  # RELEASE
+        kernel32.CloseHandle(process)
+        self.assertEqual(
+            user32.SendMessageW(listing, 0x1032, 0, 0), 1,  # selected count
+            "the paused job could not be selected")
+
+        user32.PostMessageW(window, 0x0111, 104, 0)  # Resume Download
+        box = find_window("#32770", 20)
+        self.assertTrue(box, "no error dialog after an explicit resume")
+        yes = user32.GetDlgItem(box, 6)  # IDYES
+        no = user32.GetDlgItem(box, 7)  # IDNO
+        ok = user32.GetDlgItem(box, 1)  # IDOK
+        self.assertTrue(yes, "refresh offer (Yes) was not shown")
+        self.assertTrue(no, "refresh offer (No) was not shown")
+        self.assertFalse(ok, "the plain error box was shown instead")
+
+        user32.SendMessageW(box, 0x0111, 7, 0)  # No: keep the job as it is
+        deadline = time.monotonic() + 5
+        while user32.IsWindow(box) and time.monotonic() < deadline:
+            time.sleep(.05)
+        self.assertFalse(user32.IsWindow(box), "refresh offer did not close")
+
+        time.sleep(.5)
+        row = self.job(job_id)
+        self.assertEqual(row["status"], "error")
+        self.assertEqual(row["error_code"], "NEEDS_REFRESH", dict(row))
+        self.assertEqual(row["retry_count"], 0,
+                         "an expired link entered the scheduled retry")
+        self.assertEqual(row["next_retry_at"], 0)
+
+        user32.PostMessageW(window, 0x0012, 0, 0)  # WM_QUIT
+        self.assertEqual(proc.wait(timeout=12), 0)
 
     def test_migration_is_idempotent_and_upgrades_a_legacy_db(self):
         self.init_db()

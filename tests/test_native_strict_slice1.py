@@ -141,8 +141,13 @@ class SourceInvariantTests(unittest.TestCase):
         block = self.region("bool try_segmented(",
                             "std::wstring resolve_url(")
         self.assertIn("all_complete", block)
+        fast = block[block.index("if (all_complete) {"):
+                     block.index("} else {", block.index("if (all_complete) {"))]
+        # The assembly-only fast path must contain no source probe at all.
+        self.assertNotIn("probe_segment_source", fast)
+        self.assertIn("s8_existing_file_size(partial)", fast)
         self.assertLess(block.index("if (all_complete)"),
-                        block.index("const bool probed = probe_segment_source"))
+                        block.index("probe_segment_source_result"))
         self.assertIn("the completed partial is missing or has the wrong size",
                       block)
 
