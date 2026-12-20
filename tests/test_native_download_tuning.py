@@ -20,29 +20,76 @@ HARNESS = r"""
 using namespace download_tuning;
 
 int main() {
-    // H4 split gating: floor when the rate is unknown, seconds-of-work when
-    // a per-worker rate is known, and at most one split per interval.
+    // H4 split gating: an idle helper takes any tail above the floor; the
+    // seconds-of-work rule only applies when every worker is busy.
     assert(split_worthwhile(kMinSplitBytes, 0.0));
     assert(!split_worthwhile(kMinSplitBytes - 1, 0.0));
-    assert(!split_worthwhile(300 * 1024, 100 * 1024.0));  // 400 KiB of work
-    assert(split_worthwhile(500 * 1024, 100 * 1024.0));
+    assert(split_worthwhile(300 * 1024, 100 * 1024.0, true));
+    assert(!split_worthwhile(300 * 1024, 300 * 1024.0, false)); // worth 450 KiB
+    assert(split_worthwhile(500 * 1024, 100 * 1024.0, false));
     assert(split_allowed_now(1000, 0));
-    assert(!split_allowed_now(1000, 500));
-    assert(split_allowed_now(4000, 500));
+    assert(!split_allowed_now(1000, 100));
+    assert(split_allowed_now(2000, 500));
 
-    // H5 connection policy: captured jobs are capped, manual keep configure,
-    // and the session step-down can only lower the result.
-    assert(connection_ceiling(8, 0, true) == kCapturedConnectionCeiling);
-    assert(connection_ceiling(8, 2, true) == 2);
-    assert(connection_ceiling(3, 0, true) == 3);
-    assert(connection_ceiling(8, 0, false) == 8);
-    assert(connection_ceiling(8, 5, false) == 5);
-    assert(step_down_ceiling(4) == 3);
-    assert(step_down_ceiling(1) == 1);
-    assert(connection_pressure_status(403));
-    assert(connection_pressure_status(429));
-    assert(connection_pressure_status(503));
-    assert(!connection_pressure_status(404));
+    // H5 connection policy: the user/host-rule count wins; only a session
+    // step-down can lower it. There is no captured-jobs default cap.
+    assert(connection_ceiling(8, 0) == 8);
+    assert(connection_ceiling(8, 2) == 2);
+    assert(connection_ceiling(3, 0) == 3);
+
+    // P1 time-bounded drain.
+    assert(!should_drain(0, 10000));
+    assert(should_drain(kWriteCoalesceBytes, 0));
+    assert(!should_drain(1024, kWriteDrainMs - 1));
+    assert(should_drain(1024, kWriteDrainMs));
+
+    // P2 group-commit decision and epoch guard.
+    assert(group_commit_due(1000, 0));
+    assert(!group_commit_due(1000, 999));
+    assert(group_commit_due(3000, 1000));
+    assert(snapshot_still_current(7, 7));
+    assert(!snapshot_still_current(7, 8));
+
+    // H5 pressure classification and step down/up rules.
+    assert(classify_pressure(403, false, true, 0) == PressureKind::expiry_403);
+    assert(classify_pressure(403, true, false, 0) == PressureKind::busy_403);
+    assert(classify_pressure(429, false, false, 0) == PressureKind::rate_limit_429);
+    assert(classify_pressure(503, false, false, 0) == PressureKind::unavailable_503);
+    assert(classify_pressure(509, false, false, 0) == PressureKind::overload_509);
+    assert(classify_pressure(0, false, false, 12002) == PressureKind::transport);
+    assert(classify_pressure(404, false, false, 0) == PressureKind::none);
+    {
+        HostPressure host;
+        // One connection can never be "too many".
+        assert(apply_connection_event(host, 8, 1, PressureKind::rate_limit_429,
+                                      1000) == 8);
+        // Expiry/hotlink 403 is not pressure.
+        assert(apply_connection_event(host, 8, 8, PressureKind::expiry_403,
+                                      2000) == 8);
+        // A real 429 steps down one level.
+        assert(apply_connection_event(host, 8, 8, PressureKind::rate_limit_429,
+                                      3000) == 7);
+        // Cooldown blocks another step.
+        assert(apply_connection_event(host, 8, 8, PressureKind::unavailable_503,
+                                      4000) == 7);
+        // Transport errors need three in the window.
+        HostPressure transport;
+        assert(apply_connection_event(transport, 8, 8, PressureKind::transport,
+                                      1000) == 8);
+        assert(apply_connection_event(transport, 8, 8, PressureKind::transport,
+                                      2000) == 8);
+        assert(apply_connection_event(transport, 8, 8, PressureKind::transport,
+                                      3000) == 7);
+        // Recovery steps up one level after a quiet period.
+        HostPressure recover;
+        recover.configured = 8;
+        recover.ceiling = 4;
+        recover.last_event = 1000;
+        recover.last_step = 1000;
+        recover.window_start = 1000;
+        assert(apply_connection_event(recover, 8, 0, PressureKind::none,
+                                      1000 + kRecoveryStableMs) == 5);
+    }
 
     // Phase 0 stall detection: maximal zero-byte runs >= 500 ms count once.
     using download_trace::Sample;
@@ -123,9 +170,12 @@ class SourceInvariantTests(unittest.TestCase):
         self.assertLess(checkpoint.index("const long long cursor = part.current;"),
                         checkpoint.index("FlushFileBuffers(file.h)"))
         self.assertIn("db.checkpoint(row.id, part.index, cursor)", checkpoint)
-        self.assertIn("download_tuning::kGroupFlushIntervalMs", checkpoint)
-        # A skipped flush persists nothing.
-        self.assertIn("if (!flushed) return true;", checkpoint)
+        # Group commit snapshots every slot's committed cursor, flushes once,
+        # then persists all of them in one transaction.
+        self.assertIn("download_tuning::group_commit_due(", checkpoint)
+        self.assertIn("db.checkpoint_many(row.id, snapshot)", checkpoint)
+        self.assertIn("download_tuning::snapshot_still_current(", checkpoint)
+        self.assertIn("state.committed", transfer)
         # Pause/handoff and finish force a flush.
         self.assertIn("checkpoint(true)", transfer)
         self.assertIn("cb.finish_segment", transfer)
@@ -157,6 +207,14 @@ class SourceInvariantTests(unittest.TestCase):
         branch = run[progressed:backoff]
         self.assertIn("continue;", branch)
         self.assertIn("kProgressReconnects", branch)
+
+    def test_progress_window_has_its_own_taskbar_progress(self):
+        dialogs2 = (ROOT / "native" / "ui_dialogs2.h").read_text(encoding="utf-8")
+        self.assertIn("WS_EX_APPWINDOW", dialogs2)
+        self.assertIn("ITaskbarList3", MAIN)
+        self.assertIn("SetProgressValue(", MAIN)
+        self.assertIn("TBPF_PAUSED", MAIN)  # yellow while paused
+        self.assertIn("TBPF_NOPROGRESS", MAIN)
 
     def test_ui_updates_are_coalesced(self):
         app = MAIN[MAIN.index("struct App {"):]

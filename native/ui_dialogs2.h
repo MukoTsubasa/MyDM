@@ -2997,8 +2997,10 @@ inline bool show_progress_dialog(HWND parent, ProgressWindow& window,
     const SIZE size = detail::progress_outer_size(input.details_visible, dpi_for_window(parent));
     int x = 0, y = 0;
     detail::centered_position(parent, size.cx, size.cy, x, y);
+    // WS_EX_APPWINDOW gives the modeless progress window its own taskbar
+    // button instead of drawing it permanently over the main GUI.
     HWND dialog = CreateWindowExW(
-        0, L"MyDMNativeProgressDialog", L"Download status",
+        WS_EX_APPWINDOW, L"MyDMNativeProgressDialog", L"Download status",
         detail::kProgressStyle, x, y, size.cx, size.cy, parent, nullptr,
         GetModuleHandleW(nullptr), &window);
     if (!dialog) return false;

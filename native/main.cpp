@@ -5,6 +5,7 @@
 #include <winhttp.h>
 #include <shellapi.h>
 #include <shlobj.h>
+#include <shobjidl.h>
 #include <ole2.h>
 #include <winsock2.h>
 #include <ws2tcpip.h>
@@ -2081,6 +2082,46 @@ public:
         if (!exec("COMMIT")) { exec("ROLLBACK"); return false; }
         return true;
     }
+    // Group commit: persist every worker's committed cursor in one
+    // transaction. A cursor already at or beyond the snapshot is not an
+    // error (a forced flush may have saved it first), so the row guard is
+    // the same monotonic one as checkpoint().
+    bool checkpoint_many(long long id,
+                         const std::vector<std::pair<int, long long>>& cursors) {
+        if (cursors.empty()) return true;
+        if (!db || !exec("BEGIN IMMEDIATE")) return false;
+        sqlite3_stmt* st = nullptr;
+        bool ok = true;
+        for (const auto& [index, current] : cursors) {
+            if (!ok) break;
+            st = nullptr;
+            ok = sql.sqlite3_prepare_v2(db,
+                "UPDATE native_segments SET current=?1 WHERE job_id=?2 AND idx=?3 "
+                "AND current<=?1 AND ?1 BETWEEN start AND end+1",
+                -1, &st, nullptr) == SQLITE_OK;
+            if (ok) {
+                sql.sqlite3_bind_int64(st, 1, current);
+                sql.sqlite3_bind_int64(st, 2, id);
+                sql.sqlite3_bind_int64(st, 3, index);
+                ok = sql.sqlite3_step(st) == SQLITE_DONE;
+            }
+            if (st) sql.sqlite3_finalize(st);
+        }
+        st = nullptr;
+        if (ok) ok = sql.sqlite3_prepare_v2(db,
+            "UPDATE native_jobs SET done=COALESCE(("
+            "SELECT SUM(current-start) FROM native_segments WHERE job_id=?),0)"
+            " WHERE id=?", -1, &st, nullptr) == SQLITE_OK;
+        if (ok) {
+            sql.sqlite3_bind_int64(st, 1, id);
+            sql.sqlite3_bind_int64(st, 2, id);
+            ok = sql.sqlite3_step(st) == SQLITE_DONE && sql.sqlite3_changes(db) == 1;
+        }
+        if (st) sql.sqlite3_finalize(st);
+        if (!ok) { exec("ROLLBACK"); return false; }
+        if (!exec("COMMIT")) { exec("ROLLBACK"); return false; }
+        return true;
+    }
     // S7 range handoff: shrink a donor row to end at cursor-1 and append the
     // yielded tail as a fresh row in ONE transaction. The donor must already
     // have committed current==cursor and end==old_end (compare-and-swap), so a
@@ -3421,6 +3462,9 @@ struct JobTrace {
     std::atomic<long long> flush_ms{0}, flush_count{0};
     std::atomic<long long> checkpoint_ms{0}, checkpoint_count{0};
     std::atomic<long long> connects{0}, splits{0};
+    std::atomic<long long> buffered_peak{0};
+    std::atomic<unsigned long long> last_commit{0};
+    std::atomic<long long> max_commit_gap_ms{0};
     std::array<std::atomic<long long>, 7> statuses{};
     std::atomic<int> phase{0}, attempt{0};
     std::mutex durations_mutex;
@@ -3447,7 +3491,10 @@ struct JobTrace {
         if (live >= 0) return live;
         return read_bytes ? read_bytes() : 0;
     }
-    void begin_live(long long done) { live_bytes.store(done); }
+    void begin_live(long long done) {
+        live_bytes.store(done);
+        last_commit.store(GetTickCount64());
+    }
     void add_live(long long count) {
         if (live_bytes.load() >= 0) live_bytes.fetch_add(count);
     }
@@ -3470,6 +3517,22 @@ struct JobTrace {
         statuses[static_cast<int>(cls)].fetch_add(1);
     }
     void set_phase(int kind, int number) { phase.store(kind); attempt.store(number); }
+    static void raise(std::atomic<long long>& target, long long value) {
+        long long seen = target.load();
+        while (value > seen &&
+               !target.compare_exchange_weak(seen, value)) {}
+    }
+    void note_buffered(long long value) { raise(buffered_peak, value); }
+    void note_commit(unsigned long long now) {
+        unsigned long long previous = last_commit.load();
+        if (previous == 0) {
+            last_commit.store(now);
+            return;
+        }
+        const long long gap = static_cast<long long>(now - previous);
+        raise(max_commit_gap_ms, gap);
+        last_commit.store(now);
+    }
 
     std::string delta_line(ULONGLONG now, std::array<long long, kMaxWorkers>& last,
                            long long& last_mutex, long long& last_flush,
@@ -3549,7 +3612,11 @@ struct JobTrace {
         }
         wait_cv.notify_all();
         if (sampler.joinable()) sampler.join();
-        const ULONGLONG elapsed = GetTickCount64() - started;
+        const ULONGLONG now = GetTickCount64();
+        const ULONGLONG elapsed = now - started;
+        if (last_commit.load() != 0)
+            raise(max_commit_gap_ms,
+                  static_cast<long long>(now - last_commit.load()));
         const long long bytes = std::max(0LL, bytes_now());
         const auto stalls = download_trace::stall_stats(samples, 500);
         std::vector<unsigned long long> flushes, ckpts;
@@ -3568,6 +3635,8 @@ struct JobTrace {
             " stalled_ms=" + std::to_string(stalls.stalled_ms) +
             " conn=" + std::to_string(connects.load()) +
             " split=" + std::to_string(splits.load()) +
+            " buffered_peak=" + std::to_string(buffered_peak.load()) +
+            " max_commit_gap_ms=" + std::to_string(max_commit_gap_ms.load()) +
             " flush_p50=" + std::to_string(download_trace::percentile(flushes, 50)) +
             " flush_p95=" + std::to_string(download_trace::percentile(flushes, 95)) +
             " flush_max=" + std::to_string(download_trace::percentile(flushes, 100)) +
@@ -3655,6 +3724,33 @@ struct App {
     // Stage-L: per-task progress windows, drop target, site logins (DPAPI),
     // toolbar customization and update-check state.
     std::map<long long, ui_dialogs2::ProgressWindow> progress_windows;
+    // Taskbar progress for each open progress window. The window's own
+    // taskbar button carries the bar, so it disappears with the window.
+    ITaskbarList3* taskbar = nullptr;
+    ITaskbarList3* taskbar_list() {
+        if (!taskbar && SUCCEEDED(CoCreateInstance(
+                CLSID_TaskbarList, nullptr, CLSCTX_INPROC_SERVER,
+                IID_ITaskbarList3, reinterpret_cast<void**>(&taskbar)))) {
+            if (FAILED(taskbar->HrInit())) {
+                taskbar->Release();
+                taskbar = nullptr;
+            }
+        }
+        return taskbar;
+    }
+    void set_taskbar_progress(HWND hwnd, double percent, bool paused,
+                              bool finished) {
+        if (!hwnd || !IsWindow(hwnd)) return;
+        ITaskbarList3* list = taskbar_list();
+        if (!list) return;
+        if (finished) {
+            list->SetProgressState(hwnd, TBPF_NOPROGRESS);
+            return;
+        }
+        list->SetProgressState(hwnd, paused ? TBPF_PAUSED : TBPF_NORMAL);
+        int value = static_cast<int>(std::clamp(percent, 0.0, 100.0) * 100.0);
+        list->SetProgressValue(hwnd, static_cast<ULONGLONG>(value), 10000);
+    }
     // In-memory Connecting / Send GET overlay (never persisted). kind: 0 none,
     // 1 connecting, 2 send_get. baseline is row.done when the attempt began, so
     // the overlay hides once payload bytes arrive.
@@ -3738,25 +3834,40 @@ struct App {
         auto it = traces.find(id);
         return it == traces.end() ? nullptr : it->second.get();
     }
-    // H5 session step-down: remembered per host only for this process.
+    // H5 session pressure history: counts and timestamps per host only.
     std::mutex host_limit_mutex;
-    std::unordered_map<std::wstring, int> host_adaptive_limits;
+    std::unordered_map<std::wstring, download_tuning::HostPressure> host_pressure;
     int adaptive_host_limit(const std::wstring& host) {
         std::lock_guard<std::mutex> lock(host_limit_mutex);
-        auto it = host_adaptive_limits.find(host);
-        return it == host_adaptive_limits.end() ? 0 : it->second;
+        auto it = host_pressure.find(host);
+        return it == host_pressure.end() ? 0 : it->second.ceiling;
     }
     void note_host_pressure(const std::wstring& url, int http_status,
-                            unsigned long win32_error) {
-        if (!download_tuning::connection_pressure_status(http_status) &&
-            win32_error == 0)
-            return;
+                            unsigned long win32_error, bool server_busy,
+                            bool expiry_class, int active, int configured) {
         const std::wstring host = url_host(url);
         if (host.empty()) return;
+        const auto kind = download_tuning::classify_pressure(
+            http_status, server_busy, expiry_class, win32_error);
         std::lock_guard<std::mutex> lock(host_limit_mutex);
-        int& limit = host_adaptive_limits[host];
-        if (limit == 0) limit = download_tuning::kCapturedConnectionCeiling;
-        limit = download_tuning::step_down_ceiling(limit);
+        auto& state = host_pressure[host];
+        download_tuning::apply_connection_event(
+            state, configured, active, kind, GetTickCount64());
+    }
+    // Periodic recovery: called from the UI refresh, steps a host back up
+    // after a quiet period and drops fully recovered entries.
+    void decay_host_limits() {
+        std::lock_guard<std::mutex> lock(host_limit_mutex);
+        const ULONGLONG now = GetTickCount64();
+        for (auto it = host_pressure.begin(); it != host_pressure.end();) {
+            auto& state = it->second;
+            if (state.configured <= 0) { ++it; continue; }
+            download_tuning::apply_connection_event(
+                state, state.configured, 0, download_tuning::PressureKind::none,
+                now);
+            if (state.ceiling == 0) it = host_pressure.erase(it);
+            else ++it;
+        }
     }
     // H7: coalesce WM_UPDATED app-wide. Terminal transitions pass force=true
     // so the final state is never dropped; the 10 s UI timer is the backstop.
@@ -3841,6 +3952,10 @@ struct App {
         shutdown = true;
         stop_all();
         join_all();
+        if (taskbar) {
+            taskbar->Release();
+            taskbar = nullptr;
+        }
     }
     bool busy() const { return active.load() > 0; }
     int active_in_queue(const std::wstring& name) {
@@ -4012,6 +4127,7 @@ struct App {
             active.load() < max_concurrent);
     }
     void refresh() {
+        decay_host_limits();
         std::unordered_set<long long> selected_native;
         std::unordered_set<std::string> selected_history;
         int focus_index = ListView_GetNextItem(list, -1, LVNI_FOCUSED);
@@ -4286,6 +4402,7 @@ struct App {
                     if (!row.legacy && row.id == it->first) found = true;
                 if (found) ++it;
                 else {
+                    set_taskbar_progress(it->second.hwnd, 0, false, true);
                     ui_dialogs2::close_progress_window(it->second);
                     it = progress_windows.erase(it);
                 }
@@ -4312,6 +4429,7 @@ struct App {
                     // error_shown marker (cleared on retry/start) dedupes the
                     // popup across every refresh tick.
                     if (existing != progress_windows.end()) {
+                        set_taskbar_progress(existing->second.hwnd, 0, false, true);
                         ui_dialogs2::close_progress_window(existing->second);
                         progress_windows.erase(existing);
                     }
@@ -4344,6 +4462,9 @@ struct App {
                     input.info_callback = &progress_info_box;
                     if (ui_dialogs2::show_progress_dialog(
                             window, inserted->second, input)) {
+                        set_taskbar_progress(inserted->second.hwnd,
+                                             snap.progress * 100.0,
+                                             row.status == L"paused", false);
                         if (minimized && inserted->second.hwnd) {
                             ShowWindow(inserted->second.hwnd, SW_HIDE);
                             inserted->second.visible = false;
@@ -4379,6 +4500,9 @@ struct App {
                 }
                 snap.ranges = !snap.segments.empty();
                 ui_dialogs2::refresh_progress_window(existing->second, snap);
+                set_taskbar_progress(existing->second.hwnd,
+                                     snap.progress * 100.0,
+                                     row.status == L"paused", false);
             }
             // A retried/started job loses its marker so a later failure is
             // announced again (Python main.py:2816-2818); a successful
@@ -6374,6 +6498,7 @@ enum class Handoff { none, requested, acked, done, failed };
 struct DynamicSlot {
     Segment seg;              // committed layout row (start/end/current)
     long long live = 0;       // owner's in-memory cursor (>= seg.current)
+    long long committed = 0;  // last cursor actually written to the file
     long long no_steal_through = -1;  // failed handoff cursor: wait for progress
     int owner = -1;           // worker id, -1 when unowned
     bool complete = false;    // no bytes left
@@ -6392,17 +6517,22 @@ struct DynamicPlan {
     // an old-representation cursor or mark its prefix complete.
     unsigned long long epoch = 0;
     std::atomic<bool> abort{false};
-    // H1 group commit: one file flush per job per interval, serialized here.
-    std::mutex flush_mutex;
+    // H1 group commit: one flusher per interval snapshots every slot's
+    // committed cursor, then persists them in one transaction.
     ULONGLONG last_flush = 0;
     // H4 split gate, guarded by mutex: rate estimate since the last split.
     ULONGLONG last_split_tick = 0;
     long long last_split_bytes = 0;
+    // H5 effective counts for this attempt (configured without the session
+    // override, and the effective value after it).
+    int host_configured = 0;
+    int host_ceiling = 0;
 };
 
 SegmentResult transfer_segment(App* app, Row row, Segment part,
                                std::atomic<bool>& abort, std::atomic<bool>& stop,
                                std::atomic<long long>& progress_counter,
+                               std::atomic<long long>& received_counter,
                                download_redirect::ResetBarrier* barrier,
                                FailureInfo* failure,
                                std::atomic<unsigned long long>* peer_epoch,
@@ -6425,32 +6555,49 @@ SegmentResult transfer_segment(App* app, Row row, Segment part,
     // BEFORE the flush, and a skipped flush persists nothing, so SQLite can
     // never record bytes that are not durable.
     auto checkpoint = [&](bool force = false) {
-        const long long cursor = part.current;
-        bool flushed = false;
-        const ULONGLONG flush_start = trace ? GetTickCount64() : 0;
         if (force) {
+            // Per-worker forced save: only this worker's cursor is published.
+            const long long cursor = part.current;
+            const ULONGLONG flush_start = trace ? GetTickCount64() : 0;
             if (!FlushFileBuffers(file.h)) return false;
-            flushed = true;
-        } else {
-            std::unique_lock<std::mutex> flush_lock(plan->flush_mutex,
-                                                   std::try_to_lock);
-            if (flush_lock.owns_lock()) {
-                const ULONGLONG now = GetTickCount64();
-                if (now - plan->last_flush >=
-                    download_tuning::kGroupFlushIntervalMs) {
-                    plan->last_flush = now;
-                    if (!FlushFileBuffers(file.h)) return false;
-                    flushed = true;
-                }
-            }
+            if (trace)
+                trace->record_flush(GetTickCount64() - flush_start);
+            std::lock_guard<std::mutex> lock(plan->mutex);
+            if (plan->epoch != part_epoch) return false;
+            const ULONGLONG checkpoint_start = trace ? GetTickCount64() : 0;
+            const bool ok = db.checkpoint(row.id, part.index, cursor);
+            if (trace)
+                trace->record_checkpoint(GetTickCount64() - checkpoint_start);
+            return ok;
         }
-        if (trace && flushed)
-            trace->record_flush(GetTickCount64() - flush_start);
-        if (!flushed) return true;  // in-memory cursor only
+        // Group commit: one worker per interval snapshots every slot's
+        // COMMITTED cursor, flushes once, then persists the snapshots in one
+        // transaction. Buffered bytes are never in this snapshot.
+        std::vector<std::pair<int, long long>> snapshot;
+        unsigned long long snapshot_epoch = 0;
+        {
+            std::lock_guard<std::mutex> lock(plan->mutex);
+            const ULONGLONG now = GetTickCount64();
+            if (!download_tuning::group_commit_due(now, plan->last_flush))
+                return true;
+            plan->last_flush = now;
+            snapshot_epoch = plan->epoch;
+            for (const DynamicSlot& state : plan->slots)
+                if (!state.complete && state.committed >= state.seg.start)
+                    snapshot.push_back({state.seg.index, state.committed});
+        }
+        if (snapshot.empty()) return true;
+        const ULONGLONG flush_start = trace ? GetTickCount64() : 0;
+        if (!FlushFileBuffers(file.h)) return false;
+        if (trace) trace->record_flush(GetTickCount64() - flush_start);
         std::lock_guard<std::mutex> lock(plan->mutex);
-        if (plan->epoch != part_epoch) return false;
+        // A reset during the flush invalidates the snapshot; abort the
+        // persist rather than overwriting the new representation.
+        if (!download_tuning::snapshot_still_current(snapshot_epoch,
+                                                     plan->epoch))
+            return true;
         const ULONGLONG checkpoint_start = trace ? GetTickCount64() : 0;
-        const bool ok = db.checkpoint(row.id, part.index, cursor);
+        const bool ok = db.checkpoint_many(row.id, snapshot);
         if (trace)
             trace->record_checkpoint(GetTickCount64() - checkpoint_start);
         return ok;
@@ -6561,6 +6708,10 @@ SegmentResult transfer_segment(App* app, Row row, Segment part,
         }
         long long attempt_start = part.current;
         long long progress_before = progress_counter.load();
+        (void)progress_before; // committed baseline kept for the audit trail
+        // "Made progress" for retry/reconnect decisions is about bytes
+        // received from the network, including ones still buffered.
+        long long received_before = received_counter.load();
         // Peer signal for this attempt only: a shared monotonic epoch plus
         // this worker's own byte count. It is NOT progress_counter, which
         // includes this segment's writes and is zeroed by reset_ex.
@@ -6611,6 +6762,7 @@ SegmentResult transfer_segment(App* app, Row row, Segment part,
             std::vector<char> pending;
             pending.reserve(download_tuning::kWriteCoalesceBytes);
             long long pending_offset = part.current;
+            ULONGLONG last_write = GetTickCount64();
             auto write_pending_locked = [&]() -> bool {
                 if (pending.empty()) return true;
                 DynamicSlot& state = plan->slots[slot];
@@ -6633,22 +6785,28 @@ SegmentResult transfer_segment(App* app, Row row, Segment part,
                 }
                 part.current = pending_offset + static_cast<long long>(size);
                 state.live = part.current;
+                // Persisted cursors come from committed bytes only.
+                state.committed = part.current;
                 pending_offset = part.current;
                 pending.clear();
+                last_write = GetTickCount64();
+                if (trace) trace->note_commit(last_write);
                 progress_counter += static_cast<long long>(size);
                 own_written += size;
                 if (peer_epoch) peer_epoch->fetch_add(size);
-                if (trace) {
-                    trace->worker_bytes[slot].fetch_add(
-                        static_cast<long long>(size));
-                    trace->add_live(static_cast<long long>(size));
-                }
                 return true;
             };
             auto flush_pending = [&]() -> bool {
                 std::lock_guard<std::mutex> lock(plan->mutex);
                 return write_pending_locked();
             };
+            // Best-effort drain on every exit path (fatal, abort, retry,
+            // connect-loop restart). Normal pause/finish already drained.
+            struct PendingGuard {
+                std::vector<char>& data;
+                std::function<bool()> flush;
+                ~PendingGuard() { if (!data.empty()) flush(); }
+            } pending_guard{pending, flush_pending};
             cb.sink = [&, last_save](const void* data, std::size_t size,
                                      std::uint64_t offset) mutable {
                 // State checks and the coalesced write share plan->mutex, so
@@ -6689,8 +6847,21 @@ SegmentResult transfer_segment(App* app, Row row, Segment part,
                         // flushes this buffer before acknowledging it.
                         state.live = pending_offset +
                                      static_cast<long long>(pending.size());
-                        if (pending.size() >=
-                                download_tuning::kWriteCoalesceBytes &&
+                        // Received includes buffered bytes: UI/speed,
+                        // split-rate and reconnect decisions use it.
+                        received_counter += static_cast<long long>(size);
+                        if (trace) {
+                            trace->worker_bytes[slot].fetch_add(
+                                static_cast<long long>(size));
+                            trace->add_live(static_cast<long long>(size));
+                            trace->note_buffered(
+                                static_cast<long long>(pending.size()));
+                        }
+                        // Fast workers coalesce to 1 MiB; a slow trickle is
+                        // written at least every kWriteDrainMs.
+                        if (download_tuning::should_drain(
+                                pending.size(),
+                                GetTickCount64() - last_write) &&
                             !write_pending_locked())
                             return false;
                         save_now = GetTickCount64() - last_save >= 400;
@@ -6757,6 +6928,7 @@ SegmentResult transfer_segment(App* app, Row row, Segment part,
                     for (DynamicSlot& state : plan->slots) {
                         state.seg.current = state.seg.start;
                         state.live = state.seg.start;
+                        state.committed = state.seg.start;
                         state.complete = state.seg.current > state.seg.end;
                         state.handoff = Handoff::none;
                         state.handoff_epoch = 0;
@@ -6771,6 +6943,7 @@ SegmentResult transfer_segment(App* app, Row row, Segment part,
                 row.validator = hint.validator;
                 row.done = 0;
                 progress_counter = 0;
+                received_counter = 0;
                 part.current = part.start;
                 part_epoch = reset_epoch;
                 pending.clear();
@@ -6787,10 +6960,6 @@ SegmentResult transfer_segment(App* app, Row row, Segment part,
                 download_redirect::fetch_for_segment(req);
             if (trace)
                 trace->record_status(out.fetch.http_status, out.fetch.win32_error);
-            if (row.origin == L"captured" &&
-                (out.fetch.http_status >= 400 || out.fetch.win32_error != 0))
-                app->note_host_pressure(row.url, out.fetch.http_status,
-                                        out.fetch.win32_error);
             retry_after = out.retry_after;
             if (out.outcome != download_redirect::CallerOutcome::done &&
                 out.outcome != download_redirect::CallerOutcome::paused) {
@@ -6801,7 +6970,22 @@ SegmentResult transfer_segment(App* app, Row row, Segment part,
                     http_parity::peer_advanced(peer_epoch_before,
                                                peer_epoch->load(), own_written);
                 FailureInfo info = classify_transfer_failure(out, peer_progress);
-                if (!info.empty()) attempt_failure = std::move(info);
+                if (!info.empty()) {
+                    int active_connections = 0;
+                    {
+                        std::lock_guard<std::mutex> lock(plan->mutex);
+                        for (const DynamicSlot& state : plan->slots)
+                            if (state.owner >= 0) ++active_connections;
+                    }
+                    const bool expiry_class =
+                        info.code == L"NEEDS_REFRESH" ||
+                        info.code == L"AUTH_REQUIRED";
+                    app->note_host_pressure(
+                        row.url, out.fetch.http_status, out.fetch.win32_error,
+                        info.code == L"SERVER_BUSY", expiry_class,
+                        active_connections, plan->host_configured);
+                    attempt_failure = std::move(info);
+                }
             }
             if (out.was_reset_aborted) {
                 attempt_reset_aborted = true;
@@ -6870,7 +7054,7 @@ SegmentResult transfer_segment(App* app, Row row, Segment part,
         // 503-retry behaviour is preserved: fetch_for_segment surfaces the
         // raw Retry-After, consumed by retry_delay below exactly as before.
         bool any_progress = part.current > attempt_start ||
-                            progress_counter.load() > progress_before;
+                            received_counter.load() > received_before;
         if (part.current > attempt_start) busy_attempts = 0;
         if (part.current > attempt_start || any_progress)
             attempts_without_progress = 0;
@@ -7001,10 +7185,10 @@ bool try_segmented(App* app, Row row, Store& db, std::atomic<bool>& stop) {
         if (!GetDiskFreeSpaceExW(folder.c_str(), &free, nullptr, nullptr) ||
             free.QuadPart < ULONGLONG(total))
             return fail(0, total, L"DISK", L"not enough free disk space");
+        // No per-host rule means no artificial cap: row.threads wins.
         const int host_ceiling = download_tuning::connection_ceiling(
-            host_thread_limit(db, row.url),
-            app->adaptive_host_limit(url_host(row.url)),
-            row.origin == L"captured");
+            host_thread_limit(db, row.url, 32),
+            app->adaptive_host_limit(url_host(row.url)));
         long long allowed = std::min<long long>(host_ceiling,
                                                 total / (256 * 1024));
         int count = int(std::min<long long>(std::clamp(row.threads, 1, 32), allowed));
@@ -7101,7 +7285,10 @@ bool try_segmented(App* app, Row row, Store& db, std::atomic<bool>& stop) {
     CloseHandle(check.h);
     check.h = INVALID_HANDLE_VALUE;
     std::atomic<bool> abort{false};
+    // progress_counter is committed-to-file bytes; received_counter also
+    // includes bytes still in a worker's write buffer.
     std::atomic<long long> progress_counter{row.done};
+    std::atomic<long long> received_counter{row.done};
     // Monotonic peer-progress epoch for this segmented attempt: every worker
     // adds its committed bytes, so a 403 can tell another segment's progress
     // from its own. Never reset (reset_ex only resets progress_counter).
@@ -7120,15 +7307,17 @@ bool try_segmented(App* app, Row row, Store& db, std::atomic<bool>& stop) {
         DynamicSlot state;
         state.seg = part;
         state.live = part.current;
+        state.committed = part.current;
         state.complete = part.current > part.end;
         plan.slots.push_back(state);
     }
-    // H5: captured/CDN jobs use the lower ceiling (or the session step-down);
-    // manual jobs keep their configured thread count.
-    const bool captured = row.origin == L"captured";
+    // H5: the configured/per-host count wins; only a session step-down lowers
+    // it, and there is no fixed cap for captured jobs.
+    const int host_configured = host_thread_limit(db, row.url, 32);
     const int host_ceiling = download_tuning::connection_ceiling(
-        host_thread_limit(db, row.url),
-        app->adaptive_host_limit(url_host(row.url)), captured);
+        host_configured, app->adaptive_host_limit(url_host(row.url)));
+    plan.host_configured = host_configured;
+    plan.host_ceiling = host_ceiling;
     const int allowed = int(std::min<long long>(
         host_ceiling,
         std::max<long long>(1, row.size / (256 * 1024))));
@@ -7182,8 +7371,10 @@ bool try_segmented(App* app, Row row, Store& db, std::atomic<bool>& stop) {
                         if (plan.last_split_tick != 0) {
                             const double seconds =
                                 double(split_now - plan.last_split_tick) / 1000.0;
+                            // Split-rate is about bytes received, not the
+                            // lagging committed cursor.
                             const long long moved =
-                                progress_counter.load() - plan.last_split_bytes;
+                                received_counter.load() - plan.last_split_bytes;
                             if (seconds > 0.0 && moved > 0)
                                 per_worker_rate = (double(moved) / seconds) /
                                                   double(std::max(1, desired));
@@ -7206,8 +7397,10 @@ bool try_segmented(App* app, Row row, Store& db, std::atomic<bool>& stop) {
                                     continue;
                                 const long long remaining =
                                     state.seg.end - from + 1;
+                                // This worker has no slot: it is idle, so any
+                                // tail above the floor is worth taking.
                                 if (download_tuning::split_worthwhile(
-                                        remaining, per_worker_rate) &&
+                                        remaining, per_worker_rate, true) &&
                                     remaining > best) {
                                     best = remaining;
                                     donor = int(i);
@@ -7264,10 +7457,11 @@ bool try_segmented(App* app, Row row, Store& db, std::atomic<bool>& stop) {
                         DynamicSlot tail;
                         tail.seg = Segment{new_index, cursor, old_end, cursor};
                         tail.live = cursor;
+                        tail.committed = cursor;
                         tail.owner = w;
                         plan.slots.push_back(tail);
                         plan.last_split_tick = split_now;
-                        plan.last_split_bytes = progress_counter.load();
+                        plan.last_split_bytes = received_counter.load();
                         if (trace) trace->splits.fetch_add(1);
                         work = int(plan.slots.size()) - 1;
                         // Let the donor's connection finish winding down
@@ -7285,8 +7479,9 @@ bool try_segmented(App* app, Row row, Store& db, std::atomic<bool>& stop) {
                 }
                 FailureInfo mine;
                 const SegmentResult result = transfer_segment(
-                    app, row, part, abort, stop, progress_counter, &barrier,
-                    &mine, &peer_epoch, &plan, work);
+                    app, row, part, abort, stop, progress_counter,
+                    received_counter, &barrier, &mine, &peer_epoch, &plan,
+                    work);
                 {
                     std::unique_lock<std::mutex> lock(plan.mutex);
                     if (plan.slots[work].handoff == Handoff::acked)
@@ -8462,10 +8657,6 @@ void run_download_once(App* app, long long id, std::atomic<bool>& stop,
             download_redirect::fetch_for_single_stream(req);
         if (trace)
             trace->record_status(out.fetch.http_status, out.fetch.win32_error);
-        if (row.origin == L"captured" &&
-            (out.fetch.http_status >= 400 || out.fetch.win32_error != 0))
-            app->note_host_pressure(row.url, out.fetch.http_status,
-                                    out.fetch.win32_error);
         if (disk_full) {
             failure = {L"DISK", L"not enough free disk space"};
             goto finish;
@@ -8790,6 +8981,9 @@ void run_download(App* app, long long id, std::atomic<bool>& stop) {
                                    row.error_code == L"ERROR";
             // Fatal (disk/io/integrity/http_fatal/pinning) is not retried.
             if (!expiry && !transient) break;
+            // An expiry-class failure cannot be fixed by replaying the same
+            // request: leave it to the single refresh path after the loop.
+            if (expiry) break;
             // H6: a failure that already moved bytes reconnects immediately
             // and does not consume the attempt budget. The independent bound
             // keeps a trickling server from retrying forever.

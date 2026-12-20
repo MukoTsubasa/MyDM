@@ -262,6 +262,7 @@ class SourceInvariantTests(unittest.TestCase):
         self.assertRegex(
             progress,
             r"if \(existing != progress_windows\.end\(\)\) \{\s*"
+            r"(?:set_taskbar_progress\([^\n]*\);\s*)?"
             r"ui_dialogs2::close_progress_window\(existing->second\);\s*"
             r"progress_windows\.erase\(existing\);\s*\}\s*"
             r"show_download_error\(this, row\);\s*continue;")
