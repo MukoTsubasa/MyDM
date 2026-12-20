@@ -242,6 +242,10 @@ class SourceInvariantTests(unittest.TestCase):
         self.assertIn("SetProgressValue(", MAIN)
         self.assertIn("TBPF_PAUSED", MAIN)  # yellow while paused
         self.assertIn("TBPF_NOPROGRESS", MAIN)
+        # Peer window: no owner, and losing activation drops it behind.
+        self.assertIn("WM_ACTIVATE", dialogs2)
+        self.assertIn("HWND_BOTTOM", dialogs2)
+        self.assertIn("HWND_NOTOPMOST", dialogs2)
 
     def test_ui_updates_are_coalesced(self):
         app = MAIN[MAIN.index("struct App {"):]

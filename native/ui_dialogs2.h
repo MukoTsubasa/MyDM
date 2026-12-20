@@ -2159,6 +2159,14 @@ inline LRESULT CALLBACK progress_proc(HWND hwnd, UINT msg, WPARAM wparam,
         return DefWindowProcW(hwnd, msg, wparam, lparam);
     }
     if (!window) return DefWindowProcW(hwnd, msg, wparam, lparam);
+    if (msg == WM_ACTIVATE && LOWORD(wparam) == WA_INACTIVE) {
+        // The progress window is a peer, not an owner: when another window
+        // (the main GUI, or any app) takes activation, drop behind it instead
+        // of hovering above. Clicking the progress window raises it again.
+        SetWindowPos(hwnd, HWND_BOTTOM, 0, 0, 0, 0,
+                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        return 0;
+    }
     if (msg == WM_CREATE) {
         // Create once; progress_layout owns all bounds in both modes.
         auto control = [hwnd](const wchar_t* klass, const wchar_t* text, DWORD style,
@@ -3005,6 +3013,9 @@ inline bool show_progress_dialog(HWND parent, ProgressWindow& window,
         detail::kProgressStyle, x, y, size.cx, size.cy, nullptr, nullptr,
         GetModuleHandleW(nullptr), &window);
     if (!dialog) return false;
+    // Never let a stale topmost bit keep it over the main GUI.
+    SetWindowPos(dialog, HWND_NOTOPMOST, 0, 0, 0, 0,
+                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
     window.hwnd = dialog;
     detail::progress_apply_details_visibility(&window);
     native_theme_controls::apply(dialog,
