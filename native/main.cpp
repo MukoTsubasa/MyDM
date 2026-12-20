@@ -4509,7 +4509,16 @@ bool draw_toolbar_button(App* app, const DRAWITEMSTRUCT* item) {
     bool hovered = item->hwndItem == app->hovered_toolbar_button ||
                    (item->itemState & ODS_HOTLIGHT) != 0 ||
                    (picker && (item->itemState & (ODS_FOCUS | ODS_NOFOCUSRECT)) == ODS_FOCUS);
+    // Accent the Stop button while the selected download is active, so the
+    // action that matters is visually obvious.
+    bool stop_accent = enabled && item->CtlID == ID_PAUSE;
+    if (stop_accent) {
+        const Row* row = app->selected();
+        stop_accent = row && (row->status == L"downloading" ||
+                              row->status == L"queued");
+    }
     COLORREF background = enabled && pressed ? colors.hover :
+                          stop_accent ? colors.hover :
                           enabled && hovered ? colors.toolbar : colors.header;
     HBRUSH brush = CreateSolidBrush(background);
     FillRect(item->hDC, &item->rcItem, brush);
@@ -4542,14 +4551,17 @@ bool draw_toolbar_button(App* app, const DRAWITEMSTRUCT* item) {
               center + (icon_size + 1) / 2,
               item->rcItem.top + 2 + icon_size};
     toolbar_icons_gdi::draw(item->hDC, icon, glyph,
-        enabled ? toolbar_icons_gdi::ink_for(glyph, app->dark_theme)
-                : colors.disabled, background);
+        stop_accent ? colors.blue
+                    : enabled ? toolbar_icons_gdi::ink_for(glyph, app->dark_theme)
+                              : colors.disabled, background);
     wchar_t caption[80]{};
     GetWindowTextW(item->hwndItem, caption, 80);
     RECT label{item->rcItem.left + 2, icon.bottom + 2,
                item->rcItem.left + body_width - 2, item->rcItem.bottom - 2};
     SetBkMode(item->hDC, TRANSPARENT);
-    SetTextColor(item->hDC, enabled ? colors.fg : colors.disabled);
+    SetTextColor(item->hDC,
+                 stop_accent ? colors.blue
+                             : enabled ? colors.fg : colors.disabled);
     HGDIOBJ old_font = SelectObject(item->hDC, ui_font(false));
     DrawTextW(item->hDC, caption, -1, &label,
               DT_CENTER | DT_TOP | DT_SINGLELINE | DT_END_ELLIPSIS);
@@ -10028,6 +10040,7 @@ std::string normalize_capture(const Json& source, Capture& out,
         names.original_url = captured.url;
         names.final_url = captured.final_url;
         names.content_type = captured.mime_type;
+        // The server's own name (Content-Disposition) outranks URL guesses.
         auto disposition = captured.response_headers.find("content-disposition");
         if (disposition != captured.response_headers.end())
             names.content_disposition = disposition->second;
@@ -16269,6 +16282,9 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
                 };
                 enable(ID_RESUME, bool(row) && (stopped || active));
                 enable(ID_PAUSE, active);
+                // The Stop tile is accent-colored while the selected download
+                // is active, so repaint it when that state can have changed.
+                if (app->pause) InvalidateRect(app->pause, nullptr, TRUE);
                 enable(ID_REMOVE, app->can_remove_selection());
                 enable(ID_REDOWLOAD,
                        bool(row) && !row->legacy && (finished || stopped));

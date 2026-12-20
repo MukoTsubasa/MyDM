@@ -1175,7 +1175,9 @@ chrome.downloads.onDeterminingFilename.addListener((download, suggest) => {
 /* passive media detection                                             */
 /* ------------------------------------------------------------------ */
 
-const MEDIA_EXT = /\.(mp4|webm|mkv|mov|avi|flv|m4v|mp3|m4a|aac|wav|ogg|opus|m3u8|mpd)\/?(?:[?#]|$)/i;
+// Signed links often append `&token=` right after the extension, so `&` also
+// terminates a media extension (not just ?/#/end).
+const MEDIA_EXT = /\.(mp4|webm|mkv|mov|avi|flv|m4v|mp3|m4a|aac|wav|ogg|opus|m3u8|mpd)\/?(?:[?#&]|$)/i;
 const SEGMENT_EXT = /\.(ts|m4s|seg|ismt|cmfv|cmfa|cmft|vtt)(?:[?#]|$)/i;
 const NOISE_PATH = /(?:^|\/)(api|ajax|rest|graphql|xhr|telemetry|analytics|beacon)(?:\/|$)/i;
 const mediaSeen = new Map();
@@ -1403,8 +1405,10 @@ try {
         }
         const contentType = hdrs['content-type'] || '';
         const sized = sizeFromHeaders(hdrs, details.statusCode);
+        // Pairing with a manifest is optional: a progressive signed video
+        // (e.g. remote_control.php?...mp4 served as video/mp4) has no
+        // manifest, but it is still a real media response worth reporting.
         const pair = noteMediaRequest(details.tabId, details.url, contentType);
-        if (!pair) return;
         if (!viableMedia(details.url, contentType)) return;
         // Once the content script has reported the actively playing file,
         // only its streams are captured; unrelated background/ad media is
@@ -1421,8 +1425,8 @@ try {
           url: details.url,
           originUrl: (watched && watched.originUrl) || details.url,
           contentType,
-          manifestUrl: pair.manifestUrl,
-          segmentCount: pair.segments.size,
+          manifestUrl: pair ? pair.manifestUrl : undefined,
+          segmentCount: pair ? pair.segments.size : 0,
           size: sized ? sized.size : undefined,
           sizeKind: sized ? sized.sizeKind : undefined,
           observed: true
@@ -1656,6 +1660,8 @@ async function bulkEnqueue(items, tabUrl, tabTitle) {
           status: observed.status,
           resourceType: observed.resourceType,
           requestHeaders: hdrs,
+          // Response headers carry the server's Content-Disposition name.
+          responseHeaders: observed.responseHeaders || {},
           cookies: observed.cookies,
           observed: true,
           manual: false

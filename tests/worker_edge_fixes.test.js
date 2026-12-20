@@ -1027,6 +1027,49 @@ test('manifest-looking captures are sent as media, never plain enqueue', async (
     'manifests must go straight to the media action');
 });
 
+test('a progressive signed video with no manifest still notifies content.js', async () => {
+  const env = makeEnv();
+  await env.tick();
+  const sent = [];
+  env.chrome.tabs.sendMessage = async (tabId, msg) => { sent.push({ tabId, msg }); };
+  const url = 'https://cdn.site.test/remote_control.php?file=4687.mp4&acctoken=abc';
+  observeChain(env, 'progressive', url, url, 'media', [], 'video/mp4');
+  await env.tick(60);
+  const detected = sent.filter((s) => s.msg && s.msg.type === 'mediaDetected');
+  assert.equal(detected.length, 1, 'no manifest pair must not drop the video');
+  assert.equal(detected[0].msg.url, url);
+  assert.equal(detected[0].msg.manifestUrl, undefined);
+  assert.equal(detected[0].msg.segmentCount, 0);
+});
+
+test('MEDIA_EXT accepts a signed link with &token right after the extension', async () => {
+  const env = makeEnv();
+  await env.tick();
+  const signed = 'https://cdn.site.test/remote_control.php?file=4687.mp4&acctoken=abc';
+  assert.equal(vm.runInContext(`viableMedia(${JSON.stringify(signed)}, '')`, env.context),
+    true, 'query after the extension must still look like media');
+  assert.equal(vm.runInContext("viableMedia('https://cdn.site.test/remote_control.php?file=4687.mp4&acctoken=abc', 'video/mp4')", env.context), true);
+});
+
+test('bulk observed DTO forwards response headers (Content-Disposition)', async () => {
+  const env = makeEnv();
+  await env.tick();
+  const url = 'https://cdn.site.test/media.mp4';
+  env.web.onSendHeaders.fire({ requestId: 'cd-1', url, method: 'GET',
+    type: 'media', tabId: 7, frameId: 0, requestHeaders: [] });
+  env.web.onHeadersReceived.fire({ requestId: 'cd-1', url, method: 'GET',
+    type: 'media', tabId: 7, frameId: 0, statusCode: 200,
+    responseHeaders: [{ name: 'Content-Type', value: 'video/mp4' },
+                      { name: 'Content-Disposition',
+                        value: 'attachment; filename="Claudy ASMR - Massage.mp4"' }] });
+  await env.context.bulkEnqueue([{ url, filename: '' }],
+    'https://site.test/watch/1', 'Claudy ASMR - Massage');
+  const dto = enqueues(env)[0];
+  assert.ok(dto);
+  assert.equal(dto.responseHeaders['Content-Disposition'],
+    'attachment; filename="Claudy ASMR - Massage.mp4"');
+});
+
 test('content candidates merge by originUrl into one video entry', () => {
   const start = CONTENT.indexOf('  // A candidate is keyed by its durable URL');
   const end = CONTENT.indexOf('  /* IDM-style floating button', start);

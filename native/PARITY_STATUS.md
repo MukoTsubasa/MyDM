@@ -181,3 +181,22 @@ Streaming follow-ups:
   completes with the reported size. No real site is contacted. Source
   invariants cover the popup, the link and the bounded fallback; the actual
   link click is UI-only and not automated.
+
+Extension capture (signed progressive video, no manifest):
+
+- A progressive `remote_control.php`-style response served as `video/mp4` is
+  now reported to the content script even without a manifest pair (pairing is
+  metadata only). Previously the null pair dropped it.
+- The media-extension match now also terminates on `&`, so a signed URL like
+  `...mp4&token=...` is recognised by the DOM scan and the fetch/XHR hooks.
+- Observed bulk captures forward response headers, so the server's
+  `Content-Disposition` name reaches the native resolver and outranks the
+  URL/query guesses.
+- File Properties shows the source page as a blue hyperlink (not just
+  clickable), and the toolbar Stop tile is accent-blue while the selected
+  download is active.
+- Verified: Node worker tests (41 passing) cover the progressive-video
+  notification, the `&`-terminated media match and the forwarded
+  Content-Disposition; the 6 MiB loopback test also asserts the final file is
+  named from Content-Disposition. The real page cannot be exercised here, so
+  capturing it in the live browser remains a manual check.

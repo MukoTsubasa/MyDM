@@ -1913,6 +1913,18 @@ inline LRESULT CALLBACK file_properties_proc(HWND hwnd, UINT msg,
         if (state->description) SetFocus(state->description);
         return 0;
     }
+    if (msg == WM_CTLCOLORSTATIC) {
+        // Render the source-page link as a blue hyperlink, matching its
+        // clickable behaviour.
+        if (reinterpret_cast<HWND>(lparam) == GetDlgItem(hwnd, kPropsSource) &&
+            state->input.open_url_callback &&
+            source_is_link(state->input.source_url)) {
+            HDC dc = reinterpret_cast<HDC>(wparam);
+            SetTextColor(dc, RGB(0, 102, 204));
+            SetBkMode(dc, TRANSPARENT);
+            return reinterpret_cast<LRESULT>(GetSysColorBrush(COLOR_WINDOW));
+        }
+    }
     if (msg == WM_SETCURSOR && state->input.open_url_callback &&
         source_is_link(state->input.source_url)) {
         // Hand cursor over the clickable source-page link.

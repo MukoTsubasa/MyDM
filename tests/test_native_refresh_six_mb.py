@@ -25,6 +25,8 @@ EXE = pathlib.Path(os.environ.get("MYDM_NATIVE_TEST_EXE",
                                  ROOT / "native" / "out" / "MyDMNative.exe"))
 SIX_MB = 6 * 1024 * 1024
 ETAG = '"kvs-fixture-1"'
+SERVER_NAME = ("Claudy ASMR - 14 Nov 2026 - Massage You Need This - "
+               "Olympian Tier.mp4")
 
 
 class _Handler(BaseHTTPRequestHandler):
@@ -78,6 +80,9 @@ class _Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "video/mp4")
         self.send_header("ETag", ETAG)
         self.send_header("Accept-Ranges", "bytes")
+        # The server's own name must win over the URL/query guesses.
+        self.send_header("Content-Disposition",
+                         f'attachment; filename="{SERVER_NAME}"')
         self.end_headers()
         self.wfile.write(chunk)
 
@@ -114,7 +119,8 @@ class RefreshSixMegabyteTests(unittest.TestCase):
                               capture_output=True, timeout=120)
 
     def target(self):
-        return self.root / "downloaded.bin"
+        # Placeholder equal to filename_from_url(url) so preparation may rename.
+        return self.root / "media.mp4"
 
     def insert_job(self):
         self.assertEqual(self.run_exe("--clear-completed", self.db).returncode, 0)
@@ -123,7 +129,7 @@ class RefreshSixMegabyteTests(unittest.TestCase):
             cursor = conn.execute(
                 "INSERT INTO native_jobs(url,filename,path,status,source_url,origin) "
                 "VALUES(?,?,?,?,?,?)",
-                (f"http://127.0.0.1:{port}/media.mp4", "media.bin",
+                (f"http://127.0.0.1:{port}/media.mp4", "media.mp4",
                  str(self.target()), "paused",
                  f"http://127.0.0.1:{port}/page.html", "manual"))
             conn.commit()
@@ -146,8 +152,12 @@ class RefreshSixMegabyteTests(unittest.TestCase):
         self.assertEqual(row["size"], SIX_MB)
         self.assertEqual(row["done"], SIX_MB)
         self.assertIn("fresh=1", row["url"])
-        self.assertTrue(self.target().is_file())
-        self.assertEqual(self.target().stat().st_size, SIX_MB)
+        # The server's Content-Disposition name is captured, not media.mp4.
+        self.assertEqual(row["filename"], SERVER_NAME)
+        final = pathlib.Path(row["path"])
+        self.assertEqual(final.name, SERVER_NAME)
+        self.assertTrue(final.is_file())
+        self.assertEqual(final.stat().st_size, SIX_MB)
         # The expired link was hit, then the page was consulted once.
         self.assertGreaterEqual(self.server.expired_hits, 1)
         self.assertEqual(self.server.page_hits, 1)

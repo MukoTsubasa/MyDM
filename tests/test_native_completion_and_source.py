@@ -31,6 +31,20 @@ class SourcePageLinkTests(unittest.TestCase):
         self.assertIn("input.open_url_callback = &properties_open_link;", dialog)
         self.assertNotIn("if (!row.legacy) {\n        input.callback_context", dialog)
 
+    def test_source_link_is_blue(self):
+        self.assertIn("WM_CTLCOLORSTATIC", DIALOGS)
+        self.assertIn("RGB(0, 102, 204)", DIALOGS)
+        self.assertIn("SetTextColor", DIALOGS)
+
+    def test_stop_button_is_blue_while_selected_is_active(self):
+        begin = MAIN.index("bool draw_toolbar_button(")
+        draw = MAIN[begin:MAIN.index("LRESULT CALLBACK toolbar_button_proc(", begin)]
+        self.assertIn("stop_accent", draw)
+        self.assertIn("item->CtlID == ID_PAUSE", draw)
+        self.assertIn('row->status == L"downloading"', draw)
+        self.assertIn("colors.blue", draw)
+        self.assertIn("InvalidateRect(app->pause", MAIN)
+
     def test_source_prefers_captured_page(self):
         begin = MAIN.index("void open_properties_dialog(")
         dialog = MAIN[begin:MAIN.index("void ", MAIN.index("show_file_properties_dialog", begin))]

@@ -11,8 +11,9 @@
   if (window.__mydm_content__) return;
   window.__mydm_content__ = true;
 
-  // Some players use ".mp4/?token=" (a slash before the query string).
-  const MEDIA_EXT = /\.(mp4|webm|mkv|mov|avi|flv|m4v|mp3|m4a|wav|ogg|m3u8|mpd)\/?(\?|#|$)/i;
+  // Some players use ".mp4/?token=" (a slash before the query string), and
+  // signed links append "&token=" directly after the extension.
+  const MEDIA_EXT = /\.(mp4|webm|mkv|mov|avi|flv|m4v|mp3|m4a|wav|ogg|m3u8|mpd)\/?([?#&]|$)/i;
   const SEGMENT_EXT = /\.(ts|m4s|seg|ismt|cmfv|cmfa|cmft|vtt)(\?|#|$)/i;
   const MANIFEST_EXT = /\.(m3u8|mpd)(\?|#|$)/i;
   const JS_VIDEO_URL = /(?:video_alt_url2|video_alt_url|video_url|video_hd_url|download_url)\s*:\s*(['"])(https?:\/\/.*?)\1/gi;
