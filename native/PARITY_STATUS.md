@@ -200,3 +200,29 @@ Extension capture (signed progressive video, no manifest):
   Content-Disposition; the 6 MiB loopback test also asserts the final file is
   named from Content-Disposition. The real page cannot be exercised here, so
   capturing it in the live browser remains a manual check.
+
+## 20 December 2026 — window controls, IDM-style connect/resume (partial)
+
+Window/dialog:
+- The completion popup has a header close button; the progress window gained a
+  minimize box; File Info is no longer modal to the main GUI (parent is not
+  disabled or re-foregrounded) and centers on the monitor work area when the
+  main window is minimized; the Stop tile's blue accent no longer paints a
+  hover fill.
+
+Connect/resume brief (partial):
+- Done (A1): `request-watcher.js` keeps the FIRST leg's safe headers and
+  cookies in `originRequestHeaders`/`originCookies`, never overwritten by
+  later redirect legs; the last-leg fields are unchanged.
+- Done (A2): the capture DTO carries those fields; `capture_parity` normalizes
+  them with the same allowlist and injection checks. Old clients/rows without
+  them behave exactly as before.
+- Done (pure): `http_parity::classify_connect_attempt`, `connect_backoff_ms`
+  (N=4, 1/2/4 s, Retry-After capped at 30 s) and
+  `link_parity::same_resource_candidate` (refresh matching ignores signed
+  query differences), with C++ fixture tests.
+- Not done: binding origin evidence to the durable URL for replay (A3), the
+  actual connect/Send-GET loop and in-memory phase text (B), and wiring the
+  refresh matcher (C). These need deeper changes to `run_download_once` and the
+  progress UI than fit this pass; the pure decisions above are the seam they
+  will use.

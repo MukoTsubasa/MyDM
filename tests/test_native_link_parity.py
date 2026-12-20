@@ -69,6 +69,8 @@ int main() {
             result = decode_token(fields[1]);
         } else if (fields[0] == "fingerprint") {
             result = fingerprint(fields[1]);
+        } else if (fields[0] == "same") {
+            result = same_resource_candidate(fields[1], fields[2]) ? "1" : "0";
         } else if (fields[0] == "links" || fields[0] == "rank") {
             auto links = discover_links(fields[1], fields[2]);
             if (fields[0] == "rank") links = rank_links(links, fields[3]);
@@ -265,6 +267,14 @@ class NativeLinkParityTests(unittest.TestCase):
             self.assertEqual(self.cpp("token", url), "")
         self.assertEqual(self.cpp("token", "https://a/?acctoken=" + token + "#fragment"),
                          "abc123deadbeef")
+
+    def test_refresh_same_resource_ignores_signed_query(self):
+        durable = "https://cdn.test/get_file/1/hash/4687/4687.mp4"
+        fresh = "https://cdn2.test/get_file/2/other/4687/4687.mp4?token=new"
+        other = "https://cdn2.test/get_file/2/other/9999/9999.mp4?token=new"
+        self.assertEqual(self.cpp("same", durable, durable), "1")
+        self.assertEqual(self.cpp("same", durable, fresh), "1")
+        self.assertEqual(self.cpp("same", durable, other), "0")
 
     def test_discovery_dedup_and_ranking(self):
         page = """

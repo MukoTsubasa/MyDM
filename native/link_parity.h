@@ -667,6 +667,15 @@ inline std::string fingerprint(std::string_view url) {
     return stem;
 }
 
+// The refresh wait must not compare signed final URLs (they differ every
+// request). Two URLs are the same resource when their fingerprints match; the
+// caller still requires the expected size/validator before accepting bytes.
+inline bool same_resource_candidate(std::string_view durable,
+                                    std::string_view candidate) {
+    std::string a = fingerprint(durable), b = fingerprint(candidate);
+    return !a.empty() && a == b;
+}
+
 inline bool media_hint(std::string_view url) {
     std::string path = detail::lowercase(detail::path_from_url(url));
     for (const char* hint : {".mp4", ".webm", ".mkv", ".m3u8", ".mpd",

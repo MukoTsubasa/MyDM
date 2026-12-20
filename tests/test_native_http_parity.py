@@ -215,6 +215,42 @@ int main() {
     assert(may_preserve_partial(10, 10, synth_saved, synth_saved));
     assert(!may_preserve_partial(10, 10, synth_saved, synth_old));
     assert(!may_preserve_partial(10, 10, synth_saved, etag));
+
+    // ---- Connect / Send-GET loop decisions -----------------------------
+    assert(kConnectAttempts == 4);
+    // A 403 with no hint to drop goes to the refresh flow.
+    assert(classify_connect_attempt(403, false, false, false, false, false) ==
+           ConnectRetry::refresh);
+    assert(classify_connect_attempt(401, false, false, false, false, false) ==
+           ConnectRetry::refresh);
+    // A 403 from a signed hint is retried once through the durable URL.
+    assert(classify_connect_attempt(403, false, true, false, false, false) ==
+           ConnectRetry::retry_origin);
+    // Transient failures retry the origin.
+    assert(classify_connect_attempt(0, true, false, false, false, false) ==
+           ConnectRetry::retry_origin);
+    for (int status : {408, 429, 500, 503, 599})
+        assert(classify_connect_attempt(status, false, false, false, false, false) ==
+               ConnectRetry::retry_origin);
+    // A range-ignoring 200 where 206 was proven retries.
+    assert(classify_connect_attempt(200, false, false, true, true, false) ==
+           ConnectRetry::retry_origin);
+    assert(classify_connect_attempt(200, false, false, false, true, false) ==
+           ConnectRetry::fail);
+    // Terminal: pinning rejection, disk error, plain 404.
+    assert(classify_connect_attempt(403, false, false, false, false, true) ==
+           ConnectRetry::fail);
+    assert(classify_connect_attempt(0, false, false, false, false, false, true) ==
+           ConnectRetry::fail);
+    assert(classify_connect_attempt(404, false, false, false, false, false) ==
+           ConnectRetry::fail);
+    // Backoff: 1s, 2s, 4s, then capped; Retry-After wins up to its cap.
+    assert(connect_backoff_ms(0) == 1000);
+    assert(connect_backoff_ms(1) == 2000);
+    assert(connect_backoff_ms(2) == 4000);
+    assert(connect_backoff_ms(9) == 4000);
+    assert(connect_backoff_ms(0, 10) == 10000);
+    assert(connect_backoff_ms(0, 999) == kConnectRetryAfterCapSeconds * 1000);
 }
 """
 

@@ -226,9 +226,12 @@ struct Capture {
     std::string final_url;
     std::string tab_url, tab_title, filename, mime_type, resource_type;
     std::string cookies, manifest_body;
+    // Origin-leg evidence (durable URL), separate from the final-leg values.
+    std::string origin_cookies;
     long long file_size = 0, status = 0;
     bool has_file_size = false, has_status = false, observed = false, manual = false;
     std::map<std::string, std::string> request_headers, response_headers;
+    std::map<std::string, std::string> origin_request_headers;
 };
 // Sniff a manifest body by its prefix, independent of URL extension or MIME:
 // HLS starts with #EXTM3U; DASH is an XML document whose root is <MPD (an
@@ -294,6 +297,11 @@ inline bool normalize_capture(const Json& message, Capture& out, std::string& er
     c.cookies = clip(value(source, "cookies"), 8192);
     if (c.cookies.find_first_of("\r\n\0", 0, 3) != std::string::npos)
         c.cookies.clear(); // never replay header injection through dedicated cookie field
+    // Origin-leg evidence uses the same allowlist and injection checks.
+    c.origin_request_headers = safe_headers(source.get("originRequestHeaders"));
+    c.origin_cookies = clip(value(source, "originCookies"), 8192);
+    if (c.origin_cookies.find_first_of("\r\n\0", 0, 3) != std::string::npos)
+        c.origin_cookies.clear();
     c.observed = truthy(source.get("observed"));
     c.manual = truthy(source.get("manual"));
     c.manifest_body = clip(value(source, "manifestBody"), 262144);

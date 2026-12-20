@@ -840,6 +840,10 @@ function buildCapture(o) {
     resourceType: o.resourceType || '',
     requestHeaders: requestHeaders,
     responseHeaders: o.responseHeaders || {},
+    // Origin-leg evidence (bound natively to the durable URL). Optional so
+    // old clients/rows are unaffected.
+    ...(o.originRequestHeaders ? { originRequestHeaders: o.originRequestHeaders } : {}),
+    ...(o.originCookies !== undefined ? { originCookies: o.originCookies } : {}),
     cookies: o.cookies || undefined,
     observed: !!o.observed,
     manual: !!o.manual
@@ -1123,6 +1127,8 @@ chrome.downloads.onDeterminingFilename.addListener((download, suggest) => {
         status: candidate.status,
         resourceType: candidate.resourceType,
         requestHeaders: candidate.requestHeaders || {},
+        originRequestHeaders: candidate.originRequestHeaders || {},
+        originCookies: candidate.originCookies,
         responseHeaders: candidate.responseHeaders || {},
         cookies: candidate.cookies,
         observed: true,
@@ -1660,6 +1666,8 @@ async function bulkEnqueue(items, tabUrl, tabTitle) {
           status: observed.status,
           resourceType: observed.resourceType,
           requestHeaders: hdrs,
+          originRequestHeaders: observed.originRequestHeaders || {},
+          originCookies: observed.originCookies,
           // Response headers carry the server's Content-Disposition name.
           responseHeaders: observed.responseHeaders || {},
           cookies: observed.cookies,

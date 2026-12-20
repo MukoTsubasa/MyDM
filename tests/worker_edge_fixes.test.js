@@ -993,6 +993,36 @@ test('bulkEnqueue uses observed evidence and keeps the original URL durable', as
   assert.equal(dto.requestHeaders.Referer, 'https://site.test/watch/4687');
 });
 
+test('origin-leg headers and cookies survive a redirect chain', async () => {
+  const env = makeEnv();
+  await env.tick();
+  const watcher = vm.runInContext('RequestWatcher', env.context);
+  const origin = 'https://site.test/get_file/1/hash/4687/4687.mp4';
+  const final = 'https://cdn.site.test/remote_control.php?file=4687.mp4&acctoken=x';
+  const headers = (referer, cookie) => [
+    { name: 'Referer', value: referer }, { name: 'User-Agent', value: 'Browser/1' },
+    { name: 'Cookie', value: cookie }];
+  env.web.onSendHeaders.fire({ requestId: 'chain', url: origin, method: 'GET',
+    type: 'media', tabId: 7, frameId: 0,
+    requestHeaders: headers('https://site.test/watch/4687', 'origin=1') });
+  env.web.onHeadersReceived.fire({ requestId: 'chain', url: origin, method: 'GET',
+    type: 'media', tabId: 7, frameId: 0, statusCode: 302, responseHeaders: [] });
+  env.web.onSendHeaders.fire({ requestId: 'chain', url: final, method: 'GET',
+    type: 'media', tabId: 7, frameId: 0,
+    requestHeaders: headers('https://cdn.site.test/', 'cdn=2') });
+  env.web.onHeadersReceived.fire({ requestId: 'chain', url: final, method: 'GET',
+    type: 'media', tabId: 7, frameId: 0, statusCode: 200,
+    responseHeaders: [{ name: 'Content-Type', value: 'video/mp4' }] });
+  const rec = watcher.find(final);
+  assert.ok(rec);
+  assert.equal(rec.requestHeaders.Referer, 'https://cdn.site.test/',
+    'last-leg headers are unchanged');
+  assert.equal(rec.cookies, 'cdn=2');
+  assert.equal(rec.originRequestHeaders.Referer, 'https://site.test/watch/4687',
+    'first-leg headers are kept separately');
+  assert.equal(rec.originCookies, 'origin=1');
+});
+
 test('mediaDetected forwards the watcher originUrl', async () => {
   const env = makeEnv();
   await env.tick();

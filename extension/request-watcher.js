@@ -130,6 +130,12 @@ const RequestWatcher = (() => {
           url: details.url,
           requestHeaders: {},
           cookies: undefined,
+          // First (origin) leg, kept intact across redirects: a replay of the
+          // original GET needs the origin's safe headers and cookies, not the
+          // CDN leg's. Never overwritten once captured.
+          originRequestHeaders: {},
+          originCookies: undefined,
+          originCaptured: false,
           tabId: (typeof details.tabId === 'number' ? details.tabId : -1),
           frameId: (typeof details.frameId === 'number' ? details.frameId : -1),
           parentFrameId: (typeof details.parentFrameId === 'number' ? details.parentFrameId : -1),
@@ -156,6 +162,12 @@ const RequestWatcher = (() => {
       const parsed = splitHeaders(details.requestHeaders, SAFE_REQUEST);
       rec.requestHeaders = parsed.headers;
       if (parsed.cookies) rec.cookies = parsed.cookies;
+      // Capture the origin leg exactly once (the first request of the chain).
+      if (!rec.originCaptured && rec.url === rec.originUrl) {
+        rec.originCaptured = true;
+        rec.originRequestHeaders = parsed.headers;
+        rec.originCookies = parsed.cookies;
+      }
       rec.time = now;
       // byId is only swept on store(); bound it here as well so a burst of
       // requests whose headers never arrive cannot grow it without limit.

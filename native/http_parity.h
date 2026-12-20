@@ -424,6 +424,47 @@ bool may_preserve_partial(std::uint64_t saved_size,
         matching_validator(saved, live, ignore_last_modified);
 }
 
+// ---- Connect / Send-GET loop decisions (pure, no I/O) ---------------------
+// N attempts before handing off to the browser-assisted refresh.
+inline constexpr int kConnectAttempts = 4;
+inline constexpr int kConnectRetryAfterCapSeconds = 30;
+
+enum class ConnectRetry { retry_origin, refresh, fail };
+
+// One failed connect / first-byte attempt. A signed hint that 401/403/410s is
+// dropped and the durable URL retried; a range-ignoring 200 where a 206 was
+// already proven retries; transient transport/5xx/429/408 retries the origin;
+// a pinning/public-only rejection and everything else keep the terminal
+// classification.
+inline ConnectRetry classify_connect_attempt(
+        int http_status, bool transport_error, bool hint_used,
+        bool range_was_proven, bool range_ignored_200, bool network_rejected,
+        bool disk_error = false) {
+    if (disk_error || network_rejected) return ConnectRetry::fail;
+    if (range_ignored_200 && range_was_proven) return ConnectRetry::retry_origin;
+    if (http_status == 401 || http_status == 403 || http_status == 410)
+        return hint_used ? ConnectRetry::retry_origin : ConnectRetry::refresh;
+    if (transport_error || http_status == 408 || http_status == 429 ||
+        (http_status >= 500 && http_status < 600))
+        return ConnectRetry::retry_origin;
+    return ConnectRetry::fail;
+}
+
+// 1s, 2s, 4s (capped at the first three steps), but never shorter than an
+// advertised Retry-After, itself capped.
+inline int connect_backoff_ms(int attempt, int retry_after_seconds = 0,
+                              int retry_after_cap_seconds =
+                                  kConnectRetryAfterCapSeconds) {
+    int step = attempt < 0 ? 0 : (attempt > 2 ? 2 : attempt);
+    int millis = 1000 << step; // 1000, 2000, 4000
+    if (retry_after_seconds > 0) {
+        int capped = retry_after_seconds > retry_after_cap_seconds
+            ? retry_after_cap_seconds : retry_after_seconds;
+        if (capped * 1000 > millis) millis = capped * 1000;
+    }
+    return millis;
+}
+
 // ---- Ranged download redirect policy (pure, no I/O) -----------------------
 // A segment request (transfer_segment) and a single-stream resume request
 // both carry Range (and If-Range when a validator is saved). If WinHTTP
