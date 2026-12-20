@@ -1,0 +1,69 @@
+name: native-tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 90
+    env:
+      MYDM_NATIVE_TEST_EXE: ${{ github.workspace }}\native\out\MyDMNative.exe
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - uses: goto-bus-stop/setup-zig@v2
+        with:
+          version: 0.17.1
+
+      - name: Cache zig
+        uses: actions/cache@v4
+        with:
+          path: |
+            ${{ env.LOCALAPPDATA }}\zig
+            ${{ env.APPDATA }}\zig
+          key: zig-${{ runner.os }}-${{ hashFiles('native/main.cpp') }}
+          restore-keys: zig-${{ runner.os }}-
+
+      - name: Build native executable
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force native/out | Out-Null
+          ./native/build.ps1 -OutputPath native/out/MyDMNative.exe
+
+      - name: Signed-CDN fixture first
+        shell: pwsh
+        run: |
+          python -m unittest tests.test_native_signed_cdn_refresh tests.test_native_signed_cdn_matrix -v
+
+      - name: Native test suite
+        shell: pwsh
+        timeout-minutes: 60
+        run: |
+          python -m unittest discover -s tests -p "test_native_*.py" -v
+
+      - name: Node tests
+        shell: pwsh
+        run: |
+          node --test tests/*.test.js
+
+      - name: Upload logs and trace on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: native-test-logs
+          if-no-files-found: ignore
+          path: |
+            ${{ env.LOCALAPPDATA }}\MyDM\*.log
+            ${{ runner.temp }}\opencode\**\*.log
+            native/out/**/*.log
