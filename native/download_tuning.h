@@ -27,6 +27,10 @@ inline constexpr double kSplitSetupSeconds = 1.5;
 // H6: a failed connect that moved bytes reconnects immediately. Independent
 // bound so progress cannot keep the loop alive forever.
 inline constexpr int kProgressReconnects = 8;
+// Resume verification: sample this many segments, reading at most this many
+// committed bytes immediately before each segment's cursor.
+inline constexpr int kResumeSampleSegments = 4;
+inline constexpr long long kResumeSampleBytes = 64 * 1024;
 // H7: at most one WM_UPDATED post per interval, app-wide.
 inline constexpr unsigned long long kUiUpdateCoalesceMs = 500;
 // H5 pressure policy. Only events seen with >= 2 active connections count;

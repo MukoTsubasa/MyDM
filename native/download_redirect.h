@@ -392,6 +392,8 @@ struct DownloadFetchRequest {
     http_parity::RangeRequest range{};
     std::wstring saved_validator; // row.validator-shaped selected value
     bool ignore_last_modified = false; // S8: date-only changes keep bytes
+    // Part 4: unstable host validator. Range stays, If-Range is omitted.
+    bool suppress_if_range = false;
     // Captured headers to replay, already caller-filtered. Range / If-Range /
     // Host / Content-Length / Transfer-Encoding / Connection /
     // Proxy-Authorization entries are dropped defensively, as are entries
@@ -681,6 +683,7 @@ struct SegmentTransferRequest {
     bool has_saved_bytes = true; // other segments may hold committed bytes
     std::wstring saved_validator;
     bool ignore_last_modified = false; // S8: date-only changes keep bytes
+    bool suppress_if_range = false; // Part 4: unstable host validator
     std::vector<std::pair<std::wstring, std::wstring>> headers;
     std::wstring user_agent = L"MyDM Native/0.1";
     DWORD access_type = WINHTTP_ACCESS_TYPE_DEFAULT_PROXY;
@@ -716,6 +719,7 @@ struct SingleStreamTransferRequest {
     bool has_saved_bytes = false;  // defaults to done_offset > 0 in caller
     std::wstring saved_validator;
     bool ignore_last_modified = false; // S8: date-only changes keep bytes
+    bool suppress_if_range = false; // Part 4: unstable host validator
     std::vector<std::pair<std::wstring, std::wstring>> headers;
     std::wstring user_agent = L"MyDM Native/0.1";
     DWORD access_type = WINHTTP_ACCESS_TYPE_DEFAULT_PROXY;
@@ -942,7 +946,7 @@ inline FetchResult fetch_download(const DownloadFetchRequest& request) {
     std::wstring current_url = request.url;
     std::uint64_t write_offset = effective.ranged ? effective.start : 0;
     bool include_range = effective.ranged;
-    bool include_if_range = effective.ranged &&
+    bool include_if_range = effective.ranged && !request.suppress_if_range &&
         http_parity::send_if_range(saved, request.ignore_last_modified);
     std::vector<std::pair<std::wstring, std::wstring>> headers;
     for (const auto& [name, value] : request.headers) {
@@ -1648,6 +1652,7 @@ inline FetchResult fetch_download(const DownloadFetchRequest& request) {
                     effective.ranged = true;
                     include_range = true;
                     include_if_range = request.preserve_segment_bounds &&
+        !request.suppress_if_range &&
         http_parity::send_if_range(saved, request.ignore_last_modified);
                 }
                 current_url = target_wide;
@@ -1666,6 +1671,7 @@ inline FetchResult fetch_download(const DownloadFetchRequest& request) {
             }
             include_range = true;
             include_if_range = phase2.keep_range_if_range &&
+        !request.suppress_if_range &&
         http_parity::send_if_range(saved, request.ignore_last_modified);
             current_url = target_wide;
             ++result.redirect_count;
@@ -1895,6 +1901,7 @@ struct AdapterCore {
     std::wstring url;
     http_parity::RangeRequest range{};
     std::wstring saved_validator;
+    bool suppress_if_range = false;
     std::vector<std::pair<std::wstring, std::wstring>> headers;
     std::wstring user_agent = L"MyDM Native/0.1";
     DWORD access_type = WINHTTP_ACCESS_TYPE_DEFAULT_PROXY;
@@ -1995,6 +2002,7 @@ inline TransferOutcome run_transfer_adapter(const AdapterCore& core) {
     request.range = core.range;
     request.preserve_segment_bounds = core.range.end.has_value();
     request.saved_validator = core.saved_validator;
+    request.suppress_if_range = core.suppress_if_range;
     request.headers = core.headers;
     request.user_agent = core.user_agent;
     request.access_type = core.access_type;
@@ -2139,6 +2147,7 @@ inline TransferOutcome fetch_for_segment(const SegmentTransferRequest& req) {
     core.range.has_saved_bytes = req.has_saved_bytes;
     core.range.ignore_last_modified = req.ignore_last_modified;
     core.saved_validator = req.saved_validator;
+    core.suppress_if_range = req.suppress_if_range;
     core.headers = req.headers;
     core.user_agent = req.user_agent;
     core.access_type = req.access_type;
@@ -2171,6 +2180,7 @@ inline TransferOutcome fetch_for_single_stream(
     core.range.has_saved_bytes = req.has_saved_bytes || req.done_offset > 0;
     core.range.ignore_last_modified = req.ignore_last_modified;
     core.saved_validator = req.saved_validator;
+    core.suppress_if_range = req.suppress_if_range;
     core.headers = req.headers;
     core.user_agent = req.user_agent;
     core.access_type = req.access_type;

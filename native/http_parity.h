@@ -321,6 +321,27 @@ bool matching_validator(const Validator<Char>& saved,
     return matching_validator(saved, live);
 }
 
+// Resume decision: a size mismatch is a hard change; a validator mismatch at
+// the same size is only soft (it may be an unstable edge/mirror tag) and is
+// resolved by sampling the bytes before discarding anything.
+enum class SourceIdentity { same, soft_mismatch, hard_changed };
+
+template <typename Char>
+SourceIdentity compare_saved_source(
+        std::uint64_t saved_total, std::uint64_t fresh_total,
+        std::basic_string_view<Char> saved_validator,
+        std::basic_string_view<Char> fresh_validator,
+        bool ignore_last_modified = false) {
+    if (saved_total && fresh_total && saved_total != fresh_total)
+        return SourceIdentity::hard_changed;
+    if (saved_validator == fresh_validator) return SourceIdentity::same;
+    if (ignore_last_modified && !saved_validator.empty() &&
+        !fresh_validator.empty() &&
+        parse_http_date(saved_validator) && parse_http_date(fresh_validator))
+        return SourceIdentity::same;
+    return SourceIdentity::soft_mismatch;
+}
+
 // Python sends If-Range whenever a validator exists (downloader.py:318-319,
 // 695). ignore_last_modified relaxes the post-response comparison only; it
 // must never drop the precondition, or a 206 from a changed same-size

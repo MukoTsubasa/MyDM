@@ -3915,6 +3915,23 @@ struct App {
         else if (before > 0 && after > before)
             trace_io::host_step_ups.fetch_add(1);
     }
+    // H4/Part 4: a host that answers two probes with the same total but a
+    // different validator is remembered as unstable for this session only.
+    std::mutex validator_host_mutex;
+    std::unordered_map<std::wstring, std::wstring> host_validators;
+    std::unordered_set<std::wstring> unstable_validator_hosts;
+    void remember_host_validator(const std::wstring& host,
+                                 const std::wstring& validator) {
+        if (host.empty() || validator.empty()) return;
+        std::lock_guard<std::mutex> lock(validator_host_mutex);
+        auto it = host_validators.find(host);
+        if (it == host_validators.end()) host_validators[host] = validator;
+        else if (it->second != validator) unstable_validator_hosts.insert(host);
+    }
+    bool validators_unstable(const std::wstring& host) {
+        std::lock_guard<std::mutex> lock(validator_host_mutex);
+        return unstable_validator_hosts.count(host) != 0;
+    }
     // Periodic recovery: called from the UI refresh, steps a host back up
     // after a quiet period and drops fully recovered entries.
     void decay_host_limits() {
@@ -6327,7 +6344,9 @@ bool pinned_transfer_probe(const App* app, const Row& row,
                             std::wstring& validator, int* status_out = nullptr,
                             std::wstring* validator_out = nullptr,
                             bool replay_same_origin_headers = false,
-                            std::wstring* last_modified_out = nullptr) {
+                            std::wstring* last_modified_out = nullptr,
+                            long long probe_start = 0, long long probe_length = 1,
+                            std::vector<char>* probe_body = nullptr) {
     std::wstring current = target;
     for (std::size_t hop = 0; hop <= http_parity::kMaxDownloadRedirectHops; ++hop) {
         unsigned status = 0;
@@ -6342,7 +6361,10 @@ bool pinned_transfer_probe(const App* app, const Row& row,
         req.proxy_route = [&](HINTERNET session, const std::wstring& url) {
             return download_route(session, url, app);
         };
-        req.headers = {{L"Range", L"bytes=0-0"}};
+        if (probe_length <= 0) return false;
+        req.headers = {{L"Range", L"bytes=" + std::to_wstring(probe_start) +
+                               L"-" + std::to_wstring(
+                                   probe_start + probe_length - 1)}};
         // Eligibility probes retain the capture's safe request headers.
         // Same-origin hops replay them as-is; cross-origin hops reuse the
         // download path's filter (credentials/session/framing dropped, Referer
@@ -6382,8 +6404,13 @@ bool pinned_transfer_probe(const App* app, const Row& row,
             return code == 206; // redirect/200: no body required for assessment
         };
         std::size_t received = 0;
-        req.on_body = [&](const char*, std::size_t count) {
-            if (count > 1 - received) return false;
+        req.on_body = [&](const char* data, std::size_t count) {
+            if (probe_body) {
+                if (count > std::size_t(probe_length) - received) return false;
+                probe_body->insert(probe_body->end(), data, data + count);
+            } else if (count > 1 - received) {
+                return false;
+            }
             received += count;
             return true;
         };
@@ -6423,14 +6450,18 @@ bool pinned_transfer_probe(const App* app, const Row& row,
             total = length ? static_cast<long long>(*length) : 0;
             return total > 0;
         }
-        if (status != 206 || !response.transport.ok() || received != 1)
+        if (status != 206 || !response.transport.ok() ||
+            received != std::size_t(probe_length))
             return false;
         auto range = http_parity::parse_content_range(
             std::wstring_view(get("content-range")));
-        if (!range || range->first != 0 || range->last != 0 ||
-            get("content-length") != L"1") return false;
+        if (!range || range->first != std::uint64_t(probe_start) ||
+            range->last != std::uint64_t(probe_start + probe_length - 1) ||
+            get("content-length") != std::to_wstring(probe_length))
+            return false;
         total = static_cast<long long>(range->total);
         if (total <= 0) return false;
+        if (probe_body) return true; // exact bytes were collected above
         if (!validator.empty()) return true;
         // Captured jobs whose CDN sends no ETag/Last-Modified still resume:
         // a clean one-byte 206 with a valid total yields a synthetic size
@@ -6457,6 +6488,29 @@ bool probe_segment_source(const App* app, const Row& row, long long& total,
     return pinned_transfer_probe(app, row, row.url, total, validator,
                                  status_out, validator_out, true,
                                  last_modified_out);
+}
+
+// Structured form of the eligibility probe. A failed probe says nothing about
+// the source's identity, so callers must not report it as a change.
+struct SourceProbeResult {
+    bool ok = false;
+    int http_status = 0;
+    bool transport_error = false;
+    long long total = 0;
+    std::wstring validator;
+    std::wstring last_modified;
+};
+
+SourceProbeResult probe_segment_source_result(const App* app, const Row& row) {
+    SourceProbeResult result;
+    std::wstring validator, last_modified;
+    result.ok = probe_segment_source(app, row, result.total, validator,
+                                     &result.http_status, &validator,
+                                     &last_modified);
+    result.validator = std::move(validator);
+    result.last_modified = std::move(last_modified);
+    result.transport_error = !result.ok && result.http_status == 0;
+    return result;
 }
 
 // Restart-zero guard for the non-redirect (no reprobe hint) reset path: the
@@ -6801,8 +6855,16 @@ SegmentResult transfer_segment(App* app, Row row, Segment part,
             req.segment_end = std::uint64_t(part.end);
             req.known_total = row.size > 0 ? std::uint64_t(row.size) : 0;
             req.has_saved_bytes = true; // another segment may already be committed
-            req.saved_validator = row.validator;
+            const bool unstable = app->validators_unstable(url_host(row.url));
+            // An unstable host may only be resumed by size: a synthetic
+            // validator makes the transfer accept a matching total without
+            // trusting (or sending) a flapping entity tag.
+            req.saved_validator = unstable && row.size > 0
+                ? http_parity::synthetic_size_validator<wchar_t>(
+                      std::uint64_t(row.size))
+                : row.validator;
             req.ignore_last_modified = app->ignore_last_modified;
+            req.suppress_if_range = unstable;
             req.headers = headers_with_site_login(
                 app, row.url, parse_replay_headers(row.headers));
             req.user_agent = app->user_agent;
@@ -7190,33 +7252,82 @@ unsigned long long s8_existing_file_size(const std::wstring& path) {
     return (static_cast<unsigned long long>(data.nFileSizeHigh) << 32) |
            data.nFileSizeLow;
 }
-// S8 ignore_last_modified: a changed Last-Modified date alone is not a
-// representation change (Python downloader.py:534-537); ETag and size
-// checks remain. Native stores one selected validator, so date-shaped
-// values are recognised by shape.
-bool s8_validator_represents_change(const std::wstring& saved,
-                                    const std::wstring& fresh,
-                                    bool ignore_last_modified) {
-    if (saved == fresh) return false;
-    // A synthetic size validator changes exactly when the reported total does
-    // (and a real validator on either side counts as a change).
-    if (http_parity::is_synthetic_size_validator(std::wstring_view(saved)) ||
-        http_parity::is_synthetic_size_validator(std::wstring_view(fresh)))
-        return true;
-    if (saved.empty() || fresh.empty()) return true;
-    if (ignore_last_modified &&
-        sync_parity::looks_like_http_date(utf8(saved)) &&
-        sync_parity::looks_like_http_date(utf8(fresh)))
-        return false;
-    return true;
-}
-
 // S8: persist the raw Last-Modified header (the server date is applied only
 // when the setting is enabled). An ETag-selected probe still passes it, so
 // the date is not hidden by ETag precedence.
 void s8_remember_last_modified(Store& db, long long id,
                                const std::wstring& last_modified) {
     if (!last_modified.empty()) db.set_last_modified(id, last_modified);
+}
+
+// Part 3: resolve a soft validator mismatch by comparing bytes. For up to K
+// segments (spread across the file, always including the one closest to its
+// cursor) read the committed prefix just before the cursor from the partial
+// and request exactly that range from the source with Range (no If-Range).
+enum class SampleVerdict { verified, mismatch, unverifiable };
+
+SampleVerdict verify_saved_bytes(const App* app, const Row& row,
+                                 const std::wstring& partial,
+                                 const std::vector<Segment>& parts) {
+    std::vector<Segment> eligible;
+    for (const Segment& part : parts)
+        if (part.current > part.start) eligible.push_back(part);
+    if (eligible.empty()) return SampleVerdict::unverifiable;
+    std::sort(eligible.begin(), eligible.end(),
+              [](const Segment& a, const Segment& b) { return a.start < b.start; });
+    std::vector<std::size_t> chosen;
+    auto add = [&](std::size_t index) {
+        if (std::find(chosen.begin(), chosen.end(), index) == chosen.end())
+            chosen.push_back(index);
+    };
+    const int wanted = download_tuning::kResumeSampleSegments;
+    for (int k = 0; k < wanted; ++k) {
+        if (wanted == 1) { add(0); break; }
+        add(std::size_t((eligible.size() - 1) * std::size_t(k) /
+                        std::size_t(wanted - 1)));
+    }
+    // Always include the segment closest to its cursor (least work left).
+    std::size_t closest = 0;
+    for (std::size_t i = 1; i < eligible.size(); ++i)
+        if (eligible[i].end - eligible[i].current <
+            eligible[closest].end - eligible[closest].current)
+            closest = i;
+    add(closest);
+
+    FileHandle read;
+    read.h = CreateFileW(partial.c_str(), GENERIC_READ,
+                         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                         nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (read.h == INVALID_HANDLE_VALUE) return SampleVerdict::unverifiable;
+    for (std::size_t index : chosen) {
+        const Segment& part = eligible[index];
+        const long long available = part.current - part.start;
+        if (available <= 0) continue;
+        const long long length = std::min(
+            download_tuning::kResumeSampleBytes, available);
+        const long long offset = part.current - length;
+        LARGE_INTEGER seek{};
+        seek.QuadPart = offset;
+        if (!SetFilePointerEx(read.h, seek, nullptr, FILE_BEGIN))
+            return SampleVerdict::unverifiable;
+        std::vector<char> saved(static_cast<std::size_t>(length));
+        DWORD got = 0;
+        if (!ReadFile(read.h, saved.data(), DWORD(saved.size()), &got, nullptr) ||
+            got != saved.size())
+            return SampleVerdict::unverifiable;
+        long long total = 0;
+        std::wstring validator;
+        int status = 0;
+        std::vector<char> fresh;
+        if (!pinned_transfer_probe(app, row, row.url, total, validator, &status,
+                                   nullptr, true, nullptr, offset, length,
+                                   &fresh) ||
+            status != 206 ||
+            (row.size > 0 && total != row.size))
+            return SampleVerdict::unverifiable;
+        if (fresh != saved) return SampleVerdict::mismatch;
+    }
+    return SampleVerdict::verified;
 }
 
 // S8 destructive-path resolution. A stored identity is provably owned. With
@@ -7309,19 +7420,87 @@ bool try_segmented(App* app, Row row, Store& db, std::atomic<bool>& stop) {
                             L"the completed partial is missing or has the wrong size");
         } else {
             // An incomplete checkpoint still needs a live version check
-            // before resuming; no worker would otherwise make a request.
-            long long total = 0;
-            std::wstring validator;
-            std::wstring last_modified;
-            const bool probed = probe_segment_source(app, row, total, validator,
-                                                     nullptr, nullptr,
-                                                     &last_modified);
-            if (probed) s8_remember_last_modified(db, row.id, last_modified);
-            if (!probed || total != row.size ||
-                s8_validator_represents_change(row.validator, validator,
-                                               app->ignore_last_modified))
+            // before resuming. A failed probe says nothing about identity:
+            // retry it through the bounded connect loop, IDM-style.
+            SourceProbeResult probe;
+            int attempt = 1;
+            for (;;) {
+                app->set_connect_phase(row.id, attempt == 1 ? 1 : 2, attempt,
+                                       http_parity::kConnectAttempts, row.done);
+                probe = probe_segment_source_result(app, row);
+                if (probe.ok) break;
+                const auto action = http_parity::classify_connect_attempt(
+                    probe.http_status, probe.transport_error, false,
+                    row.size > 0, probe.http_status == 200, false);
+                if (action == http_parity::ConnectRetry::refresh)
+                    return fail(row.done, row.size, L"NEEDS_REFRESH",
+                                L"the source link needs refresh");
+                if (action == http_parity::ConnectRetry::fail ||
+                    attempt >= http_parity::kConnectAttempts)
+                    return fail(row.done, row.size, L"HTTP_RETRYABLE",
+                                L"could not reach the source");
+                const int delay = http_parity::connect_backoff_ms(attempt - 1);
+                const ULONGLONG until = GetTickCount64() + ULONGLONG(delay);
+                while (!stop && GetTickCount64() < until) Sleep(50);
+                if (stop) {
+                    db.update(row.id, "paused", row.done, row.size);
+                    return true;
+                }
+                ++attempt;
+            }
+            app->set_connect_phase(row.id, 0);
+            s8_remember_last_modified(db, row.id, probe.last_modified);
+            app->remember_host_validator(url_host(row.url), probe.validator);
+            const auto saved = http_parity::saved_validator(
+                std::wstring_view(row.validator));
+            const auto fresh = http_parity::saved_validator(
+                std::wstring_view(probe.validator));
+            const auto identity = http_parity::compare_saved_source(
+                std::uint64_t(std::max(0LL, row.size)),
+                std::uint64_t(std::max(0LL, probe.total)),
+                std::wstring_view(saved.value), std::wstring_view(fresh.value),
+                app->ignore_last_modified);
+            if (identity == http_parity::SourceIdentity::hard_changed) {
+                trace_io::append("resume job=" + std::to_string(row.id) +
+                                 " reason=total_differs\n");
                 return fail(row.done, row.size, L"INTEGRITY",
                             L"the source changed since the partial download");
+            }
+            if (identity == http_parity::SourceIdentity::soft_mismatch) {
+                // A second probe distinguishes an unstable edge/mirror tag
+                // from a genuinely changed representation.
+                const SourceProbeResult second =
+                    probe_segment_source_result(app, row);
+                if (second.ok)
+                    app->remember_host_validator(url_host(row.url),
+                                                 second.validator);
+                const auto verdict = verify_saved_bytes(
+                    app, row, partial, parts);
+                if (verdict == SampleVerdict::mismatch) {
+                    trace_io::append("resume job=" + std::to_string(row.id) +
+                                     " reason=sample_mismatch\n");
+                    return fail(row.done, row.size, L"INTEGRITY",
+                                L"the source changed since the partial download");
+                }
+                if (verdict == SampleVerdict::unverifiable) {
+                    trace_io::append("resume job=" + std::to_string(row.id) +
+                                     " reason=sample_unverifiable\n");
+                    return fail(row.done, row.size, L"INTEGRITY",
+                                L"the source's version could not be verified");
+                }
+                trace_io::append("resume job=" + std::to_string(row.id) +
+                                 " reason=validator_differs\n");
+            }
+            // A verified match adopts the fresh validator so the transfer
+            // layer does not restart on the next attempt.
+            if (!probe.validator.empty() &&
+                probe.validator != row.validator) {
+                std::wstring adopted = probe.validator;
+                if (!db.update(row.id, "paused", row.done, row.size, &adopted))
+                    return fail(row.done, row.size, L"IO",
+                                L"could not save the verified source version");
+                row.validator = adopted;
+            }
         }
     }
     if (!segment_layout(parts, row.size) || row.validator.empty())
@@ -8641,8 +8820,13 @@ void run_download_once(App* app, long long id, std::atomic<bool>& stop,
             req.done_offset = std::uint64_t(done);
             req.known_total = std::uint64_t(total);
             req.has_saved_bytes = true;
-            req.saved_validator = row.validator;
+            const bool unstable = app->validators_unstable(url_host(row.url));
+            req.saved_validator = unstable && total > 0
+                ? http_parity::synthetic_size_validator<wchar_t>(
+                      std::uint64_t(total))
+                : row.validator;
             req.ignore_last_modified = app->ignore_last_modified;
+            req.suppress_if_range = unstable;
         }
         req.headers = headers_with_site_login(
             app, row.url, parse_replay_headers(row.headers));

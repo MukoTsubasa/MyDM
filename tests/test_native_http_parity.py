@@ -97,6 +97,33 @@ int main() {
     assert(!may_preserve_partial(0, 0, etag, same));
     assert(may_preserve_partial(100, 100, lm, lm));
 
+    // Resume identity: size mismatch is hard; validator mismatch at the same
+    // size is soft and must be resolved by sampling, not by failing.
+    using http_parity::SourceIdentity;
+    auto identity = [](std::uint64_t saved_total, std::uint64_t fresh_total,
+                       std::string_view saved, std::string_view fresh,
+                       bool ignore_lm = false) {
+        return http_parity::compare_saved_source(
+            saved_total, fresh_total, saved, fresh, ignore_lm);
+    };
+    assert(identity(100, 100, "\"a\"", "\"a\"") == SourceIdentity::same);
+    assert(identity(100, 101, "\"a\"", "\"a\"") == SourceIdentity::hard_changed);
+    assert(identity(0, 101, "\"a\"", "\"a\"") == SourceIdentity::same);
+    assert(identity(100, 100, "\"a\"", "\"b\"") == SourceIdentity::soft_mismatch);
+    assert(identity(100, 100, "\"a\"",
+                    "Sun, 06 Nov 1994 08:49:37 GMT") ==
+           SourceIdentity::soft_mismatch);
+    assert(identity(100, 100, "size:100", "\"a\"") ==
+           SourceIdentity::soft_mismatch);
+    assert(identity(100, 100, "", "\"a\"") == SourceIdentity::soft_mismatch);
+    assert(identity(100, 100, "", "") == SourceIdentity::same);
+    assert(identity(100, 100, "Sun, 06 Nov 1994 08:49:37 GMT",
+                    "Mon, 07 Nov 1994 08:49:37 GMT", true) ==
+           SourceIdentity::same);
+    assert(identity(100, 100, "Sun, 06 Nov 1994 08:49:37 GMT",
+                    "Mon, 07 Nov 1994 08:49:37 GMT", false) ==
+           SourceIdentity::soft_mismatch);
+
     RangeRequest request{5, 9, 10, true, true, true};
     auto assess = [&](int status, std::wstring_view cr, std::wstring_view cl,
                       Validator<wchar_t> validator) {
@@ -294,7 +321,9 @@ class NativeHttpParityTests(unittest.TestCase):
         self.assertIn("synthetic_size_validator", probe)
         self.assertIn('row.origin == L"captured"', probe)
         # The probe's own Range is always set, never taken from the capture.
-        self.assertIn('req.headers = {{L"Range", L"bytes=0-0"}};', probe)
+        self.assertIn('req.headers = {{L"Range", L"bytes=" + std::to_wstring(probe_start)',
+                      probe)
+        self.assertIn('probe_start + probe_length - 1', probe)
 
 
 if __name__ == "__main__":
