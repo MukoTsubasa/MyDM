@@ -3406,6 +3406,7 @@ std::mutex mutex;
 HANDLE file = INVALID_HANDLE_VALUE;
 std::wstring open_path;
 std::atomic<long long> ui_posts{0};
+std::atomic<long long> host_step_downs{0}, host_step_ups{0};
 
 bool enabled() {
     static const bool on = [] {
@@ -3569,6 +3570,8 @@ struct JobTrace {
                     download_trace::status_class_name(
                         static_cast<download_trace::StatusClass>(i)) +
                     "=" + std::to_string(statuses[i].load());
+        line += " step_down=" + std::to_string(trace_io::host_step_downs.load()) +
+                " step_up=" + std::to_string(trace_io::host_step_ups.load());
         line += " ui=" + std::to_string(ui - last_ui) + "\n";
         last_mutex = mutex;
         last_flush = flush;
@@ -3851,8 +3854,13 @@ struct App {
             http_status, server_busy, expiry_class, win32_error);
         std::lock_guard<std::mutex> lock(host_limit_mutex);
         auto& state = host_pressure[host];
-        download_tuning::apply_connection_event(
+        const int before = state.ceiling;
+        const int after = download_tuning::apply_connection_event(
             state, configured, active, kind, GetTickCount64());
+        if (after < (before > 0 ? before : configured))
+            trace_io::host_step_downs.fetch_add(1);
+        else if (before > 0 && after > before)
+            trace_io::host_step_ups.fetch_add(1);
     }
     // Periodic recovery: called from the UI refresh, steps a host back up
     // after a quiet period and drops fully recovered entries.
@@ -3862,9 +3870,12 @@ struct App {
         for (auto it = host_pressure.begin(); it != host_pressure.end();) {
             auto& state = it->second;
             if (state.configured <= 0) { ++it; continue; }
+            const int before = state.ceiling;
             download_tuning::apply_connection_event(
                 state, state.configured, 0, download_tuning::PressureKind::none,
                 now);
+            if (before > 0 && state.ceiling > before)
+                trace_io::host_step_ups.fetch_add(1);
             if (state.ceiling == 0) it = host_pressure.erase(it);
             else ++it;
         }
