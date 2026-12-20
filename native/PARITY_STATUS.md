@@ -20,13 +20,18 @@ settings behaviour.
 
 ## Installer
 
-- Built, **not installed**:
-  `MyDMNative-Setup-1.0.4.exe`
-  (SHA-256 `d43d8d78de39fb957d9c77f8f73e40805c1c8040ff04238ccd48f12ccb20df68`).
-- The app's About text still reports `1.0.2 Beta preview`; the installer and
-  package are versioned 1.0.4.
-- The isolated 1.0.4 test installer passed the full installer suite (16/16)
-  without changing the real Program Files tree or MyDM registry keys.
+- Canonical output: `native/out/release/`, kept as one ordered history.
+- `build_setup.ps1` takes the next patch after the newest
+  `MyDMNative-Setup-*.exe` there when `-Version` is omitted (helper:
+  `native/release_version.ps1`, tested by `tests/test_release_version.py`).
+  Pass an explicit version only for a deliberate rebuild.
+- Latest package built from this line, **not installed**:
+  `MyDMNative-Setup-1.0.15.exe`
+  (SHA-256 `4CCF5515DC769910AF8A4D012F5E1D557A3685B2CDC437DA0815819DFA2F3609`).
+- The app's About text still reports `1.0.2 Beta preview`; package versions
+  advance independently of that label.
+- Isolated test installers pass the installer suite without changing the real
+  Program Files tree or MyDM registry keys.
 
 ## Audit coverage
 

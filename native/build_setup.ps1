@@ -2,8 +2,9 @@ param(
     [string] $Exe = "$PSScriptRoot\out\MyDMNative.exe",
     [string] $UpdaterExe = "",
     [string] $OutputDir = "",
-    [ValidatePattern('^\d{1,9}\.\d{1,9}\.\d{1,9}$')]
-    [string] $Version = "1.0.2",
+    # Omit to take the next patch after the newest MyDMNative-Setup-*.exe in
+    # OutputDir, so the release folder stays one ordered history.
+    [string] $Version = "",
     [string] $Compiler = "zig",
     # Builds clearly named, asInvoker test wizards that refuse to run without
     # an isolated MYDM_SETUP_TEST_ID namespace. Never ship these.
@@ -18,6 +19,13 @@ if (-not $OutputDir) {
     $OutputDir = Join-Path $root $(if ($TestBuild) { 'out\test' } else { 'out\release' })
 }
 $OutputDir = [IO.Path]::GetFullPath($OutputDir)
+if (-not $Version) {
+    . (Join-Path $root 'release_version.ps1')
+    $Version = Get-NextReleaseVersion -Directory $OutputDir
+}
+if ($Version -notmatch '^\d{1,9}\.\d{1,9}\.\d{1,9}$') {
+    throw "Invalid version '$Version'. Expected MAJOR.MINOR.PATCH."
+}
 $work = Join-Path $OutputDir ("build-" + [guid]::NewGuid().ToString("N"))
 New-Item -ItemType Directory -Force -Path $work | Out-Null
 $flags = @('-target','x86_64-windows-gnu','-O2','-std=c++20','-DNDEBUG')
