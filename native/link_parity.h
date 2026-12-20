@@ -594,25 +594,63 @@ inline std::string query_param_filename(std::string_view url) {
     return {};
 }
 
+// A server-minted opaque stem (a long hex digest, or a long single-token
+// base64-ish segment with no word breaks) carries no human name: a
+// Content-Disposition or URL path segment of that shape is a storage key,
+// not a title. Such names lose to a real page title below; they remain the
+// fallback when no title exists.
+inline bool opaque_stem(std::string_view name) {
+    std::string_view stem = name;
+    if (size_t dot = stem.find_last_of('.'); dot != std::string_view::npos)
+        stem = stem.substr(0, dot);
+    {
+        std::string lower_stem = detail::lowercase(std::string(stem));
+        for (const char* generic :
+             {"remote_control", "get_file", "download", "index", "default"})
+            if (lower_stem == generic) return true;
+    }
+    if (stem.size() < 32) return false;
+    bool hex = true;
+    bool token = true;
+    for (char c : stem) {
+        char l = detail::lower(c);
+        hex = hex && ((l >= '0' && l <= '9') || (l >= 'a' && l <= 'f'));
+        token = token && ((c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') ||
+                          (c >= 'A' && c <= 'Z') || c == '-' || c == '_');
+    }
+    // Generic script-endpoint stems (checked above, regardless of length)
+    // are not human names either: they are what the final-URL fallback
+    // produces for a signed script link whose real name lives in the query.
+    // A title never overrides a human Content-Disposition/URL/query name in
+    // the resolver, so this only lets the title fill a generic name.
+    return hex || (token && stem.size() >= 64);
+}
+
 // Automatic-name precedence:
-//   1. Content-Disposition (filename* then filename)
-//   2. media-extension last path segment of the ORIGINAL (pre-redirect) URL
+//   1. Content-Disposition (filename* then filename), unless opaque
+//   2. media-extension last path segment of the ORIGINAL (pre-redirect) URL,
+//      unless opaque
 //   3. basename of file=/filename=/name= in the query (URL-decoded)
-//   4. page/tab title + MIME extension
+//   4. page/tab title + MIME extension (a `|` title separator becomes `-`)
 //   5. existing fallbacks (final URL, magic bytes, "download")
 // An explicit `preferred` (user-chosen) name is returned unchanged.
 inline std::string resolve_download_filename(
         const FilenameInput& input, std::string_view page_title = {}) {
     if (!input.preferred.empty()) return safe_filename(input.preferred);
     std::string name = content_disposition_filename(input.content_disposition);
+    if (!name.empty() && opaque_stem(name)) name.clear();
     if (name.empty()) {
         std::string original = filename_from_url(input.original_url);
-        if (has_media_extension(original)) name = original;
+        if (has_media_extension(original) && !opaque_stem(original))
+            name = original;
     }
     if (name.empty()) name = query_param_filename(input.original_url);
     if (name.empty()) name = query_param_filename(input.final_url);
+    if (!name.empty() && opaque_stem(name)) name.clear();
     if (name.empty() && !page_title.empty()) {
-        std::string title = safe_filename(page_title);
+        std::string titled(page_title);
+        detail::replace_all(titled, "|", "-");
+        std::string title = safe_filename(titled);
         if (!title.empty() && title != "download")
             name = title + mime_extension(input.content_type);
     }

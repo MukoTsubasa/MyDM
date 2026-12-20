@@ -800,8 +800,12 @@ function pickSize(auto, headerSize, hintSize, hintKind) {
 }
 
 function cleanFileName(name) {
+  // '|' is the usual page-title separator ("Title | Site"); turn it into
+  // '-' so a title-derived name keeps the title's own punctuation instead
+  // of acquiring a stray underscore.
   return String(name || '')
-    .replace(/[<>:"\\|?*\x00-\x1f]/g, '_')
+    .replace(/\|/g, '-')
+    .replace(/[<>:"\\?*\x00-\x1f]/g, '_')
     .replace(/\s+/g, ' ')
     .trim()
     .slice(0, 140);
@@ -965,31 +969,82 @@ async function tabContext(tabId, fallbackUrl) {
   return { tabUrl, tabTitle };
 }
 
-/* Explicit, unobserved enqueue (context menu, popup, content script, bulk). */
+/* Real observed evidence for a URL, when the watcher recorded the browser's
+ * own request for it (the durable pre-redirect URL and the signed final URL
+ * resolve to the same record). Manual and File Info paths previously sent
+ * fabricated headers only, so the desktop app could not replay the request
+ * the browser actually made: no signed-link hint, no origin-leg evidence,
+ * no Content-Disposition and often no size. */
+function observedEvidence(url) {
+  const rec = (typeof RequestWatcher !== 'undefined' &&
+               typeof RequestWatcher.find === 'function')
+    ? RequestWatcher.find(url) : null;
+  if (!rec) return null;
+  const sized = sizeFromHeaders(rec.responseHeaders || {}, rec.status);
+  const ctype = rec.responseHeaders &&
+    (rec.responseHeaders['content-type'] || rec.responseHeaders['Content-Type']);
+  return {
+    finalUrl: rec.url || '',
+    originUrl: rec.originUrl || '',
+    requestHeaders: rec.requestHeaders || {},
+    originRequestHeaders: rec.originRequestHeaders || {},
+    originCookies: rec.originCookies,
+    responseHeaders: rec.responseHeaders || {},
+    cookies: rec.cookies,
+    status: rec.status,
+    mimeType: ctype || '',
+    size: sized ? sized.size : undefined,
+    sizeKind: sized ? sized.sizeKind : undefined
+  };
+}
+
+/* Split a user-supplied URL into (durable, signed hint) using observed
+ * evidence: the signed final URL the browser was redirected to must never
+ * become the persisted job URL when its durable origin is known. */
+function durableSplit(u, ev) {
+  if (ev && ev.originUrl && ev.originUrl !== u.href && u.href === ev.finalUrl) {
+    return { url: ev.originUrl, finalUrl: u.href };
+  }
+  return { url: u.href, finalUrl: (ev && ev.finalUrl && ev.finalUrl !== u.href)
+    ? ev.finalUrl : '' };
+}
+
+/* Explicit enqueue (context menu, popup, content script, bulk). Observed
+ * evidence is attached when the watcher has it; otherwise the request is
+ * manual/unobserved as before. */
 async function enqueueManual(options) {
   const u = parseUrl(options.url);
   if (!u) return { ok: false, error: 'unsupported URL' };
   if (hasNonPublicLiteralHost(u)) return { ok: false, error: 'blocked non-public host' };
   const ref = options.referer || options.pageUrl || options.tabUrl || '';
   const ctx = await tabContext(options.tabId, ref);
+  const ev = observedEvidence(u.href);
+  const split = durableSplit(u, ev);
   const filename = options.filename ||
-    ((options.title ? cleanFileName(options.title) + '.' + guessExtension(u.href, options.mime) : ''));
+    ((options.title ? cleanFileName(options.title) + '.' + guessExtension(split.url, options.mime) : ''));
+  const evSize = validSize(options.fileSize);
   const dto = buildCapture({
-    method: 'GET',
-    url: u.href,
-    sourceUrl: ctx.tabUrl || options.pageUrl || ref || u.href,
+    method: (ev && ev.status) ? 'GET' : 'GET',
+    url: split.url,
+    originalUrl: (ev && ev.originUrl && ev.originUrl !== split.url) ? ev.originUrl : '',
+    finalUrl: split.finalUrl || undefined,
+    sourceUrl: ctx.tabUrl || options.pageUrl || ref || split.url,
     referer: options.frameUrl || ref,
     tabUrl: ctx.tabUrl || ref,
     tabTitle: ctx.tabTitle || options.tabTitle || '',
     frameUrl: options.frameUrl || '',
     filename,
-    mimeType: options.mime || '',
-    fileSize: options.fileSize,
-    sizeKind: options.sizeKind,
-    requestHeaders: manualHeaders(options.frameUrl || ref),
-    cookies: await cookieHeader(u.href),
-    observed: false,
-    manual: true
+    mimeType: options.mime || (ev && ev.mimeType) || '',
+    fileSize: evSize != null ? options.fileSize : (ev ? ev.size : options.fileSize),
+    sizeKind: evSize != null ? options.sizeKind : (ev ? ev.sizeKind : options.sizeKind),
+    status: ev ? ev.status : undefined,
+    requestHeaders: ev ? ev.requestHeaders : manualHeaders(options.frameUrl || ref),
+    originRequestHeaders: ev ? ev.originRequestHeaders : undefined,
+    originCookies: ev ? ev.originCookies : undefined,
+    responseHeaders: ev ? ev.responseHeaders : {},
+    cookies: (ev && ev.cookies) || await cookieHeader(split.url),
+    observed: !!ev,
+    manual: !ev
   });
   const result = await postToApp('enqueue', dto);
   if (result && result.ok) await notify('Queued in MyDM');
@@ -1802,23 +1857,41 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           if (hasNonPublicLiteralHost(u)) {
             sendResponse({ ok: false, error: 'blocked non-public host' }); break;
           }
+          // Attach the browser's real observed evidence when available, so
+          // the File Info row stores the durable URL (never just the signed
+          // redirect target), the signed hint, the origin-leg headers and
+          // the exact size -- the dialog probe and later refreshes replay
+          // the request the browser actually made.
+          const ev = observedEvidence(u.href);
+          const split = durableSplit(u, ev);
           const filename = cleanFileName(message.title || '') + '.' +
-            guessExtension(u.href, message.mime);
+            guessExtension(split.url, message.mime || (ev && ev.mimeType));
           // One-off native request: a repeated showFileInfo must never share
           // an id with an earlier request, and a duplicate host reply with the
           // same id is resolved in favour of the persisted-job acknowledgement.
           const fi = {
-            url: u.href,
+            url: split.url,
             title: message.title || '',
+            tabTitle: (senderTab && senderTab.title) || message.title || '',
             filename,
-            mime: message.mime || '',
+            mime: message.mime || (ev && ev.mimeType) || '',
             referer: pageUrl,
             source_url: pageUrl,
-            cookies: await cookieHeader(u.href),
+            cookies: (ev && ev.cookies) || await cookieHeader(split.url),
             page_url: pageUrl
           };
+          if (split.finalUrl) fi.finalUrl = split.finalUrl;
+          if (ev) {
+            if (ev.originUrl && ev.originUrl !== split.url) fi.originalUrl = ev.originUrl;
+            fi.requestHeaders = ev.requestHeaders;
+            fi.originRequestHeaders = ev.originRequestHeaders;
+            if (ev.originCookies !== undefined) fi.originCookies = ev.originCookies;
+            fi.responseHeaders = ev.responseHeaders;
+            if (typeof ev.status === 'number') fi.status = ev.status;
+          }
           const fiSize = validSize(message.fileSize != null ? message.fileSize : message.size);
           if (fiSize != null) { fi.fileSize = fiSize; fi.sizeKind = exactKind(message.sizeKind); }
+          else if (ev && ev.size != null) { fi.fileSize = ev.size; fi.sizeKind = exactKind(ev.sizeKind); }
           const result = await nativeOneOff('fileInfo', fi, 6000);
           sendResponse(result);
           break;

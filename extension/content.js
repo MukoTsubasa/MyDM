@@ -487,10 +487,43 @@
     probeTimer = setTimeout(probeSizes, 900);
   }
 
+  /* Candidates belonging to one file: owned by the element, or the same
+   * resource in another form (durable pre-redirect URL, signed final URL,
+   * quality variant in the same media directory). Unrelated players (ads,
+   * background slots) have a different file key and are never mixed into
+   * the active video's capture list. */
+  function sameCaptureFile(candidate, best) {
+    if (!candidate || !best) return false;
+    const urls = [candidate.url, candidate.finalUrl, candidate.originUrl]
+      .filter(Boolean);
+    const bestUrls = [best.url, best.finalUrl, best.originUrl].filter(Boolean);
+    if (urls.some((u) => bestUrls.indexOf(u) >= 0)) return true;
+    const fk = mediaFileKey(best.url) || mediaFileKey(best.finalUrl || '');
+    return !!(fk && mediaFileKey(candidate.url) === fk);
+  }
+
+  function candidatesFor(element) {
+    const btn = buttons.get(element);
+    const best = (btn && btn._candidate) || bestCandidate(element);
+    const list = Array.from(candidates.values());
+    if (!best) return list;
+    return list.filter((c) => c.element === element || c === best ||
+                              sameCaptureFile(c, best));
+  }
+
   function render() {
     if (!detectEnabled || !streamActive || !candidates.size) return;
-    const media = Array.from(document.querySelectorAll('video,audio'));
-    const targets = media.length ? media : [findPlayerElement()];
+    // One button, on the video actually playing. Buttons on every ad slot
+    // (all offering the same first candidate) mislead the user into
+    // capturing the wrong stream.
+    const active = refreshActiveMedia();
+    let targets;
+    if (active && active.element) {
+      targets = [active.element];
+    } else {
+      const media = Array.from(document.querySelectorAll('video,audio'));
+      targets = media.length ? media : [findPlayerElement()];
+    }
     targets.forEach((el) => {
       const candidate = bestCandidate(el);
       if (!candidate || hidden.has(el)) return;
@@ -499,7 +532,9 @@
       positionButton(el, btn);
     });
     buttons.forEach((btn, el) => {
-      if (!el.isConnected || !candidates.size) { btn.remove(); buttons.delete(el); }
+      if (!el.isConnected || !candidates.size || targets.indexOf(el) < 0) {
+        btn.remove(); buttons.delete(el);
+      }
     });
   }
 
@@ -771,7 +806,9 @@
     dd.textContent = '';
     // Segments and manifests are not standalone files: route them through
     // manual capture as well, but keep the primary button on real media.
-    const list = Array.from(candidates.values());
+    // Only this element's file is listed: unrelated detected media (ad
+    // slots, background players) must not be offered as this video.
+    const list = candidatesFor(element);
     const all = document.createElement('div');
     all.className = 'mydm-all';
     all.textContent = 'Add all detected media';
@@ -834,7 +871,7 @@
   }
 
   function primaryDownload(element, btn) {
-    const list = Array.from(candidates.values());
+    const list = candidatesFor(element);
     if (list.length > 1) {
       // Multiple captured files: Download reveals the capture list, and a
       // second press must not hide it again (never an invisible download).

@@ -53,6 +53,31 @@ int main() {
     titled.content_type = "video/webm";
     assert(resolve_download_filename(titled, "My Movie") == "My Movie.webm");
 
+    // A '|' title separator becomes '-' (the title's own punctuation).
+    assert(resolve_download_filename(titled, "My Movie | Some Site") ==
+           "My Movie - Some Site.webm");
+
+    // Opaque storage-token names (hex digest Content-Disposition, long
+    // token URL segment, token file= query) lose to a human page title.
+    FilenameInput opaque;
+    opaque.content_disposition =
+        "inline; filename=\"1562c64d7683cde45e184d37701758a3c0119.mp4\"";
+    opaque.original_url =
+        "https://site.test/get_file/0/o6KMsAlshbYnyG1j1I6nhzhNO3W_NhiKINmNd2WBo"
+        "Oh8XespWbENTA3soKaFNwCLerFjryH6mD5yGvuGAlSaUiXKlcYq8iHTXoLVVicyTQgvx_M"
+        "taUY4AfsYU5kEIfA.mp4/?v-acctoken=abc";
+    opaque.final_url =
+        "https://cdn.test/remote_control.php?file=lJnLXOgzcoqsxmvYGb4Xy90x_7cS"
+        "6M7xTChOURKTfBZUB6vFBhpsD8tyqyiHp9I8cYiDuywtFEVRaomjc62xJ4CbFsjZfpk2xe"
+        "VWdb3sXN2KPb1J3kWqUOXFIyxLZ5X8rkIG0kcCLkCNwpnamtGCETTPOxBR6vaa.mp4"
+        "&acctoken=abc";
+    opaque.content_type = "video/mp4";
+    assert(resolve_download_filename(opaque, "Some Title | Extra") ==
+           "Some Title - Extra.mp4");
+    // ...and with no title the resolver falls through to the final-URL name
+    // (script extension replaced from the video MIME type).
+    assert(resolve_download_filename(opaque) == "remote_control.mp4");
+
     // 5. Existing fallback still yields a safe name.
     FilenameInput fallback;
     fallback.content_type = "application/octet-stream";
@@ -123,9 +148,13 @@ class NativeDownloadFilenameTests(unittest.TestCase):
 
     def test_all_three_paths_use_the_same_resolver(self):
         text = (ROOT / "native" / "main.cpp").read_text(encoding="utf-8")
-        self.assertEqual(text.count("resolve_download_filename(names)"), 2)
+        # Preview and preparation each resolve once bare (a human server
+        # name wins outright) and once title-aware for opaque-token servers.
+        self.assertGreaterEqual(text.count("resolve_download_filename(names)"), 2)
         self.assertIn(
             "resolve_download_filename(names, captured.tab_title)", text)
+        self.assertGreaterEqual(
+            text.count("resolve_download_filename(names, utf8("), 2)
         # Capture, Add URL preview and preparation all build a FilenameInput.
         self.assertEqual(text.count("link_parity::FilenameInput names;"), 3)
         # The legacy Python-reference helper is not used for downloads anymore.

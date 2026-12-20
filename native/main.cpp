@@ -27,6 +27,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <tuple>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -2857,6 +2858,11 @@ std::wstring filename_from_url(const std::wstring& url) {
     std::wstring part = start == std::wstring::npos ? L"" : url.substr(start + 1);
     size_t end = part.find_first_of(L"?#");
     if (end != std::wstring::npos) part.resize(end);
+    // A trailing slash (signed links often end ".../<name>.mp4/?token=...")
+    // must not erase the last segment: link_parity::filename_from_url
+    // already trims it, and the preparation placeholder check compares
+    // against this function's result.
+    while (!part.empty() && part.back() == L'/') part.pop_back();
     size_t slash = part.find_last_of(L'/');
     if (slash != std::wstring::npos) part.erase(0, slash + 1);
     return safe_download_name(decode_url_name(part));
@@ -5707,11 +5713,15 @@ struct ProbeHopResult {
 
 // Shared bounded probe loop for preparation metadata and the File Info size
 // probe. Manual redirects keep the same origin boundary as the transfer:
-// `replay_for` is consulted only while the hop is same-origin with
-// `original`, and an https->http downgrade is refused. `range` is the
-// probe's own Range and is the only Range ever sent; captured Range /
-// If-Range / Host / framing headers were already dropped by the replay
-// filter (and download_pinned_hop refuses unsafe overrides again).
+// `replay_for` is consulted while the hop is same-origin with `original`;
+// on a cross-origin hop the SAME cross-origin filter as the download path
+// is applied (browser-neutral fields kept, Referer reduced to its origin,
+// credentials/session dropped) instead of sending nothing -- a signed CDN
+// leg commonly rejects a headerless request outright. An https->http
+// downgrade is refused. `range` is the probe's own Range and is the only
+// Range ever sent; captured Range / If-Range / Host / framing headers were
+// already dropped by the replay filter (and download_pinned_hop refuses
+// unsafe overrides again).
 bool probe_hop_fetch(
         const std::wstring& original,
         const std::function<ProbeReplay(const std::wstring&)>& replay_for,
@@ -5738,9 +5748,20 @@ bool probe_hop_fetch(
             return download_route(session, target, proxy_url, proxy_bypass);
         };
         req.headers = {{L"Range", range}};
-        if (capture_parity::same_origin(utf8(original), utf8(current)))
+        if (capture_parity::same_origin(utf8(original), utf8(current))) {
             for (const auto& entry : replay_for(current))
                 req.headers.push_back(entry);
+        } else {
+            ProbeReplay replay = replay_for(current);
+            std::wstring captured_referer;
+            for (const auto& [name, value] : replay)
+                if (download_redirect::detail::ascii_lower(name) == L"referer")
+                    captured_referer = value;
+            for (const auto& entry :
+                 capture_parity::filter_headers_for_cross_origin_hop(
+                     replay, captured_referer))
+                req.headers.push_back(entry);
+        }
         req.options.stop_flag = stop;
         req.options.timeouts = {5000, 5000, 10000};
         req.options.max_body_bytes = std::numeric_limits<std::size_t>::max();
@@ -5942,7 +5963,10 @@ bool reset_restart_allowed(const App* app, const Row& row) {
     long long total = 0;
     std::wstring validator, live;
     int status = 0;
-    pinned_transfer_probe(app, row, row.url, total, validator, &status, &live);
+    // Replay like the eligibility probe: a hotlink-protected origin rejects
+    // a headerless re-probe, and the CDN leg needs the reduced Referer.
+    pinned_transfer_probe(app, row, row.url, total, validator, &status, &live,
+                          true);
     return status == 200 || !live.empty();
 }
 
@@ -5952,7 +5976,13 @@ download_redirect::ReprobeResult reprobe_target(
     result.http_status = 206;
     long long total = 0;
     std::wstring validator;
-    if (pinned_transfer_probe(app, row, target, total, validator)) {
+    // The redirect target is exactly where the transfer's own headers were
+    // filtered for the cross-origin hop; the reprobe must replay the same
+    // filtered set (origin Referer, no credentials). A headerless reprobe
+    // is rejected by such CDNs as 403 and surfaced as a fatal
+    // `reprobe_failed`, so it must never be anonymous.
+    if (pinned_transfer_probe(app, row, target, total, validator,
+                              nullptr, nullptr, true)) {
         result.ok = true;
         result.total = total > 0 ? std::uint64_t(total) : 0;
         result.validator = std::move(validator);
@@ -8073,43 +8103,68 @@ bool refresh_expired_link(App* app, Row& row, Store& db, std::atomic<bool>& stop
     std::string page;
     if (!fetch_text_app(app, row, source, page, stop, 4 * 1024 * 1024)) return false;
 
+    // The expired job URL and the fresh page candidates may be different
+    // FORMS of one resource (a durable pre-redirect link whose path stem is
+    // an opaque token, versus the signed CDN link it redirects to, whose
+    // token identity matches neither). Requiring fingerprint equality
+    // before probing therefore rejects every fresh candidate. Like the
+    // Python refresh_from_source, probe the ranked candidates (bounded)
+    // and score them: fingerprint match first, then known-size match
+    // (which separates quality variants), then player quality order.
     std::string expected = link_parity::fingerprint(utf8(row.url));
-    if (expected.empty()) return false;
     auto candidates = link_parity::rank_links(
         link_parity::discover_links(page, utf8(source)), expected);
 
     std::wstring best_url, best_validator;
     long long best_total = 0;
     bool have_best = false;
+    bool best_exact = false;
+    std::tuple<int, int, int, std::string> best_score;
     int tried = 0;
     for (const auto& link : candidates) {
         if (stop || tried >= 6) break;
         std::wstring candidate = wide(link.url);
-        if (!valid_url(candidate) || link_parity::fingerprint(link.url) != expected)
-            continue; // A page can include unrelated downloads.
+        if (!valid_url(candidate)) continue;
         if (candidate == row.url) continue;
         ++tried;
         Row probe_row = row;
         probe_row.url = candidate;
-        if (!capture_parity::same_origin(utf8(row.url), utf8(candidate)))
-            probe_row.headers.clear(); // old capture state is not candidate state
+        // The candidate is requested exactly as the browser requested the
+        // original: with the source page as Referer (hotlink-protected
+        // origins 403 without it). Credentials from the old capture are
+        // kept only while the candidate stays on the job URL's origin;
+        // the probe's cross-origin filter drops them beyond that.
+        probe_row.headers = L"Referer: " + source + L"\r\n";
+        std::wstring agent = header_value(row.headers, L"User-Agent");
+        if (!agent.empty()) probe_row.headers += L"User-Agent: " + agent + L"\r\n";
+        if (capture_parity::same_origin(utf8(row.url), utf8(candidate))) {
+            std::wstring cookie = header_value(row.headers, L"Cookie");
+            if (!cookie.empty()) probe_row.headers += L"Cookie: " + cookie + L"\r\n";
+        }
         long long total = 0;
         std::wstring validator;
         if (!probe_segment_source(app, probe_row, total, validator)) continue;
-        bool size_ok = !row.size || !total || total == row.size;
-        if (!have_best) {
+        const bool exact = !expected.empty() &&
+            link_parity::fingerprint(link.url) == expected;
+        const bool size_bad = row.size > 0 && total > 0 && total != row.size;
+        auto score = std::make_tuple(exact ? 0 : 1, size_bad ? 1 : 0,
+                                     link.quality, link.url);
+        if (!have_best || score < best_score) {
             have_best = true;
-            best_url = candidate;
-            best_validator = validator;
-            best_total = total;
-            continue;
-        }
-        bool best_size_ok = !row.size || !best_total || best_total == row.size;
-        if (size_ok && !best_size_ok) {
+            best_exact = exact;
+            best_score = score;
             best_url = candidate;
             best_validator = validator;
             best_total = total;
         }
+    }
+    if (have_best && row.size > 0 && best_total > 0 &&
+        best_total != row.size && !best_exact) {
+        // No candidate reproduced the known representation and none is the
+        // same resource by fingerprint: installing an arbitrary quality
+        // would silently change the file. Fall through to the durable
+        // re-probe below instead.
+        have_best = false;
     }
     if (!have_best) {
         // The captured page may only repeat the durable URL (a KVS get_file
@@ -8806,6 +8861,85 @@ LinkProbeSettings link_probe_settings(const App* app) {
     return settings;
 }
 
+// Forward declaration (definition below, after the capture-probe helpers):
+// the Add URL preview uses it to read the user-supplied source page's title.
+bool http_fetch_text(const std::wstring& url, const std::wstring& referer,
+                     const std::wstring& range, std::string& body,
+                     DWORD* status_out, std::string* content_range,
+                     std::string* content_type, size_t limit,
+                     bool block_redirects, std::string* content_length,
+                     bool proxy_configured,
+                     const std::map<std::string, std::string>* extra_headers,
+                     std::map<std::string, std::string>* response_headers_out);
+
+// Best human title of a fetched page for filename resolution: the first
+// <h1> (the player pages put the item title there), else <title>. Inner
+// tags are stripped and the common entities decoded; anything unusable
+// yields an empty string so callers fall back to the URL/server name.
+std::wstring page_title_from_html(const std::string& html) {
+    auto lowered = [&]() {
+        std::string copy = html;
+        for (char& ch : copy)
+            if (ch >= 'A' && ch <= 'Z') ch = char(ch - 'A' + 'a');
+        return copy;
+    };
+    std::string low = lowered();
+    auto extract = [&](const char* tag) -> std::string {
+        std::string open = std::string("<") + tag;
+        size_t pos = low.find(open);
+        if (pos == std::string::npos) return "";
+        size_t start = low.find('>', pos);
+        if (start == std::string::npos) return "";
+        ++start;
+        std::string close = std::string("</") + tag + ">";
+        size_t end = low.find(close, start);
+        if (end == std::string::npos || end - start > 512) return "";
+        std::string text;
+        for (size_t i = start; i < end;) {
+            if (html[i] == '<') {
+                size_t gt = html.find('>', i);
+                if (gt == std::string::npos || gt >= end) break;
+                i = gt + 1;
+                continue;
+            }
+            if (html[i] == '&') {
+                size_t semi = html.find(';', i);
+                if (semi != std::string::npos && semi - i <= 10) {
+                    std::string ent = low.substr(i + 1, semi - i - 1);
+                    if (ent == "amp") text += '&';
+                    else if (ent == "lt") text += '<';
+                    else if (ent == "gt") text += '>';
+                    else if (ent == "quot") text += '"';
+                    else if (ent == "nbsp") text += ' ';
+                    else if (ent == "#39" || ent == "apos") text += '\'';
+                    else text += html.substr(i, semi - i + 1);
+                    i = semi + 1;
+                    continue;
+                }
+            }
+            text += html[i++];
+        }
+        return text;
+    };
+    std::string title = extract("h1");
+    if (title.empty()) title = extract("title");
+    std::wstring wide_title = wide(title);
+    std::wstring clean;
+    bool last_space = true;
+    for (wchar_t ch : wide_title) {
+        if (ch == L' ' || ch == L'\t' || ch == L'\r' || ch == L'\n') {
+            if (!last_space) clean += L' ';
+            last_space = true;
+        } else {
+            clean += ch;
+            last_space = false;
+        }
+    }
+    while (!clean.empty() && clean.back() == L' ') clean.pop_back();
+    if (clean.size() > 180) clean.resize(180);
+    return clean;
+}
+
 // `trusted_manual` is provenance, not a guess: the only current caller is the
 // Add URL dialog, whose URL and source fields are directly user-entered, so it
 // passes true. Any capture-derived caller must leave it false and is then
@@ -8916,6 +9050,21 @@ LinkPreview inspect_link(const std::wstring& url,
     names.content_type = utf8(info.mime);
     names.first_bytes.assign(sample, sample + sample_size);
     std::wstring resolved = wide(link_parity::resolve_download_filename(names));
+    // When the user supplied the source page and the server's own names are
+    // opaque storage tokens, its title is the human name (the resolver
+    // already lets a human server name win, so this fetch is only needed
+    // when the preliminary resolution is opaque or empty).
+    if ((resolved.empty() || link_parity::opaque_stem(utf8(resolved))) &&
+        !source.empty() && source != url && valid_url(source)) {
+        std::string page_html;
+        std::wstring source_title;
+        if (http_fetch_text(source, L"", L"", page_html, nullptr, nullptr,
+                            nullptr, 512 * 1024, false, nullptr,
+                            !settings.proxy_url.empty(), nullptr, nullptr))
+            source_title = page_title_from_html(page_html);
+        if (!source_title.empty())
+            resolved = wide(link_parity::resolve_download_filename(names, utf8(source_title)));
+    }
     if (!resolved.empty()) info.filename = safe_download_name(resolved);
     return info;
 }
@@ -8997,8 +9146,29 @@ bool probe_preparation_metadata(App* app, const Row& row,
     names.original_url = utf8(original);
     names.content_type = utf8(get("content-type"));
     names.first_bytes.assign(hop.body.begin(), hop.body.end());
-    out.filename = safe_download_name(
-        wide(link_parity::resolve_download_filename(names)));
+    std::string preliminary = link_parity::resolve_download_filename(names);
+    out.filename = safe_download_name(wide(preliminary));
+    // Human title for opaque-token servers: the captured description
+    // (tab title) wins, else the source page's own heading. Fetched only
+    // when the server's own names did not already yield a human name.
+    if (preliminary.empty() || link_parity::opaque_stem(preliminary)) {
+        std::wstring title = row.description;
+        if (title.empty()) {
+            std::wstring source_page = row.source_url;
+            if (source_page.empty() || !valid_url(source_page))
+                source_page = header_value(row.headers, L"Referer");
+            if (!source_page.empty() && valid_url(source_page) &&
+                source_page != original && !stop) {
+                std::string page_html;
+                if (fetch_text_app(app, row, source_page, page_html, stop,
+                                   512 * 1024))
+                    title = page_title_from_html(page_html);
+            }
+        }
+        if (!title.empty())
+            out.filename = safe_download_name(wide(
+                link_parity::resolve_download_filename(names, utf8(title))));
+    }
     out.last_modified = get("last-modified");
     out.ok = true;
     return true;
@@ -9283,6 +9453,9 @@ void submit_link(HWND hwnd, AddLinkState* state) {
             return;
         }
         row.headers = L"Referer: " + source + L"\r\n";
+        // Persisted as the refresh source (the Referer header above is the
+        // fallback for rows that only carry headers).
+        row.source_url = source;
     }
     // A completed preview already knows the exact total (Content-Range total
     // for a 206, full Content-Length for a 200). Persist it with the job; an
@@ -9841,8 +10014,13 @@ bool http_fetch_text(const std::wstring& url, const std::wstring& referer,
                     utf8(current), utf8(target), target_addresses, hop);
                 if (!verdict.allowed) return false;
             }
-            if (!capture_parity::same_origin(utf8(current), utf8(target)))
-                current_referer.clear();  // never leak the page URL cross-origin
+            if (!capture_parity::same_origin(utf8(current), utf8(target))) {
+                // Never leak the page URL cross-origin, but keep the origin
+                // (what a browser sends cross-origin): hotlink-protected
+                // CDNs reject a request with no Referer at all.
+                current_referer = wide(capture_parity::cross_origin_detail::
+                    origin_only(utf8(current_referer)));
+            }
             current = target;
             hop_addresses = std::move(target_addresses);  // pin next hop to this answer
             continue;
@@ -9869,10 +10047,14 @@ bool http_fetch_text(const std::wstring& url, const std::wstring& referer,
 
 long long probe_size(const std::wstring& url, const std::wstring& referer,
                      bool proxy_configured = false) {
-    (void)referer; // anonymous probes never forward a captured page URL
+    // The extension's probeSizes action supplies the page it was discovered
+    // on; that Referer is what the browser itself sent for the media
+    // request, so the probe must carry it (reduced to its origin on any
+    // cross-origin redirect hop by http_fetch_text). Without it a
+    // hotlink-protected origin answers 403 and no size is ever reported.
     std::string body, range_header, length_header;
     DWORD status = 0;
-    if (!http_fetch_text(url, L"", L"bytes=0-0", body, &status, &range_header,
+    if (!http_fetch_text(url, referer, L"bytes=0-0", body, &status, &range_header,
                          nullptr, 4096, true, &length_header,
                          proxy_configured)) return 0;
     return capture_parity::probe_response_size(status, range_header, length_header);

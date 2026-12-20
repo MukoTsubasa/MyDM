@@ -227,6 +227,41 @@ Connect/resume brief (partial):
   progress UI than fit this pass; the pure decisions above are the seam they
   will use.
 
+## 20 December 2026 — signed-CDN capture and refresh
+
+- Redirect-target reprobes (segmented and single-stream) and the restart
+  guard now replay the capture's filtered headers. A headerless reprobe to a
+  hotlink-protected target was rejected and surfaced as a fatal
+  `HTTP 302 (reprobe_failed)`; the probe's cross-origin hop applies the same
+  filter as the transfer (origin Referer, browser-neutral fields, no
+  credentials).
+- The cross-origin probe hop and the anonymous probe path reduce a Referer
+  to its origin instead of dropping it entirely; `probeSizes` now forwards
+  the page Referer it is given.
+- `filename_from_url` no longer erases the last path segment of a URL that
+  ends in a slash (`.../<name>.mp4/?token=...`), so preparation recognises
+  its own placeholder.
+- Shared name resolver: opaque storage-token stems (long hex/token names and
+  generic script endpoints) lose to a real page title; `|` in a title
+  becomes `-`. The title comes from the capture description, or from the
+  source page's `<h1>`/`<title>` for Add URL and preparation when the
+  server's own names are opaque. A human server name still wins.
+- Expired-link refresh probes the ranked page candidates instead of
+  requiring fingerprint equality first (a durable link and its signed CDN
+  target share no token identity), scores them by fingerprint match,
+  known-size match and quality, and probes with the source page as Referer.
+- Extension: `showFileInfo` and manual enqueue attach the browser's real
+  observed evidence when the watcher has it (durable URL kept as the job
+  URL, signed target as the hint, origin-leg headers/cookies, response
+  headers, exact size). The floating button/list is limited to the file of
+  the video actually playing. `|` in a title becomes `-`.
+- Verified: a loopback two-origin fixture (durable link requiring a
+  Referer, signed CDN redirect also requiring one, opaque names, expiry)
+  covers the File Info probe, the durable 6 MiB download with the title
+  name, the 8-thread segmented path and expired-link refresh by size
+  (`tests/test_native_signed_cdn_refresh.py`); a real-site 6 MiB live check
+  of the durable and expired-refresh paths matched the reference bytes.
+
 ## 20 December 2026 — connect/Send-GET loop (A3/B/C wiring)
 
 - A3: origin-leg headers/cookies are stored per job (`capture_origin_headers_*`,

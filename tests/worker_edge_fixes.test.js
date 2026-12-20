@@ -1100,6 +1100,51 @@ test('bulk observed DTO forwards response headers (Content-Disposition)', async 
     'attachment; filename="Claudy ASMR - Massage.mp4"');
 });
 
+test('showFileInfo attaches observed evidence and keeps the durable URL', async () => {
+  const env = makeEnv();
+  await env.tick();
+  const durable = 'https://site.test/get_file/0/tokenhash.mp4/?v-acctoken=abc';
+  const signed = 'https://cdn.site.test/remote_control.php?file=otherhash.mp4&acctoken=xyz';
+  // Browser chain: durable origin leg (302), then the signed CDN leg (206
+  // with an exact Content-Range total and an opaque disposition name).
+  env.web.onSendHeaders.fire({ requestId: 'fi-1', url: durable, method: 'GET',
+    type: 'media', tabId: 7, frameId: 0,
+    requestHeaders: [{ name: 'Referer', value: 'https://site.test/watch/1' },
+                     { name: 'Cookie', value: 'session=abc' }] });
+  env.web.onHeadersReceived.fire({ requestId: 'fi-1', url: durable, method: 'GET',
+    type: 'media', tabId: 7, frameId: 0, statusCode: 302,
+    responseHeaders: [{ name: 'Location', value: signed }] });
+  env.web.onSendHeaders.fire({ requestId: 'fi-1', url: signed, method: 'GET',
+    type: 'media', tabId: 7, frameId: 0,
+    requestHeaders: [{ name: 'Cookie', value: 'cdn=1' }] });
+  env.web.onHeadersReceived.fire({ requestId: 'fi-1', url: signed, method: 'GET',
+    type: 'media', tabId: 7, frameId: 0, statusCode: 206,
+    responseHeaders: [{ name: 'Content-Type', value: 'video/mp4' },
+                      { name: 'Content-Range', value: 'bytes 0-1023/6291456' },
+                      { name: 'Content-Disposition',
+                        value: 'inline; filename="1562c64d7683cde45e184d37701758a3c0119.mp4"' }] });
+  const resp = await env.fireMessage({
+    type: 'showFileInfo', url: durable, title: 'Some Title | Extra',
+    mime: 'video/mp4', pageUrl: 'https://site.test/watch/1'
+  }, { tab: { id: 7, title: 'Some Title | Extra' } });
+  assert.equal(resp.ok, true);
+  const fi = env.state.nativeRequests.filter((m) => m.action === 'fileInfo')[0];
+  assert.ok(fi);
+  // Durable URL stays the job URL; the signed target is only a hint.
+  assert.equal(fi.url, durable);
+  assert.equal(fi.finalUrl, signed);
+  // Origin-leg evidence (first leg) is forwarded, not the CDN leg's.
+  assert.equal(fi.originRequestHeaders.Referer, 'https://site.test/watch/1');
+  assert.equal(fi.originCookies, 'session=abc');
+  assert.equal(fi.responseHeaders['Content-Disposition'],
+    'inline; filename="1562c64d7683cde45e184d37701758a3c0119.mp4"');
+  // Exact size from the 206 Content-Range total.
+  assert.equal(fi.fileSize, 6291456);
+  assert.equal(fi.sizeKind, 'EXACT');
+  // Title separator '|' becomes '-'.
+  assert.equal(fi.filename, 'Some Title - Extra.mp4');
+});
+
 test('content candidates merge by originUrl into one video entry', () => {
   const start = CONTENT.indexOf('  // A candidate is keyed by its durable URL');
   const end = CONTENT.indexOf('  /* IDM-style floating button', start);

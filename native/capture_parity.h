@@ -56,8 +56,11 @@ inline std::string filename(const std::string& raw) {
     for (unsigned char c : raw) {
         // Python clean_filename replaces these; '/' is additionally forbidden
         // here so an untrusted suggested name cannot select a filesystem path.
-        if (c < 32 || c == 127 || c == '<' || c == '>' || c == ':' ||
-            c == '"' || c == '\\' || c == '|' || c == '?' || c == '*' || c == '/')
+        // '|' is the usual page-title separator ("Title | Site"), so it maps
+        // to '-' rather than '_' to keep the title's own punctuation.
+        if (c == '|') out.push_back('-');
+        else if (c < 32 || c == 127 || c == '<' || c == '>' || c == ':' ||
+            c == '"' || c == '\\' || c == '?' || c == '*' || c == '/')
             out.push_back('_');
         else out.push_back(char(c));
     }

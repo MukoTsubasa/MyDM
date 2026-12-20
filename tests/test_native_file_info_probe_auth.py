@@ -130,11 +130,17 @@ class FileInfoProbeSourceTests(unittest.TestCase):
                 self.assertNotIn(forbidden, body, name)
 
     def test_refresh_candidate_drops_old_credentials_cross_origin(self):
+        # Candidate probes are built fresh: only the source Referer (and
+        # the User-Agent) carry over, and the old Cookie is added back
+        # only while the candidate stays on the job URL's origin. Nothing
+        # from the old capture is inherited cross-origin.
         self.assertIn(
-            "if (!capture_parity::same_origin(utf8(row.url), utf8(candidate)))",
+            'probe_row.headers = L"Referer: " + source', self.refresh)
+        self.assertIn(
+            "if (capture_parity::same_origin(utf8(row.url), utf8(candidate)))",
             self.refresh)
-        self.assertIn("probe_row.headers.clear();", self.refresh)
         self.assertIn("probe_segment_source(app, probe_row", self.refresh)
+        self.assertNotIn("probe_row.headers = row.headers", self.refresh)
 
     def test_hop_by_hop_headers_are_dropped(self):
         header = (ROOT / "native" / "download_redirect.h").read_text(
