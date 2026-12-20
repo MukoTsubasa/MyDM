@@ -304,15 +304,23 @@ inline HMENU menu_id(int id) {
 inline void centered_position(HWND parent, int width, int height,
                               int& x, int& y) {
     RECT area{};
-    if (parent && GetWindowRect(parent, &area)) {
+    // A minimized window reports an off-screen rect (~-32000); centering on it
+    // would place the dialog invisibly. Use the monitor work area instead.
+    if (parent && !IsIconic(parent) && GetWindowRect(parent, &area) &&
+        area.left > -10000 && area.top > -10000) {
         x = area.left + ((area.right - area.left) - width) / 2;
         y = area.top + ((area.bottom - area.top) - height) / 3;
         return;
     }
-    int screen_w = GetSystemMetrics(SM_CXSCREEN);
-    int screen_h = GetSystemMetrics(SM_CYSCREEN);
-    x = (screen_w - width) / 2;
-    y = (screen_h - height) / 3;
+    RECT work{0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)};
+    MONITORINFO monitor{};
+    monitor.cbSize = sizeof(monitor);
+    HMONITOR nearest = parent
+        ? MonitorFromWindow(parent, MONITOR_DEFAULTTONEAREST)
+        : MonitorFromPoint(POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY);
+    if (nearest && GetMonitorInfoW(nearest, &monitor)) work = monitor.rcWork;
+    x = work.left + ((work.right - work.left) - width) / 2;
+    y = work.top + ((work.bottom - work.top) - height) / 3;
 }
 
 // Bring an owned top-level window to the foreground. SetForegroundWindow
@@ -353,8 +361,10 @@ inline void activate_owned_window(HWND window) {
 // parent, show the dialog, pump until WM_QUIT (posted by the dialog's
 // WM_DESTROY handler, so the outer app loop never sees it), then restore
 // the parent and foreground/focus.
-inline void run_modal(HWND parent, HWND dialog) {
-    if (parent && IsWindow(parent)) EnableWindow(parent, FALSE);
+// own_parent=false keeps the main window enabled and never brings it forward
+// (used by the File Info window, which is independent of the main GUI).
+inline void run_modal(HWND parent, HWND dialog, bool own_parent = true) {
+    if (own_parent && parent && IsWindow(parent)) EnableWindow(parent, FALSE);
     activate_owned_window(dialog);
     MSG message{};
     while (GetMessageW(&message, nullptr, 0, 0) > 0) {
@@ -363,7 +373,7 @@ inline void run_modal(HWND parent, HWND dialog) {
             DispatchMessageW(&message);
         }
     }
-    if (parent && IsWindow(parent)) {
+    if (own_parent && parent && IsWindow(parent)) {
         EnableWindow(parent, TRUE);
         SetForegroundWindow(parent);
         SetFocus(parent);
@@ -870,7 +880,8 @@ inline FileInfoDialogResult show_file_info_dialog(
     dialog_layout::fit(dialog, parent, 680, client_height);
     native_theme_controls::apply(dialog,
         parent ? native_theme_controls::current_dark(parent) : true);
-    detail::run_modal(parent, dialog);
+    // File Info is its own window: do not disable or re-foreground the main GUI.
+    detail::run_modal(parent, dialog, false);
     return state.result;
 }
 

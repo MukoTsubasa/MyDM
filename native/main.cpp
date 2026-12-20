@@ -4517,8 +4517,9 @@ bool draw_toolbar_button(App* app, const DRAWITEMSTRUCT* item) {
         stop_accent = row && (row->status == L"downloading" ||
                               row->status == L"queued");
     }
+    // The accent is color-only: no hover/pressed fill unless the pointer is
+    // actually over the tile.
     COLORREF background = enabled && pressed ? colors.hover :
-                          stop_accent ? colors.hover :
                           enabled && hovered ? colors.toolbar : colors.header;
     HBRUSH brush = CreateSolidBrush(background);
     FillRect(item->hDC, &item->rcItem, brush);
@@ -4710,6 +4711,14 @@ LRESULT CALLBACK done_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
                 px(218), px(134), px(110), px(26),
                 hwnd, reinterpret_cast<HMENU>(ID_DONE_DONTSHOW),
                 nullptr, nullptr);
+            SendMessageW(control, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
+        }
+        {
+            // Header close button (the popup has no caption bar of its own).
+            HWND control = CreateWindowW(L"BUTTON", L"\u2715",
+                WS_CHILD | WS_VISIBLE | WS_TABSTOP,
+                px(312), px(6), px(18), px(18),
+                hwnd, reinterpret_cast<HMENU>(ID_DONE_CLOSE), nullptr, nullptr);
             SendMessageW(control, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
         }
         // No auto-close timer: the completion popup stays until the user acts

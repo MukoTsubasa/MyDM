@@ -2043,8 +2043,9 @@ inline bool ensure_segment_bar_class() {
     return registered;
 }
 
+// WS_MINIMIZEBOX gives the progress window a minimize button beside close.
 constexpr DWORD kProgressStyle = WS_POPUPWINDOW | WS_DLGFRAME | WS_CLIPSIBLINGS |
-                                 WS_SYSMENU | WS_THICKFRAME;
+                                 WS_SYSMENU | WS_MINIMIZEBOX | WS_THICKFRAME;
 
 // The presenter sizes describe the client. Allow the connections list to
 // shrink on smaller monitors, keeping its header and first rows accessible.
