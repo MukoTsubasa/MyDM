@@ -2998,10 +2998,11 @@ inline bool show_progress_dialog(HWND parent, ProgressWindow& window,
     int x = 0, y = 0;
     detail::centered_position(parent, size.cx, size.cy, x, y);
     // WS_EX_APPWINDOW gives the modeless progress window its own taskbar
-    // button instead of drawing it permanently over the main GUI.
+    // button. No owner: an owned window is always kept above its owner, which
+    // is exactly what made it sit over the main GUI even when maximized.
     HWND dialog = CreateWindowExW(
         WS_EX_APPWINDOW, L"MyDMNativeProgressDialog", L"Download status",
-        detail::kProgressStyle, x, y, size.cx, size.cy, parent, nullptr,
+        detail::kProgressStyle, x, y, size.cx, size.cy, nullptr, nullptr,
         GetModuleHandleW(nullptr), &window);
     if (!dialog) return false;
     window.hwnd = dialog;

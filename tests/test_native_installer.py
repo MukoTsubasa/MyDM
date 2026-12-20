@@ -127,6 +127,7 @@ class NativeInstallerTests(unittest.TestCase):
         self.assertEqual(self.value(RUN, NAME), f'"{self.dest / "MyDM.exe"}"')
         self.assertTrue(self.desktop.is_file())
         self.assertEqual(len(list(self.menu.glob("*.lnk"))), 2)
+        self.assertTrue((self.menu / "Uninstall MyDM.lnk").is_file())
         data = json.loads(self.manifest.read_text(encoding="utf-8"))
         self.assertEqual(data["path"], str(self.dest / "MyDMHost.exe"))
         chrome = json.loads((self.dest / "extension/manifest.json").read_bytes())
