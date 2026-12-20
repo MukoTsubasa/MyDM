@@ -66,21 +66,24 @@ class NativeResumeCheckpointTests(unittest.TestCase):
         return subprocess.run([EXE, *map(str, args), self.db], env=self.env,
                               timeout=25).returncode
 
-    def test_interrupted_response_checkpoints_identity_before_restart(self):
+    def test_interrupted_response_retries_from_checkpoint_in_process(self):
+        # 7661853's connect loop resumes a truncated response in the same
+        # process. The retry must reuse the flushed prefix AND its validator:
+        # a full GET would also complete, so the Range/If-Range request is the
+        # evidence that the checkpoint identity survived the interruption.
         target = self.root / "resume.bin"
-        self.assertEqual(self.invoke("--download", self.base + "/interrupt", target), 4)
-        self.assertFalse(target.exists())
-        prefix = target.with_suffix(".bin.part").read_bytes()
-        self.assertGreater(len(prefix), 0)
-        self.assertEqual(prefix, BODY[:len(prefix)])
-        with closing(sqlite3.connect(self.db)) as db:
-            job, done, total, validator = db.execute(
-                "SELECT id,done,size,validator FROM native_jobs").fetchone()
-        self.assertEqual((done, total, validator), (len(prefix), len(BODY), ETAG))
-        self.server.requests.clear()
-        self.assertEqual(self.invoke("--resume", job), 0)
-        self.assertEqual(self.server.requests, [(f"bytes={done}-", ETAG)])
+        self.assertEqual(self.invoke("--download", self.base + "/interrupt", target), 0)
         self.assertEqual(target.read_bytes(), BODY)
+        self.assertTrue(any(
+            header.startswith("bytes=") and header != "bytes=0-0" and
+            if_range == ETAG
+            for header, if_range in self.server.requests),
+            self.server.requests)
+        with closing(sqlite3.connect(self.db)) as db:
+            status, done, total, validator = db.execute(
+                "SELECT status,done,size,validator FROM native_jobs").fetchone()
+        self.assertEqual((status, done, total, validator),
+                         ("completed", len(BODY), len(BODY), ETAG))
 
     def test_segment_reset_failure_keeps_old_file_and_cursors(self):
         target = self.root / "truncated.bin"
