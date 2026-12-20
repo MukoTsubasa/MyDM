@@ -317,3 +317,44 @@ Connect/resume brief (partial):
   transfer/fetch (22/22). `test_native_resume_checkpoint` still has the same two
   failures it has at HEAD (interrupted-response exit code and /refuse request
   count); they are pre-existing and unrelated to this change.
+
+## 20 December 2026 — transfer follow-up: drain, group commit, pressure, resume proof
+
+- Part 0: the user's configured thread count now wins. There is no fixed
+  captured-jobs cap; `connection_ceiling(configured, adaptive)` only applies a
+  session step-down. Splits are rate limited to 1 s and an idle helper may take
+  any tail >= 256 KiB; the 1.5 s worth-of-work rule applies only when helpers
+  are busy.
+- Part 1: writes drain when the buffer is full OR after `kWriteDrainMs = 250`;
+  a per-attempt guard drains on every exit path, and pause/finish force a
+  checkpoint. `received_counter` (buffered included) drives UI/speed,
+  split-rate and reconnect decisions; `progress_counter` (committed) drives
+  persisted cursors. Trace gained `buffered_peak` and `max_commit_gap_ms`.
+- Part 2: each slot publishes `committed`; one flusher per
+  `kGroupFlushIntervalMs` (now 1 s) snapshots all slots, flushes once, then
+  persists every snapshot in one `Store::checkpoint_many` transaction guarded
+  by the plan epoch. Forced saves remain per worker. Cross-handle durability
+  relies on the documented FlushFileBuffers behaviour (all buffered data for
+  the file).
+- Part 3: `HostPressure` policy in `download_tuning.h`: pressure only with
+  >= 2 active connections, expiry/hotlink 403 excluded, transport needs 3
+  events/60 s, one step per 30 s cooldown, floor 2 (1 for explicit 429 or
+  repeated 503/509), recovery one level after 60 s quiet. Session-only.
+- Part 4: the two resume-checkpoint failures were a real regression from
+  `7661853` (connect loop retried expiry failures without refreshing). The loop
+  now leaves expiry to the single post-loop refresh. The interrupted-response
+  test was updated to assert in-process Range/If-Range resume to completion,
+  with the crash test below covering cross-process resume.
+- Part 5: new `tests/test_native_transfer_resilience.py` hard-kills and resumes
+  6 runs (threads 1/4/8, seeds 100/101/400/401/800/801, kill at 1-2 MiB of a
+  4 MiB body) with final SHA-256 equality, plus a 64 KiB/s slow-link test that
+  asserts committed progress gaps <= 1.5 s, `buffered_peak < 512 KiB`, no
+  forbidden text in the trace and a negative-control rationale (without the
+  drain a 1 MiB buffer at 16 KiB/s would stall ~64 s).
+- A/B against 41874fe on the same throttled loopback fixture (8 threads,
+  per-connection 256 KiB/s): 2.123 s vs 2.156 s (+1.6%); fast local: 0.244 s vs
+  0.248 s (+1.6%). Both within 5%; server peak was 8 connections on the
+  throttled run and the trace reported workers=8, split=0.
+- Remaining: the live 429 fixture where a running job converges to the new
+  ceiling is not added; the pressure policy is covered by pure tests and the
+  ceiling currently reshapes the next attempt/job rather than the running pool.
