@@ -68,8 +68,11 @@
 #include "toolbar_geometry.h"
 #include "dialog_layout.h"
 #include "popup_geometry.h"
+#include "download_tuning.h"
+#include "download_trace.h"
 #include <functional>
 #include <set>
+#include <array>
 
 // The SQLite API is loaded from Windows, not from the Python distribution.
 struct sqlite3;
@@ -3353,6 +3356,240 @@ struct DraggedFile {
     HANDLE handle = INVALID_HANDLE_VALUE;
 };
 
+// --- Phase 0 download diagnostic trace --------------------------------------
+// Opt-in (MYDM_DOWNLOAD_TRACE=1) and bounded. Lines carry only numeric job
+// state, status classes and phase names: never a URL, path, header or token.
+namespace trace_io {
+constexpr unsigned long long kMaxTraceBytes = 4ull * 1024 * 1024;
+std::mutex mutex;
+HANDLE file = INVALID_HANDLE_VALUE;
+std::wstring open_path;
+std::atomic<long long> ui_posts{0};
+
+bool enabled() {
+    static const bool on = [] {
+        const std::wstring value = env(L"MYDM_DOWNLOAD_TRACE");
+        return !value.empty() && value != L"0";
+    }();
+    return on;
+}
+
+std::wstring directory() {
+    std::wstring dir = env(L"MYDM_DOWNLOAD_TRACE_DIR");
+    if (dir.empty()) dir = env(L"LOCALAPPDATA") + L"\\MyDM";
+    return dir;
+}
+
+void append(const std::string& line) {
+    if (!enabled()) return;
+    std::lock_guard<std::mutex> lock(mutex);
+    if (file == INVALID_HANDLE_VALUE) {
+        open_path = directory() + L"\\download-trace.log";
+        CreateDirectoryW(directory().c_str(), nullptr);
+        file = CreateFileW(open_path.c_str(), FILE_APPEND_DATA,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                           OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (file == INVALID_HANDLE_VALUE) return;
+    }
+    LARGE_INTEGER size{};
+    if (GetFileSizeEx(file, &size) &&
+        static_cast<unsigned long long>(size.QuadPart) + line.size() >
+            kMaxTraceBytes) {
+        CloseHandle(file);
+        file = INVALID_HANDLE_VALUE;
+        MoveFileExW(open_path.c_str(), (open_path + L".1").c_str(),
+                    MOVEFILE_REPLACE_EXISTING);
+        file = CreateFileW(open_path.c_str(), FILE_APPEND_DATA,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                           OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (file == INVALID_HANDLE_VALUE) return;
+    }
+    DWORD written = 0;
+    WriteFile(file, line.data(), DWORD(line.size()), &written, nullptr);
+}
+} // namespace trace_io
+
+struct JobTrace {
+    static constexpr int kMaxWorkers = 32;
+    long long job = 0;
+    ULONGLONG started = 0;
+    std::function<long long()> read_bytes;
+    std::atomic<long long> live_bytes{-1};
+    std::atomic<int> worker_count{0};
+    std::array<std::atomic<long long>, kMaxWorkers> worker_bytes{};
+    std::atomic<long long> mutex_wait_ms{0};
+    std::atomic<long long> flush_ms{0}, flush_count{0};
+    std::atomic<long long> checkpoint_ms{0}, checkpoint_count{0};
+    std::atomic<long long> connects{0}, splits{0};
+    std::array<std::atomic<long long>, 7> statuses{};
+    std::atomic<int> phase{0}, attempt{0};
+    std::mutex durations_mutex;
+    std::vector<unsigned long long> flush_durations, checkpoint_durations;
+
+    std::mutex wait_mutex;
+    std::condition_variable wait_cv;
+    bool running = true;
+    std::thread sampler;
+    std::vector<download_trace::Sample> samples;
+
+    JobTrace(long long id, std::function<long long()> bytes)
+        : job(id), started(GetTickCount64()), read_bytes(std::move(bytes)) {
+        for (auto& value : worker_bytes) value.store(0);
+        for (auto& value : statuses) value.store(0);
+        sampler = std::thread([this] { sample_loop(); });
+    }
+    ~JobTrace() { finish(); }
+    JobTrace(const JobTrace&) = delete;
+    JobTrace& operator=(const JobTrace&) = delete;
+
+    long long bytes_now() {
+        const long long live = live_bytes.load();
+        if (live >= 0) return live;
+        return read_bytes ? read_bytes() : 0;
+    }
+    void begin_live(long long done) { live_bytes.store(done); }
+    void add_live(long long count) {
+        if (live_bytes.load() >= 0) live_bytes.fetch_add(count);
+    }
+    void reset_live() { live_bytes.store(0); }
+    void record_flush(unsigned long long duration) {
+        flush_ms.fetch_add(static_cast<long long>(duration));
+        flush_count.fetch_add(1);
+        std::lock_guard<std::mutex> lock(durations_mutex);
+        if (flush_durations.size() < 65536) flush_durations.push_back(duration);
+    }
+    void record_checkpoint(unsigned long long duration) {
+        checkpoint_ms.fetch_add(static_cast<long long>(duration));
+        checkpoint_count.fetch_add(1);
+        std::lock_guard<std::mutex> lock(durations_mutex);
+        if (checkpoint_durations.size() < 65536)
+            checkpoint_durations.push_back(duration);
+    }
+    void record_status(int http_status, unsigned long win32_error) {
+        const auto cls = download_trace::classify_status(http_status, win32_error);
+        statuses[static_cast<int>(cls)].fetch_add(1);
+    }
+    void set_phase(int kind, int number) { phase.store(kind); attempt.store(number); }
+
+    std::string delta_line(ULONGLONG now, std::array<long long, kMaxWorkers>& last,
+                           long long& last_mutex, long long& last_flush,
+                           long long& last_flush_n, long long& last_ckpt,
+                           long long& last_ckpt_n, long long& last_ui) {
+        const long long bytes = bytes_now();
+        const int workers = worker_count.load();
+        std::string line = "sample job=" + std::to_string(job) +
+            " t=" + std::to_string(now - started) +
+            " bytes=" + std::to_string(bytes) + " dw=";
+        for (int i = 0; i < workers && i < kMaxWorkers; ++i) {
+            const long long value = worker_bytes[i].load();
+            if (i) line += ",";
+            line += std::to_string(value - last[i]);
+            last[i] = value;
+        }
+        line += " workers=" + std::to_string(workers);
+        const long long mutex = mutex_wait_ms.load();
+        const long long flush = flush_ms.load(), flush_n = flush_count.load();
+        const long long ckpt = checkpoint_ms.load(), ckpt_n = checkpoint_count.load();
+        const long long ui = trace_io::ui_posts.load();
+        line += " mutex_ms=" + std::to_string(mutex - last_mutex);
+        line += " flush_ms=" + std::to_string(flush - last_flush) +
+                " flush_n=" + std::to_string(flush_n - last_flush_n);
+        line += " ckpt_ms=" + std::to_string(ckpt - last_ckpt) +
+                " ckpt_n=" + std::to_string(ckpt_n - last_ckpt_n);
+        line += " conn=" + std::to_string(connects.load());
+        line += " split=" + std::to_string(splits.load());
+        line += " phase=" + std::to_string(phase.load()) +
+                " attempt=" + std::to_string(attempt.load());
+        for (int i = 0; i < 7; ++i)
+            if (statuses[i].load())
+                line += std::string(" s_") +
+                    download_trace::status_class_name(
+                        static_cast<download_trace::StatusClass>(i)) +
+                    "=" + std::to_string(statuses[i].load());
+        line += " ui=" + std::to_string(ui - last_ui) + "\n";
+        last_mutex = mutex;
+        last_flush = flush;
+        last_flush_n = flush_n;
+        last_ckpt = ckpt;
+        last_ckpt_n = ckpt_n;
+        last_ui = ui;
+        return line;
+    }
+
+    void sample_loop() {
+        std::array<long long, kMaxWorkers> last{};
+        for (int i = 0; i < kMaxWorkers; ++i)
+            last[i] = worker_bytes[i].load();
+        long long last_mutex = mutex_wait_ms.load();
+        long long last_flush = flush_ms.load(), last_flush_n = flush_count.load();
+        long long last_ckpt = checkpoint_ms.load();
+        long long last_ckpt_n = checkpoint_count.load();
+        long long last_ui = trace_io::ui_posts.load();
+        std::unique_lock<std::mutex> lock(wait_mutex);
+        while (running) {
+            if (wait_cv.wait_for(lock, std::chrono::milliseconds(250),
+                                 [this] { return !running; }))
+                break;
+            lock.unlock();
+            const ULONGLONG now = GetTickCount64();
+            const long long bytes = bytes_now();
+            samples.push_back({now - started, static_cast<unsigned long long>(std::max(0LL, bytes))});
+            trace_io::append(delta_line(now, last, last_mutex, last_flush,
+                                        last_flush_n, last_ckpt, last_ckpt_n,
+                                        last_ui));
+            lock.lock();
+        }
+    }
+
+    void finish() {
+        {
+            std::lock_guard<std::mutex> lock(wait_mutex);
+            if (!running) return;
+            running = false;
+        }
+        wait_cv.notify_all();
+        if (sampler.joinable()) sampler.join();
+        const ULONGLONG elapsed = GetTickCount64() - started;
+        const long long bytes = std::max(0LL, bytes_now());
+        const auto stalls = download_trace::stall_stats(samples, 500);
+        std::vector<unsigned long long> flushes, ckpts;
+        {
+            std::lock_guard<std::mutex> lock(durations_mutex);
+            flushes = flush_durations;
+            ckpts = checkpoint_durations;
+        }
+        std::string line = "summary job=" + std::to_string(job) +
+            " ms=" + std::to_string(elapsed) +
+            " bytes=" + std::to_string(bytes) +
+            " bps=" + std::to_string(static_cast<long long>(
+                download_trace::average_speed(static_cast<unsigned long long>(bytes),
+                                             elapsed))) +
+            " stalls=" + std::to_string(stalls.stalls) +
+            " stalled_ms=" + std::to_string(stalls.stalled_ms) +
+            " conn=" + std::to_string(connects.load()) +
+            " split=" + std::to_string(splits.load()) +
+            " flush_p50=" + std::to_string(download_trace::percentile(flushes, 50)) +
+            " flush_p95=" + std::to_string(download_trace::percentile(flushes, 95)) +
+            " flush_max=" + std::to_string(download_trace::percentile(flushes, 100)) +
+            " ckpt_p95=" + std::to_string(download_trace::percentile(ckpts, 95));
+        for (int i = 0; i < 7; ++i) {
+            const auto cls = static_cast<download_trace::StatusClass>(i);
+            if (cls != download_trace::StatusClass::s4xx &&
+                cls != download_trace::StatusClass::s5xx &&
+                cls != download_trace::StatusClass::network)
+                continue;
+            if (statuses[i].load())
+                line += std::string(" failed_") +
+                    download_trace::status_class_name(cls) +
+                    "=" + std::to_string(statuses[i].load());
+        }
+        line += "\n";
+        trace_io::append(line);
+    }
+};
+
+std::wstring url_host(const std::wstring& url);
+
 struct App {
     HWND window = nullptr, list = nullptr, input = nullptr, add = nullptr,
           resume = nullptr, pause = nullptr, tree = nullptr, details = nullptr,
@@ -3435,7 +3672,7 @@ struct App {
             it->second.baseline == next.baseline)
             return;
         if (kind == 0) connect_phases.erase(id); else connect_phases[id] = next;
-        if (window) PostMessageW(window, WM_UPDATED, 0, 0);
+        post_updated();
     }
     ConnectPhase connect_phase(long long id) {
         std::lock_guard<std::mutex> lock(connect_phase_mutex);
@@ -3469,6 +3706,74 @@ struct App {
     bool error_rows_seeded = false;
     bool ui_test_mode = false;
     RateLimiter limiter;
+    // Phase 0 trace registry: one JobTrace per running job, only when the
+    // MYDM_DOWNLOAD_TRACE switch is on. Workers look it up by job id.
+    std::mutex trace_mutex;
+    std::unordered_map<long long, std::shared_ptr<JobTrace>> traces;
+    std::shared_ptr<JobTrace> start_trace(long long id) {
+        if (!trace_io::enabled()) return {};
+        auto trace = std::make_shared<JobTrace>(id, [this, id] {
+            Store db(native_path);
+            Row row = db.find(id);
+            return row.id == id ? row.done : 0;
+        });
+        std::lock_guard<std::mutex> lock(trace_mutex);
+        traces[id] = trace;
+        return trace;
+    }
+    void stop_trace(long long id) {
+        std::shared_ptr<JobTrace> trace;
+        {
+            std::lock_guard<std::mutex> lock(trace_mutex);
+            auto it = traces.find(id);
+            if (it == traces.end()) return;
+            trace = std::move(it->second);
+            traces.erase(it);
+        }
+        trace->finish();
+    }
+    JobTrace* trace_for(long long id) {
+        if (!trace_io::enabled()) return nullptr;
+        std::lock_guard<std::mutex> lock(trace_mutex);
+        auto it = traces.find(id);
+        return it == traces.end() ? nullptr : it->second.get();
+    }
+    // H5 session step-down: remembered per host only for this process.
+    std::mutex host_limit_mutex;
+    std::unordered_map<std::wstring, int> host_adaptive_limits;
+    int adaptive_host_limit(const std::wstring& host) {
+        std::lock_guard<std::mutex> lock(host_limit_mutex);
+        auto it = host_adaptive_limits.find(host);
+        return it == host_adaptive_limits.end() ? 0 : it->second;
+    }
+    void note_host_pressure(const std::wstring& url, int http_status,
+                            unsigned long win32_error) {
+        if (!download_tuning::connection_pressure_status(http_status) &&
+            win32_error == 0)
+            return;
+        const std::wstring host = url_host(url);
+        if (host.empty()) return;
+        std::lock_guard<std::mutex> lock(host_limit_mutex);
+        int& limit = host_adaptive_limits[host];
+        if (limit == 0) limit = download_tuning::kCapturedConnectionCeiling;
+        limit = download_tuning::step_down_ceiling(limit);
+    }
+    // H7: coalesce WM_UPDATED app-wide. Terminal transitions pass force=true
+    // so the final state is never dropped; the 10 s UI timer is the backstop.
+    std::atomic<ULONGLONG> last_updated_post{0};
+    void post_updated(bool force = false) {
+        if (!window) return;
+        const ULONGLONG now = GetTickCount64();
+        ULONGLONG seen = last_updated_post.load();
+        for (;;) {
+            if (!force && seen != 0 &&
+                now - seen < download_tuning::kUiUpdateCoalesceMs)
+                return;
+            if (last_updated_post.compare_exchange_weak(seen, now)) break;
+        }
+        trace_io::ui_posts.fetch_add(1);
+        PostMessageW(window, WM_UPDATED, 0, 0);
+    }
     std::vector<Store::QueueInfo> queues;
     std::shared_ptr<SyncCheckState> sync_state = std::make_shared<SyncCheckState>();
     std::unordered_set<long long> resume_override;
@@ -5588,13 +5893,20 @@ std::wstring url_host(const std::wstring& url) {
 }
 // Per-host segment-worker limit from native_settings.host_threads, a JSON
 // object of host pattern -> connections, mirroring core/policy.py.
-int host_thread_limit(Store& db, const std::wstring& url, int fallback = 4) {
+int host_thread_limit(Store& db, const std::wstring& url, int fallback = 4,
+                      App* app = nullptr) {
+    const std::wstring host = url_host(url);
+    auto effective = [&](int base) {
+        int limit = std::max(1, base);
+        const int adaptive = app ? app->adaptive_host_limit(host) : 0;
+        if (adaptive > 0) limit = std::min(limit, adaptive);
+        return limit;
+    };
     std::string text = utf8(db.setting("host_threads"));
-    if (text.empty()) return fallback;
+    if (text.empty()) return effective(fallback);
     Json rules;
     if (!JsonParser(text).parse(rules) || rules.type != Json::Type::object)
-        return fallback;
-    std::wstring host = url_host(url);
+        return effective(fallback);
     for (const auto& field : rules.fields) {
         std::wstring pattern = wide(field.first);
         for (wchar_t& ch : pattern) ch = towlower(ch);
@@ -5603,10 +5915,10 @@ int host_thread_limit(Store& db, const std::wstring& url, int fallback = 4) {
         if (field.second.type == Json::Type::number ||
             field.second.type == Json::Type::string)
             value = std::strtod(field.second.text.c_str(), nullptr);
-        if (value <= 0) return fallback;
-        return int(std::min(32.0, std::max(1.0, value)));
+        if (value <= 0) return effective(fallback);
+        return effective(int(std::min(32.0, std::max(1.0, value))));
     }
-    return fallback;
+    return effective(fallback);
 }
 
 // S7: rows are an exact contiguous partition of [0,total) with unique,
@@ -6055,7 +6367,6 @@ FailureInfo classify_transfer_failure(
 // acknowledges. The tail starts at that exact cursor, so every byte is written
 // by exactly one worker (no overlap, no hole). idx stays a stable identity
 // rather than an ordering key, so no row is ever renumbered.
-constexpr long long kMinSplitBytes = 256 * 1024;
 constexpr size_t kMaxSegments = 32;
 
 enum class Handoff { none, requested, acked, done, failed };
@@ -6081,6 +6392,12 @@ struct DynamicPlan {
     // an old-representation cursor or mark its prefix complete.
     unsigned long long epoch = 0;
     std::atomic<bool> abort{false};
+    // H1 group commit: one file flush per job per interval, serialized here.
+    std::mutex flush_mutex;
+    ULONGLONG last_flush = 0;
+    // H4 split gate, guarded by mutex: rate estimate since the last split.
+    ULONGLONG last_split_tick = 0;
+    long long last_split_bytes = 0;
 };
 
 SegmentResult transfer_segment(App* app, Row row, Segment part,
@@ -6100,13 +6417,43 @@ SegmentResult transfer_segment(App* app, Row row, Segment part,
     // after every reload. reset_ex bumps DynamicPlan::epoch so stale sinks,
     // acks and splits are refused even when they race the reset.
     unsigned long long part_epoch = 0;
+    JobTrace* trace = app->trace_for(row.id);
     // Committed-cursor save. The epoch check and the SQLite write share the
     // plan mutex, so a reset can never be overwritten by a stale checkpoint.
-    auto checkpoint = [&]() {
-        if (!FlushFileBuffers(file.h)) return false;
+    // Group commit (H1): a normal save flushes at most once per job interval;
+    // pause, handoff, finish and shutdown force one. The cursor is captured
+    // BEFORE the flush, and a skipped flush persists nothing, so SQLite can
+    // never record bytes that are not durable.
+    auto checkpoint = [&](bool force = false) {
+        const long long cursor = part.current;
+        bool flushed = false;
+        const ULONGLONG flush_start = trace ? GetTickCount64() : 0;
+        if (force) {
+            if (!FlushFileBuffers(file.h)) return false;
+            flushed = true;
+        } else {
+            std::unique_lock<std::mutex> flush_lock(plan->flush_mutex,
+                                                   std::try_to_lock);
+            if (flush_lock.owns_lock()) {
+                const ULONGLONG now = GetTickCount64();
+                if (now - plan->last_flush >=
+                    download_tuning::kGroupFlushIntervalMs) {
+                    plan->last_flush = now;
+                    if (!FlushFileBuffers(file.h)) return false;
+                    flushed = true;
+                }
+            }
+        }
+        if (trace && flushed)
+            trace->record_flush(GetTickCount64() - flush_start);
+        if (!flushed) return true;  // in-memory cursor only
         std::lock_guard<std::mutex> lock(plan->mutex);
         if (plan->epoch != part_epoch) return false;
-        return db.checkpoint(row.id, part.index, part.current);
+        const ULONGLONG checkpoint_start = trace ? GetTickCount64() : 0;
+        const bool ok = db.checkpoint(row.id, part.index, cursor);
+        if (trace)
+            trace->record_checkpoint(GetTickCount64() - checkpoint_start);
+        return ok;
     };
     // Reload on each attempt. A stale attempt must never checkpoint after
     // leaving the barrier, even when pause or retry races a reset.
@@ -6152,7 +6499,7 @@ SegmentResult transfer_segment(App* app, Row row, Segment part,
             if (state == Handoff::requested) {
                 // Pause between attempts at a committed cursor. The ack is
                 // refused when a reset changed the epoch since the request.
-                if (!checkpoint()) {
+                if (!checkpoint(true)) {
                     std::lock_guard<std::mutex> lock(plan->mutex);
                     DynamicSlot& now = plan->slots[slot];
                     const bool stale = plan->epoch != part_epoch ||
@@ -6258,43 +6605,101 @@ SegmentResult transfer_segment(App* app, Row row, Segment part,
                 return app->limiter.acquire(row.id, static_cast<long long>(wanted), &stop);
             };
             ULONGLONG last_save = GetTickCount64();
+            // H2/H3: coalesce 64 KiB network reads into large sequential
+            // writes. The buffer is per attempt; buffer-full, pause, handoff
+            // and finish flush it, so the committed cursor never runs ahead.
+            std::vector<char> pending;
+            pending.reserve(download_tuning::kWriteCoalesceBytes);
+            long long pending_offset = part.current;
+            auto write_pending_locked = [&]() -> bool {
+                if (pending.empty()) return true;
+                DynamicSlot& state = plan->slots[slot];
+                if (plan->epoch != part_epoch) { pending.clear(); return false; }
+                if (state.handoff == Handoff::acked ||
+                    state.handoff == Handoff::done) {
+                    pending.clear();
+                    return false;
+                }
+                LARGE_INTEGER seek{};
+                seek.QuadPart = pending_offset;
+                DWORD written = 0;
+                const std::size_t size = pending.size();
+                if (!SetFilePointerEx(file.h, seek, nullptr, FILE_BEGIN) ||
+                    !WriteFile(file.h, pending.data(), DWORD(size), &written,
+                               nullptr) ||
+                    written != size) {
+                    pending.clear();
+                    return false;
+                }
+                part.current = pending_offset + static_cast<long long>(size);
+                state.live = part.current;
+                pending_offset = part.current;
+                pending.clear();
+                progress_counter += static_cast<long long>(size);
+                own_written += size;
+                if (peer_epoch) peer_epoch->fetch_add(size);
+                if (trace) {
+                    trace->worker_bytes[slot].fetch_add(
+                        static_cast<long long>(size));
+                    trace->add_live(static_cast<long long>(size));
+                }
+                return true;
+            };
+            auto flush_pending = [&]() -> bool {
+                std::lock_guard<std::mutex> lock(plan->mutex);
+                return write_pending_locked();
+            };
             cb.sink = [&, last_save](const void* data, std::size_t size,
                                      std::uint64_t offset) mutable {
-                // The write and the handoff state share plan->mutex, so a
-                // split can never overlap a donor write: a chunk is written
-                // only while no handoff is pending, and once a yield is
-                // acknowledged this sink refuses everything.
+                // State checks and the coalesced write share plan->mutex, so
+                // a split can never overlap a donor write and a reset can
+                // never truncate underneath one.
                 bool pause_now = false, save_now = false;
+                const ULONGLONG wait_start = trace ? GetTickCount64() : 0;
                 {
                     std::lock_guard<std::mutex> lock(plan->mutex);
+                    if (trace)
+                        trace->mutex_wait_ms.fetch_add(static_cast<long long>(
+                            GetTickCount64() - wait_start));
                     DynamicSlot& state = plan->slots[slot];
                     // Never write for a representation reset underneath us.
-                    if (plan->epoch != part_epoch) return false;
+                    if (plan->epoch != part_epoch) {
+                        pending.clear();
+                        return false;
+                    }
                     if (state.handoff == Handoff::acked ||
-                        state.handoff == Handoff::done) return false;
-                    if (state.handoff == Handoff::requested) pause_now = true;
-                    else {
-                        if (part.current < part.start || part.current > part.end ||
-                            offset != std::uint64_t(part.current) ||
-                            size > std::uint64_t(part.end - part.current + 1))
+                        state.handoff == Handoff::done) {
+                        pending.clear();
+                        return false;
+                    }
+                    if (state.handoff == Handoff::requested) {
+                        pause_now = true;
+                    } else {
+                        const long long buffered_end =
+                            pending_offset + static_cast<long long>(pending.size());
+                        if (part.current < part.start ||
+                            buffered_end > part.end ||
+                            offset != std::uint64_t(buffered_end) ||
+                            size > std::uint64_t(part.end - buffered_end + 1))
                             return false;
-                        LARGE_INTEGER seek{};
-                        seek.QuadPart = static_cast<long long>(offset);
-                        DWORD written = 0;
-                        if (!SetFilePointerEx(file.h, seek, nullptr, FILE_BEGIN) ||
-                            !WriteFile(file.h, data, DWORD(size), &written, nullptr) ||
-                            written != size)
+                        pending.insert(pending.end(),
+                            static_cast<const char*>(data),
+                            static_cast<const char*>(data) + size);
+                        // Published for split decisions; the handoff pause
+                        // flushes this buffer before acknowledging it.
+                        state.live = pending_offset +
+                                     static_cast<long long>(pending.size());
+                        if (pending.size() >=
+                                download_tuning::kWriteCoalesceBytes &&
+                            !write_pending_locked())
                             return false;
-                        part.current = static_cast<long long>(offset + size);
-                        state.live = part.current;
                         save_now = GetTickCount64() - last_save >= 400;
                     }
                 }
                 if (pause_now) {
-                    // Yield only at a committed cursor: flush the written
-                    // prefix and persist it before the tail is handed off.
-                    // checkpoint() re-checks the epoch under the mutex.
-                    if (!checkpoint()) {
+                    // Yield only at a committed cursor: write the buffered
+                    // prefix, flush it and persist it before the tail moves.
+                    if (!flush_pending() || !checkpoint(true)) {
                         std::lock_guard<std::mutex> lock(plan->mutex);
                         plan->slots[slot].handoff = Handoff::failed;
                         plan->cv.notify_all();
@@ -6318,18 +6723,19 @@ SegmentResult transfer_segment(App* app, Row row, Segment part,
                 }
                 if (save_now) {
                     if (!checkpoint()) return false;
-                    PostMessageW(app->window, WM_UPDATED, 0, 0);
+                    app->post_updated();
                     last_save = GetTickCount64();
                 }
-                progress_counter += static_cast<long long>(size);
-                own_written += size;
-                if (peer_epoch) peer_epoch->fetch_add(size);
                 return true;
             };
             cb.checkpoint = [&](std::uint64_t offset) {
-                return offset == std::uint64_t(part.current) && checkpoint();
+                return flush_pending() &&
+                       offset == std::uint64_t(part.current) &&
+                       checkpoint(true);
             };
-            cb.finish_segment = checkpoint;
+            cb.finish_segment = [&]() {
+                return flush_pending() && checkpoint(true);
+            };
             // Reset the committed cursors before any destructive file change.
             // Without a trustworthy re-probe, or with a different layout,
             // keep the old file and refuse to splice the representations.
@@ -6367,14 +6773,24 @@ SegmentResult transfer_segment(App* app, Row row, Segment part,
                 progress_counter = 0;
                 part.current = part.start;
                 part_epoch = reset_epoch;
+                pending.clear();
+                pending_offset = part.start;
+                if (trace) trace->reset_live();
                 new_start = std::uint64_t(part.start);
                 return true;
             };
             cb.reprobe = [&](const std::wstring& target) {
                 return reprobe_target(app, row, target);
             };
+            if (trace) trace->connects.fetch_add(1);
             download_redirect::TransferOutcome out =
                 download_redirect::fetch_for_segment(req);
+            if (trace)
+                trace->record_status(out.fetch.http_status, out.fetch.win32_error);
+            if (row.origin == L"captured" &&
+                (out.fetch.http_status >= 400 || out.fetch.win32_error != 0))
+                app->note_host_pressure(row.url, out.fetch.http_status,
+                                        out.fetch.win32_error);
             retry_after = out.retry_after;
             if (out.outcome != download_redirect::CallerOutcome::done &&
                 out.outcome != download_redirect::CallerOutcome::paused) {
@@ -6585,7 +7001,11 @@ bool try_segmented(App* app, Row row, Store& db, std::atomic<bool>& stop) {
         if (!GetDiskFreeSpaceExW(folder.c_str(), &free, nullptr, nullptr) ||
             free.QuadPart < ULONGLONG(total))
             return fail(0, total, L"DISK", L"not enough free disk space");
-        long long allowed = std::min<long long>(host_thread_limit(db, row.url),
+        const int host_ceiling = download_tuning::connection_ceiling(
+            host_thread_limit(db, row.url),
+            app->adaptive_host_limit(url_host(row.url)),
+            row.origin == L"captured");
+        long long allowed = std::min<long long>(host_ceiling,
                                                 total / (256 * 1024));
         int count = int(std::min<long long>(std::clamp(row.threads, 1, 32), allowed));
         if (count < 2) return false;
@@ -6703,11 +7123,22 @@ bool try_segmented(App* app, Row row, Store& db, std::atomic<bool>& stop) {
         state.complete = part.current > part.end;
         plan.slots.push_back(state);
     }
-    const int allowed = int(std::min<long long>(
+    // H5: captured/CDN jobs use the lower ceiling (or the session step-down);
+    // manual jobs keep their configured thread count.
+    const bool captured = row.origin == L"captured";
+    const int host_ceiling = download_tuning::connection_ceiling(
         host_thread_limit(db, row.url),
+        app->adaptive_host_limit(url_host(row.url)), captured);
+    const int allowed = int(std::min<long long>(
+        host_ceiling,
         std::max<long long>(1, row.size / (256 * 1024))));
     const int desired = std::max(
         1, std::min(std::clamp(row.threads, 1, 32), allowed));
+    JobTrace* trace = app->trace_for(row.id);
+    if (trace) {
+        trace->begin_live(row.done);
+        trace->worker_count.store(desired);
+    }
     // Every worker failure is kept (bounded by the segment count); the
     // terminal persisted result is chosen after the join, not first-writer.
     std::vector<FailureInfo> failures;
@@ -6746,7 +7177,20 @@ bool try_segmented(App* app, Row row, Store& db, std::atomic<bool>& stop) {
                         // stealing its tail at the donor's committed cursor.
                         int donor = -1;
                         long long best = 0;
-                        if (plan.slots.size() < kMaxSegments)
+                        const ULONGLONG split_now = GetTickCount64();
+                        double per_worker_rate = 0.0;
+                        if (plan.last_split_tick != 0) {
+                            const double seconds =
+                                double(split_now - plan.last_split_tick) / 1000.0;
+                            const long long moved =
+                                progress_counter.load() - plan.last_split_bytes;
+                            if (seconds > 0.0 && moved > 0)
+                                per_worker_rate = (double(moved) / seconds) /
+                                                  double(std::max(1, desired));
+                        }
+                        if (plan.slots.size() < kMaxSegments &&
+                            download_tuning::split_allowed_now(
+                                split_now, plan.last_split_tick))
                             for (size_t i = 0; i < plan.slots.size(); ++i) {
                                 DynamicSlot& state = plan.slots[i];
                                 if (state.complete || state.owner == w ||
@@ -6762,7 +7206,8 @@ bool try_segmented(App* app, Row row, Store& db, std::atomic<bool>& stop) {
                                     continue;
                                 const long long remaining =
                                     state.seg.end - from + 1;
-                                if (remaining >= kMinSplitBytes &&
+                                if (download_tuning::split_worthwhile(
+                                        remaining, per_worker_rate) &&
                                     remaining > best) {
                                     best = remaining;
                                     donor = int(i);
@@ -6821,6 +7266,9 @@ bool try_segmented(App* app, Row row, Store& db, std::atomic<bool>& stop) {
                         tail.live = cursor;
                         tail.owner = w;
                         plan.slots.push_back(tail);
+                        plan.last_split_tick = split_now;
+                        plan.last_split_bytes = progress_counter.load();
+                        if (trace) trace->splits.fetch_add(1);
                         work = int(plan.slots.size()) - 1;
                         // Let the donor's connection finish winding down
                         // before the helper dials the same range: per-host
@@ -6894,7 +7342,7 @@ bool try_segmented(App* app, Row row, Store& db, std::atomic<bool>& stop) {
         else if (failure.empty())
             db.fail(row.id, done, row.size, L"download failed", L"ERROR");
         else db.fail(row.id, done, row.size, failure.reason, failure.code);
-        PostMessageW(app->window, WM_UPDATED, 0, 0);
+        app->post_updated(true);
         return true;
     }
     parts = db.segments(row.id);
@@ -6921,7 +7369,7 @@ bool try_segmented(App* app, Row row, Store& db, std::atomic<bool>& stop) {
     s8_apply_server_file_date(db, row.id, db.find(row.id).path,
                               app->use_server_date);
     db.update(row.id, "completed", row.size, row.size);
-    PostMessageW(app->window, WM_UPDATED, 0, 0);
+    app->post_updated(true);
     return true;
 }
 
@@ -7551,7 +7999,7 @@ std::string run_media_job(App* app, const Row& row, Store& db,
             done_out = fetched_live;
             total_out = 0;
             db.update(row.id, "downloading", done_out, total_out);
-            PostMessageW(app->window, WM_UPDATED, 0, 0);
+            app->post_updated();
         }
     }
 
@@ -7804,6 +8252,7 @@ void run_download_once(App* app, long long id, std::atomic<bool>& stop,
     Store db(app->native_path);
     Row row = db.find(id);
     if (row.id != id) return;
+    JobTrace* trace = app->trace_for(id);
     if (!url_override.empty()) row.url = url_override;
     // Durable attempt (no hint): replay the origin-leg evidence if it was
     // stored. Hint attempts keep the final-leg evidence. The transfer's own
@@ -7847,6 +8296,7 @@ void run_download_once(App* app, long long id, std::atomic<bool>& stop,
     prepare_transfer_metadata(app, row, db, stop);
     if (try_segmented(app, row, db, stop)) return;
     long long done = row.done, total = row.size;
+    if (trace) trace->begin_live(done);
     bool resume = false;
     std::string outcome = "error";
     // Terminal failure detail for the finish path (sanitized by Store::fail).
@@ -7965,6 +8415,7 @@ void run_download_once(App* app, long long id, std::atomic<bool>& stop,
                 return false;
             done = 0;
             total = static_cast<long long>(length);
+            if (trace) trace->reset_live();
             return db.update(id, "downloading", 0, total, &validator);
         };
         ULONGLONG last_save = GetTickCount64();
@@ -7978,11 +8429,12 @@ void run_download_once(App* app, long long id, std::atomic<bool>& stop,
                 written != size)
                 return false;
             done = static_cast<long long>(offset + size);
+            if (trace) trace->add_live(static_cast<long long>(size));
             if (GetTickCount64() - last_save >= 400) {
                 // Checkpoint only after flush.
                 if (!FlushFileBuffers(file.h) ||
                     !db.update(id, "downloading", done, total)) return false;
-                PostMessageW(app->window, WM_UPDATED, 0, 0);
+                app->post_updated();
                 last_save = GetTickCount64();
             }
             return true;
@@ -8005,8 +8457,15 @@ void run_download_once(App* app, long long id, std::atomic<bool>& stop,
         cb.reprobe = [&](const std::wstring& target) {
             return reprobe_target(app, row, target);
         };
+        if (trace) trace->connects.fetch_add(1);
         download_redirect::TransferOutcome out =
             download_redirect::fetch_for_single_stream(req);
+        if (trace)
+            trace->record_status(out.fetch.http_status, out.fetch.win32_error);
+        if (row.origin == L"captured" &&
+            (out.fetch.http_status >= 400 || out.fetch.win32_error != 0))
+            app->note_host_pressure(row.url, out.fetch.http_status,
+                                    out.fetch.win32_error);
         if (disk_full) {
             failure = {L"DISK", L"not enough free disk space"};
             goto finish;
@@ -8271,6 +8730,7 @@ bool refreshable_error(const Row& row) {
 }
 
 void run_download(App* app, long long id, std::atomic<bool>& stop) {
+    app->start_trace(id);
     // Signed-link hint fast path: a fresh captured final URL is tried first.
     std::wstring hint;
     {
@@ -8309,13 +8769,16 @@ void run_download(App* app, long long id, std::atomic<bool>& stop) {
         // Connecting -> Send GET loop around the durable attempt. Each pass
         // replays the original GET so the server can mint a fresh signed link.
         // Bounded by kConnectAttempts; queue-level retry stays outside this.
-        for (int attempt = 1; attempt <= http_parity::kConnectAttempts;
-             ++attempt) {
+        int attempt = 1;
+        int progress_reconnects = 0;
+        while (attempt <= http_parity::kConnectAttempts) {
             if (stop || app->shutdown) break;
             Store db(app->native_path);
             Row before = db.find(id);
             app->set_connect_phase(id, attempt == 1 ? 1 : 2, attempt,
                                    http_parity::kConnectAttempts, before.done);
+            if (JobTrace* trace = app->trace_for(id))
+                trace->set_phase(attempt == 1 ? 1 : 2, attempt);
             run_download_once(app, id, stop);
             if (stop || app->shutdown) break;
             Store after(app->native_path);
@@ -8327,10 +8790,19 @@ void run_download(App* app, long long id, std::atomic<bool>& stop) {
                                    row.error_code == L"ERROR";
             // Fatal (disk/io/integrity/http_fatal/pinning) is not retried.
             if (!expiry && !transient) break;
+            // H6: a failure that already moved bytes reconnects immediately
+            // and does not consume the attempt budget. The independent bound
+            // keeps a trickling server from retrying forever.
+            if (row.done > before.done) {
+                if (++progress_reconnects > download_tuning::kProgressReconnects)
+                    break;
+                continue;
+            }
             if (attempt == http_parity::kConnectAttempts) break;
             if (!wait_interruptible(
                     http_parity::connect_backoff_ms(attempt - 1)))
                 break;
+            ++attempt;
         }
         app->set_connect_phase(id, 0);
     }
@@ -8346,6 +8818,7 @@ void run_download(App* app, long long id, std::atomic<bool>& stop) {
         (row.error_code == L"NEEDS_REFRESH" || row.error_code == L"AUTH_REQUIRED") &&
         refresh_expired_link(app, row, db, stop))
         run_download_once(app, id, stop);
+    app->stop_trace(id);
 }
 
 void download(App* app, long long id, std::atomic<bool>& stop,
@@ -8368,7 +8841,7 @@ void download(App* app, long long id, std::atomic<bool>& stop,
         db.reset_retry(id);
     }
     app->active.fetch_sub(1);
-    PostMessageW(app->window, WM_UPDATED, 0, 0);
+    app->post_updated(true);
 }
 
 bool App::start(long long id) {
@@ -8443,7 +8916,7 @@ void progress_toggle_pause(void* ctx, const std::string& task_id) {
             app->queue_running = true;
         }
     }
-    PostMessageW(app->window, WM_UPDATED, 0, 0);
+    app->post_updated(true);
 }
 void progress_cancel(void* ctx, const std::string& task_id) {
     auto* app = static_cast<App*>(ctx);
@@ -8458,7 +8931,7 @@ void progress_cancel(void* ctx, const std::string& task_id) {
                              row.status == L"downloading"))
             native.update(id, "paused", row.done, row.size);
     }
-    PostMessageW(app->window, WM_UPDATED, 0, 0);
+    app->post_updated(true);
 }
 
 // Whether an enabled schedule currently allows the queue to run. Mirrors

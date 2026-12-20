@@ -286,3 +286,34 @@ Connect/resume brief (partial):
 - Verified: zig syntax check (no new warnings) and source-invariant tests
   (`tests/test_native_connect_phase.py`) plus the http/link/capture fixtures.
   The loop's real network behaviour is Windows/EXE-only and not run here.
+
+## 20 December 2026 — download pacing trace and group commit
+
+- Diagnostic trace (opt-in, off by default): set `MYDM_DOWNLOAD_TRACE=1` and
+  optionally `MYDM_DOWNLOAD_TRACE_DIR=<folder>` (default
+  `%LOCALAPPDATA%\MyDM`), reproduce the download, then send
+  `download-trace.log` (bounded at 4 MiB, rotated to `.log.1`). It samples each
+  job every 250 ms: bytes, per-slot deltas, workers, plan-mutex wait, flush and
+  SQLite checkpoint time, connects, splits, connect phase/attempt, HTTP status
+  classes and `WM_UPDATED` posts; a `summary` line records stalls (>= 500 ms
+  with no bytes), p50/p95/max flush ms and failed connects by class. It never
+  records URLs, paths, headers, cookies or tokens.
+- H1 group commit (`download_tuning::kGroupFlushIntervalMs = 2 s`): workers
+  advance their in-memory cursor; one `FlushFileBuffers` per job interval, with
+  forced flushes at pause, handoff, finish and shutdown. The cursor captured
+  before the flush is the one written to SQLite; a skipped flush persists
+  nothing, so a checkpoint can never exceed durable bytes.
+- H2/H3 coalesced writes (`kWriteCoalesceBytes = 1 MiB`): 64 KiB network reads
+  are buffered and written as one seek+write under the plan mutex, flushed at
+  buffer-full, pause, handoff, finish and reset.
+- H4 split gate (`kSplitIntervalMs = 3 s`, `kSplitSecondsOfWork = 4 s`, floor
+  `kMinSplitBytes = 256 KiB`); H5 session connection step-down
+  (`kCapturedConnectionCeiling = 4`); H6 progress-aware reconnect
+  (`kProgressReconnects = 8`); H7 `WM_UPDATED` coalescing
+  (`kUiUpdateCoalesceMs = 500`).
+- Verified: pure-header harness plus source invariants
+  (`tests/test_native_download_tuning.py`), zig syntax check (no new warnings),
+  and EXE suites against a private build: dynamic segments (8/8), download
+  transfer/fetch (22/22). `test_native_resume_checkpoint` still has the same two
+  failures it has at HEAD (interrupted-response exit code and /refuse request
+  count); they are pre-existing and unrelated to this change.
