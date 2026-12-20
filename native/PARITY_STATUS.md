@@ -400,3 +400,40 @@ Connect/resume brief (partial):
 - Windows CI: `.github/workflows/native-tests.yml` builds with `build.ps1`,
   runs the signed-CDN fixtures first, then the native Python suite and Node
   tests, and uploads logs/trace on failure.
+
+## 20 December 2026 — IDM-style resume identity
+
+- A failed resume probe is no longer reported as a changed source. The probe
+  has a structured result and retries through the bounded connect loop
+  (`kConnectAttempts`, 1/2/4 s backoff, Connecting/Send-GET phases). Expiry
+  classes go to the existing single refresh; other failures end as
+  `HTTP_RETRYABLE` "could not reach the source", not `INTEGRITY`.
+- `http_parity::compare_saved_source` is the tiered decision: different known
+  totals = hard change; equal validators (or the existing date-only rule) =
+  same; any other equal-size difference = soft mismatch. A soft mismatch is
+  resolved by sampling up to 4 segments x 64 KiB immediately before each
+  committed cursor with a plain Range request (no If-Range). A match adopts
+  the fresh validator; a byte mismatch keeps the old INTEGRITY message; an
+  unverifiable sample reports "the source's version could not be verified".
+  The old `s8_validator_represents_change` had only the resume-branch caller
+  and was removed.
+- Unstable validators: two probes in one session with the same total but
+  different tags mark that host unstable. Such a host suppresses If-Range and
+  uses a synthetic size validator for the transfer, so a matching 206 total is
+  accepted without trusting the flapping tag. Session-only, in memory.
+- If-Range today: synthetic validators were already never sent; a strong
+  ETag/LM is sent for stable hosts. A 200 answer still goes through
+  `assess_response` (one plain-range retry, then restart-zero), so it cannot
+  splice a different representation into the partial.
+- Diagnostics are path-free: `total_differs`, `validator_differs`,
+  `sample_mismatch`, `sample_unverifiable`, `probe_failed` classes.
+- Tests: new `tests/test_native_resume_identity.py` covers flapping tags
+  across a hard kill/resume, real same-size change (sample mismatch, partial
+  untouched), transient probe 429 then success, synthetic->real validator,
+  range-ignoring unverifiable, and hard total change. The pure decision table
+  is in `tests/test_native_http_parity.py`.
+- The optional "trust size when the tag differs" setting was not added; the
+  default remains strict. Parallel refresh-candidate probing (C3) remains.
+- Verified: new identity tests 6/6, signed-CDN refresh/matrix, dynamic
+  segments, transfer/fetch and resume checkpoint suites all pass; zig syntax
+  check has no new warnings.
