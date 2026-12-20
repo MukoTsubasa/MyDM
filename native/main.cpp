@@ -66,6 +66,7 @@
 #include "main_window_geometry.h"
 #include "toolbar_geometry.h"
 #include "dialog_layout.h"
+#include "popup_geometry.h"
 #include <functional>
 #include <set>
 
@@ -3408,6 +3409,9 @@ struct App {
     // explicitly resumed this job.
     std::unordered_set<long long> error_shown;
     std::unordered_set<long long> resumed_for_error;
+    // The first progress tick seeds error_shown for rows already in error
+    // at startup so they never pop a dialog unbidden.
+    bool error_rows_seeded = false;
     bool ui_test_mode = false;
     RateLimiter limiter;
     std::vector<Store::QueueInfo> queues;
@@ -3918,11 +3922,34 @@ struct App {
                     it = progress_windows.erase(it);
                 }
             }
+            // Rows already in error at startup are seeded once so they never
+            // pop a dialog unbidden; a user resume/redownload clears the seed.
+            if (!error_rows_seeded) {
+                error_rows_seeded = true;
+                for (const Row& row : jobs)
+                    if (!row.legacy && row.id && row.status == L"error" &&
+                        !resumed_for_error.count(row.id))
+                        error_shown.insert(row.id);
+            }
             for (const Row& row : jobs) {
                 if (row.legacy || !row.id) continue;
                 bool running = is_running(row.id) ||
                     row.status == L"downloading" || row.status == L"probing";
                 auto existing = progress_windows.find(row.id);
+                if (row.status == L"error") {
+                    // Python refresh loop: close the progress window if one is
+                    // open, then announce the failure exactly once per attempt
+                    // even when no window exists (progress_view=none, a closed
+                    // window, or an error before the first running tick). The
+                    // error_shown marker (cleared on retry/start) dedupes the
+                    // popup across every refresh tick.
+                    if (existing != progress_windows.end()) {
+                        ui_dialogs2::close_progress_window(existing->second);
+                        progress_windows.erase(existing);
+                    }
+                    show_download_error(this, row);
+                    continue;
+                }
                 if (existing == progress_windows.end()) {
                     if (!auto_open || !running) continue;
                     ui_dialogs2::ProgressSnapshot snap;
@@ -3958,16 +3985,6 @@ struct App {
                     }
                     continue;
                 }
-                if (row.status == L"error") {
-                    // Python refresh loop: close the progress window first,
-                    // then show the failure exactly once per attempt. The
-                    // error_shown marker (cleared on retry/start) dedupes the
-                    // popup across every refresh tick.
-                    ui_dialogs2::close_progress_window(existing->second);
-                    progress_windows.erase(existing);
-                    show_download_error(this, row);
-                    continue;
-                }
                 ui_dialogs2::ProgressSnapshot snap;
                 snap.url = utf8(row.url);
                 snap.filename = utf8(row.filename);
@@ -3996,10 +4013,13 @@ struct App {
                 ui_dialogs2::refresh_progress_window(existing->second, snap);
             }
             // A retried/started job loses its marker so a later failure is
-            // announced again (Python main.py:2816-2818).
-            for (const Row& row : jobs)
-                if (!row.legacy && row.status != L"error")
-                    error_shown.erase(row.id);
+            // announced again (Python main.py:2816-2818); a successful
+            // completion also ends the resumed-for-error offer.
+            for (const Row& row : jobs) {
+                if (row.legacy) continue;
+                if (row.status != L"error") error_shown.erase(row.id);
+                if (row.status == L"completed") resumed_for_error.erase(row.id);
+            }
         }
     }
     bool start(long long id);
@@ -4621,6 +4641,7 @@ struct DoneState {
     App* app;
     std::wstring path, filename, size_text;
     std::wstring checksum_result;  // "<algo>:<hex>" stamp, may be empty
+    int dpi = 96;                  // per-monitor DPI used to lay out the popup
 };
 
 LRESULT CALLBACK done_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
@@ -4636,9 +4657,12 @@ LRESULT CALLBACK done_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(state));
         HFONT font = ui_font();
         HFONT bold = ui_font(true);
+        const int dpi = state ? state->dpi : dpi_for_window(hwnd);
+        auto px = [dpi](int n) { return px_at(n, dpi); };
         auto add_static = [&](const wchar_t* text, int y, int h, HFONT use) {
             HWND control = CreateWindowW(L"STATIC", text,
-                WS_CHILD | WS_VISIBLE, 12, y, 316, h, hwnd, nullptr, nullptr, nullptr);
+                WS_CHILD | WS_VISIBLE, px(12), px(y), px(316), px(h), hwnd,
+                nullptr, nullptr, nullptr);
             SendMessageW(control, WM_SETFONT, reinterpret_cast<WPARAM>(use), TRUE);
             return control;
         };
@@ -4654,8 +4678,9 @@ LRESULT CALLBACK done_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
         };
         for (const auto& button : buttons) {
             HWND control = CreateWindowW(L"BUTTON", button.label,
-                WS_CHILD | WS_VISIBLE | WS_TABSTOP, button.x, 102, button.w, 26,
-                hwnd, reinterpret_cast<HMENU>(button.id), nullptr, nullptr);
+                WS_CHILD | WS_VISIBLE | WS_TABSTOP, px(button.x), px(102),
+                px(button.w), px(26), hwnd,
+                reinterpret_cast<HMENU>(button.id), nullptr, nullptr);
             SendMessageW(control, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
         }
         // Python shows "Verify checksum" only when a stored result exists
@@ -4663,14 +4688,14 @@ LRESULT CALLBACK done_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
         if (!state->checksum_result.empty()) {
             HWND control = CreateWindowW(L"BUTTON", L"Verify checksum",
                 WS_CHILD | WS_VISIBLE | WS_TABSTOP,
-                208, 102, 120, 26,
+                px(208), px(102), px(120), px(26),
                 hwnd, reinterpret_cast<HMENU>(ID_DONE_VERIFY), nullptr, nullptr);
             SendMessageW(control, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
         }
         {
             HWND control = CreateWindowW(L"BUTTON", L"Don't show again",
                 WS_CHILD | WS_VISIBLE | WS_TABSTOP,
-                218, 134, 110, 26,
+                px(218), px(134), px(110), px(26),
                 hwnd, reinterpret_cast<HMENU>(ID_DONE_DONTSHOW),
                 nullptr, nullptr);
             SendMessageW(control, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
@@ -4754,24 +4779,29 @@ bool show_completion_window(App* app, const Row& row) {
     }
     MONITORINFO monitor{};
     monitor.cbSize = sizeof(monitor);
-    GetMonitorInfoW(MonitorFromWindow(app->window, MONITOR_DEFAULTTONEAREST), &monitor);
-    const RECT work = monitor.rcWork;
-    const int width = px_for(app->window, 340), height = px_for(app->window, 172);
+    RECT work{0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)};
+    if (GetMonitorInfoW(MonitorFromWindow(app->window, MONITOR_DEFAULTTONEAREST),
+                        &monitor))
+        work = monitor.rcWork;
+    // Per-monitor DPI of the owner/monitor, not the system DPI: the popup is
+    // centered in that monitor's work area and stacked around its center.
+    const int dpi = dpi_for_window(app->window);
+    state->dpi = dpi;
     int stacked = 0;
     for (HWND existing_window : app->done_windows)
         if (IsWindow(existing_window)) ++stacked;
-    int x = work.right - width - 12;
-    int y = work.bottom - height - 12 - stacked * (height + 8);
-    if (y < work.top) y = work.top + 12;
+    const popup_geometry::Placement placement = popup_geometry::completion_popup(
+        {work.left, work.top, work.right, work.bottom}, dpi, stacked);
     HWND popup = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW, L"MyDMNativeDone",
-        L"Download complete", WS_POPUP | WS_CLIPSIBLINGS, x, y, width, height,
-        app->window, nullptr, GetModuleHandleW(nullptr), state);
+        L"Download complete", WS_POPUP | WS_CLIPSIBLINGS, placement.x,
+        placement.y, placement.width, placement.height, app->window, nullptr,
+        GetModuleHandleW(nullptr), state);
     if (!popup) {
         delete state;
         return false;
     }
     app->done_windows.push_back(popup);
-    dialog_layout::fit(popup, nullptr, 340, 172, 96);
+    dialog_layout::fit(popup, nullptr, 340, 172, dpi);
     theme_popup(popup, app->dark_theme);
     ShowWindow(popup, SW_SHOWNOACTIVATE);
     return true;
@@ -6472,20 +6502,39 @@ bool try_segmented(App* app, Row row, Store& db, std::atomic<bool>& stop) {
         row.done = 0;
         parts = db.segments(row.id);
     } else {
-        // A completed checkpoint still needs a live version check before
-        // publishing the file; no worker would otherwise make a request.
-        long long total = 0;
-        std::wstring validator;
-        std::wstring last_modified;
-        const bool probed = probe_segment_source(app, row, total, validator,
-                                                 nullptr, nullptr,
-                                                 &last_modified);
-        if (probed) s8_remember_last_modified(db, row.id, last_modified);
-        if (!probed || total != row.size ||
-            s8_validator_represents_change(row.validator, validator,
-                                           app->ignore_last_modified))
-            return fail(row.done, row.size, L"INTEGRITY",
-                        L"the source changed since the partial download");
+        // Fast path: every segment is checked out and the partial holds the
+        // saved total, so only assembly/publish can be outstanding. An
+        // interrupted assembly must retry assembly -- never reconnect or
+        // refresh the address -- so the source probe is skipped entirely.
+        const bool all_complete = std::all_of(
+            parts.begin(), parts.end(), [](const Segment& part) {
+                return part.current == part.end + 1;
+            });
+        if (all_complete) {
+            const unsigned long long have = s8_existing_file_size(partial);
+            const unsigned long long expected = row.size > 0
+                ? static_cast<unsigned long long>(row.size) : 0;
+            // A missing/short partial is a bounded, retryable integrity
+            // error: keep the segments so the next resume retries assembly.
+            if (expected == 0 || have != expected)
+                return fail(row.done, row.size, L"INTEGRITY",
+                            L"the completed partial is missing or has the wrong size");
+        } else {
+            // An incomplete checkpoint still needs a live version check
+            // before resuming; no worker would otherwise make a request.
+            long long total = 0;
+            std::wstring validator;
+            std::wstring last_modified;
+            const bool probed = probe_segment_source(app, row, total, validator,
+                                                     nullptr, nullptr,
+                                                     &last_modified);
+            if (probed) s8_remember_last_modified(db, row.id, last_modified);
+            if (!probed || total != row.size ||
+                s8_validator_represents_change(row.validator, validator,
+                                               app->ignore_last_modified))
+                return fail(row.done, row.size, L"INTEGRITY",
+                            L"the source changed since the partial download");
+        }
     }
     if (!segment_layout(parts, row.size) || row.validator.empty())
         return fail(row.done, row.size, L"INTEGRITY",
@@ -16481,8 +16530,9 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
                 const Row* row = app->selected();
                 if (!row) return 0;
                 // Order/labels/enabled states follow Python _context_menu
-                // (app/main.py:2344-2392), plus the native-only Speed limit
-                // item retained at the end. Every item has a handler.
+                // (app/main.py:2344-2392). Native-only commands stay out of
+                // that hierarchy: Speed limit lives in the trailing Preview
+                // cascade after Properties. Every item has a handler.
                 HMENU popup = CreatePopupMenu();
                 bool completed = row->status == L"completed";
                 bool running = !row->legacy && app->is_running(row->id);
@@ -16506,17 +16556,17 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
                 AppendMenuW(popup, MF_STRING |
                             (redownloadable ? 0 : MF_GRAYED),
                             ID_REDOWLOAD, L"Redownload");
+                AppendMenuW(popup, MF_STRING | (app->can_remove_selection() ? 0 : MF_GRAYED),
+                            ID_REMOVE, L"Remove");
+                AppendMenuW(popup, MF_STRING |
+                    (row->legacy || !stopped ? MF_GRAYED : 0),
+                    ID_REFRESH_ADDRESS, L"Refresh download address");
                 if (stopped)
                     AppendMenuW(popup, MF_STRING | (row->legacy ? MF_GRAYED : 0),
                                 ID_RESUME, L"Resume Download");
                 else if (row->status == L"downloading" || row->status == L"queued")
                     AppendMenuW(popup, MF_STRING | (row->legacy ? MF_GRAYED : 0),
                                 ID_PAUSE, L"Stop Download");
-                AppendMenuW(popup, MF_STRING |
-                    (row->legacy || !stopped ? MF_GRAYED : 0),
-                    ID_REFRESH_ADDRESS, L"Refresh download address");
-                AppendMenuW(popup, MF_STRING | (app->can_remove_selection() ? 0 : MF_GRAYED),
-                            ID_REMOVE, L"Remove");
                 AppendMenuW(popup, MF_SEPARATOR, 0, nullptr);
                 bool assignable = false;
                 for (int selected_index =

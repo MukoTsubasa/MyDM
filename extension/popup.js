@@ -143,6 +143,13 @@ function skipText(entry) {
   return parts.join(' \u00b7 ');
 }
 
+function captureText(entry) {
+  const parts = [safeName(entry)];
+  const quality = String((entry && entry.quality) || '').trim();
+  if (quality) parts.push(quality.slice(0, 16));
+  return parts.join(' \u00b7 ');
+}
+
 document.addEventListener('DOMContentLoaded', async () => {
   const statusEl = document.getElementById('status');
   const metaEl = document.getElementById('meta');
@@ -200,6 +207,100 @@ document.addEventListener('DOMContentLoaded', async () => {
 
   renderRecent(state.recentCaptures);
   renderSkips(state.recentSkips);
+
+  // Captured streams of the actively playing file, from the worker.  The list
+  // stays collapsed until Download is pressed with more than one entry, so a
+  // multi-file download is never started invisibly.
+  const captureListEl = document.getElementById('captureList');
+  const captureDownloadEl = document.getElementById('captureDownload');
+  let captureEntries = [];
+  let captureRenderedSignature = '';
+  let captureSentSignature = '';
+  let captureSending = false;
+
+  function captureSignature(list) {
+    return list.map((entry) => entry.url + '|' + String(entry.quality || '')).join('\n');
+  }
+
+  function renderCaptureList(items) {
+    captureEntries = (Array.isArray(items) ? items : []).filter((entry) =>
+      entry && typeof entry.url === 'string' && /^https?:\/\//i.test(entry.url));
+    // A changed list (new stream/quality) re-enables the Download guard.
+    const nextSignature = captureSignature(captureEntries);
+    if (nextSignature !== captureRenderedSignature) captureSentSignature = '';
+    captureRenderedSignature = nextSignature;
+    captureListEl.textContent = '';
+    for (const entry of captureEntries) {
+      const item = document.createElement('li');
+      item.textContent = captureText(entry);
+      captureListEl.appendChild(item);
+    }
+    captureDownloadEl.disabled = !captureEntries.length;
+    captureListEl.hidden = true;
+    captureDownloadEl.setAttribute('aria-expanded', 'false');
+  }
+
+  try {
+    let [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+    if (tab && typeof tab.id === 'number') {
+      const reply = await chrome.runtime.sendMessage({ type: 'captureList', tabId: tab.id });
+      if (reply && Array.isArray(reply.items)) renderCaptureList(reply.items);
+    }
+  } catch (e) { /* host unavailable: Download stays disabled */ }
+
+  captureDownloadEl.addEventListener('click', async () => {
+    if (!captureEntries.length) return;
+    if (captureEntries.length > 1) {
+      // Multiple captured files: reveal the list instead of downloading
+      // invisibly.  Pressing Download again keeps it open.
+      captureListEl.hidden = false;
+      captureDownloadEl.setAttribute('aria-expanded', 'true');
+    }
+    // One request per URL + quality: never duplicate a download.
+    const seen = new Set();
+    const chosen = captureEntries.filter((entry) => {
+      const key = entry.url + '|' + String(entry.quality || '');
+      if (seen.has(key)) return false;
+      seen.add(key);
+      return true;
+    });
+    const signature = captureSignature(chosen);
+    // Bounded in-flight/sent guard: the same batch is sent at most once
+    // until the capture list changes or the send fails.
+    if (captureSending || (chosen.length > 1 && captureSentSignature === signature)) return;
+    let tab = null;
+    try { [tab] = await chrome.tabs.query({ active: true, currentWindow: true }); }
+    catch (e) { tab = null; }
+    const pageUrl = (tab && tab.url) || '';
+    captureSending = true;
+    try {
+      if (chosen.length === 1) {
+        await chrome.runtime.sendMessage({
+          type: 'download',
+          url: chosen[0].url,
+          title: chosen[0].label || chosen[0].quality || 'captured stream',
+          pageUrl
+        });
+      } else {
+        const reply = await chrome.runtime.sendMessage({
+          type: 'bulkDownload',
+          items: chosen.map((entry) => ({
+            url: entry.url,
+            title: entry.label || entry.quality || '',
+            filename: entry.filename || ''
+          })),
+          tabUrl: pageUrl,
+          tabTitle: (tab && tab.title) || ''
+        });
+        if (reply === undefined) throw new Error('no reply');
+        captureSentSignature = signature;
+      }
+    } catch (e) {
+      captureSentSignature = ''; // allow a retry after a failed send
+    } finally {
+      captureSending = false;
+    }
+  });
 
   // Ask the worker to refresh its connection instead of trusting the last
   // worker start, then show transport, version, counts and incognito state.

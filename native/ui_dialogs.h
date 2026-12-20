@@ -315,14 +315,47 @@ inline void centered_position(HWND parent, int width, int height,
     y = (screen_h - height) / 3;
 }
 
+// Bring an owned top-level window to the foreground. SetForegroundWindow
+// is refused while another thread/process owns the foreground, so attach to
+// that input queue, retry, detach, and finally flash the taskbar as a last
+// resort. The window stays an owned WS_POPUP (never WS_CHILD).
+inline void activate_owned_window(HWND window) {
+    if (!window || !IsWindow(window)) return;
+    ShowWindow(window, SW_SHOW);
+    SetWindowPos(window, HWND_TOP, 0, 0, 0, 0,
+                 SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+    BringWindowToTop(window);
+    if (SetForegroundWindow(window)) return;
+    const HWND foreground = GetForegroundWindow();
+    const DWORD foreground_thread =
+        foreground ? GetWindowThreadProcessId(foreground, nullptr) : 0;
+    const DWORD current_thread = GetCurrentThreadId();
+    bool attached = false;
+    if (foreground_thread && foreground_thread != current_thread)
+        attached =
+            AttachThreadInput(current_thread, foreground_thread, TRUE) != FALSE;
+    if (attached) {
+        BringWindowToTop(window);
+        SetForegroundWindow(window);
+        AttachThreadInput(current_thread, foreground_thread, FALSE);
+    }
+    if (GetForegroundWindow() != window) {
+        FLASHWINFO flash{};
+        flash.cbSize = sizeof(flash);
+        flash.hwnd = window;
+        flash.dwFlags = FLASHW_ALL | FLASHW_TIMERNOFG;
+        flash.uCount = 3;
+        FlashWindowEx(&flash);
+    }
+}
+
 // Modal loop shared by both dialogs, following prompt_number: disable the
 // parent, show the dialog, pump until WM_QUIT (posted by the dialog's
 // WM_DESTROY handler, so the outer app loop never sees it), then restore
 // the parent and foreground/focus.
 inline void run_modal(HWND parent, HWND dialog) {
     if (parent && IsWindow(parent)) EnableWindow(parent, FALSE);
-    ShowWindow(dialog, SW_SHOW);
-    SetForegroundWindow(dialog);
+    activate_owned_window(dialog);
     MSG message{};
     while (GetMessageW(&message, nullptr, 0, 0) > 0) {
         if (!IsDialogMessageW(dialog, &message)) {

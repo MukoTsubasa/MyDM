@@ -33,6 +33,10 @@
   let streamActive = false;              // button only appears once media is playing/streamed
   let tipArmed = true, tipTimer = 0, tipHideTimer = 0;
   let detectEnabled = true;              // refreshed from chrome.storage.local
+  let activeMedia = null;                // { element, key, src, fileKey }
+  let lastPageHref = location.href;
+  let mediaSeq = 0;
+  const mediaKeys = new WeakMap();       // element -> stable key
 
   const hasRuntime = () => !!(window.chrome && chrome.runtime && chrome.runtime.sendMessage) ||
                            !!(window.browser && browser.runtime && browser.runtime.sendMessage);
@@ -138,6 +142,161 @@
     return alias && candidates.has(alias) ? alias : '';
   }
 
+  /* ---------------------------------------------------------------- */
+  /* active media tracking (IDM-style)                                 */
+  /* ---------------------------------------------------------------- */
+  function mediaElementKey(el) {
+    if (!el) return '';
+    let key = mediaKeys.get(el);
+    if (!key) { key = 'm' + (++mediaSeq); mediaKeys.set(el, key); }
+    return key;
+  }
+
+  function qualityLabel(url) {
+    let path = String(url || '');
+    try { path = new URL(path, location.href).pathname; } catch (e) { /* keep text */ }
+    let m = /(?:^|[^0-9])(\d{3,4})p(?:[^0-9]|$)/i.exec(path);
+    if (m) return m[1] + 'p';
+    m = /(?:^|[^0-9])(\d{3,4})x(\d{3,4})(?:[^0-9]|$)/.exec(path);
+    return m ? m[2] + 'p' : '';
+  }
+
+  // Quality variants of one file share this key; other directories/origins
+  // (background or ad players) do not.
+  function mediaFileKey(url) {
+    try {
+      const u = new URL(String(url || ''), location.href);
+      if (u.protocol !== 'http:' && u.protocol !== 'https:') return '';
+      const QUALITY = /(?:\d{3,4}p|\d{3,4}x\d{3,4}|\d{3,4}kbps)/gi;
+      const path = u.pathname.replace(/\/+$/, '');
+      const slash = path.lastIndexOf('/');
+      // Directory only: quality variants (and master/variant playlists) of
+      // one file usually share it; another origin or media directory does not.
+      const dir = (slash >= 0 ? path.slice(0, slash) : '')
+        .replace(QUALITY, '').replace(/\/+/g, '/').replace(/\/+$/, '');
+      return u.origin + dir;
+    } catch (e) { return ''; }
+  }
+
+  function mediaArea(el) {
+    try {
+      const r = el.getBoundingClientRect();
+      return Math.max(0, r.width) * Math.max(0, r.height);
+    } catch (e) { return 0; }
+  }
+
+  // Pick the element the user is actually watching: a playing one, video
+  // before audio, largest and unmuted first.  With nothing playing only a
+  // single media element is unambiguous; several paused ones are not.
+  function playingMediaElement() {
+    let list = [];
+    try { list = Array.prototype.slice.call(document.querySelectorAll('video,audio')); }
+    catch (e) { /* ignore */ }
+    list = list.filter((el) => el && (el.currentSrc || el.src));
+    if (!list.length) return null;
+    const playing = list.filter((el) => !el.paused && !el.ended && el.readyState >= 2);
+    const pool = playing.length ? playing : (list.length === 1 ? list : []);
+    if (!pool.length) return null;
+    pool.sort((a, b) => {
+      const av = a.tagName === 'VIDEO' ? 1 : 0, bv = b.tagName === 'VIDEO' ? 1 : 0;
+      if (av !== bv) return bv - av;
+      const am = a.muted ? 1 : 0, bm = b.muted ? 1 : 0;
+      if (am !== bm) return am - bm;
+      return mediaArea(b) - mediaArea(a);
+    });
+    return pool[0];
+  }
+
+  function belongsToActiveMedia(url, element) {
+    if (!activeMedia) return false;
+    const fileKey = mediaFileKey(url);
+    if (activeMedia.fileKey && fileKey) return activeMedia.fileKey === fileKey;
+    if (element && element === activeMedia.element && url === activeMedia.src) return true;
+    // Blob/MSE sources have no comparable file key: while the active element
+    // is the one playing, its network streams are the only ones accepted.
+    return !element;
+  }
+
+  function pruneCandidatesForActiveMedia() {
+    if (!activeMedia) return;
+    for (const [key, candidate] of Array.from(candidates.entries())) {
+      const owned = candidate.element === activeMedia.element;
+      const sameFile = activeMedia.fileKey && mediaFileKey(candidate.url) === activeMedia.fileKey;
+      if (owned || sameFile) continue;
+      candidates.delete(key);
+      for (const [alias, target] of originKeys) if (target === key) originKeys.delete(alias);
+    }
+  }
+
+  function refreshActiveMedia(force) {
+    const el = playingMediaElement();
+    const src = el ? (el.currentSrc || el.src || '') : '';
+    const key = el ? mediaElementKey(el) : '';
+    const fileKey = src ? mediaFileKey(src) : '';
+    const prev = activeMedia;
+    if (!force && prev && prev.key === key && prev.src === src) return prev;
+    const sameElement = !!(prev && prev.element === el);
+    activeMedia = el ? {
+      element: el,
+      key,
+      src,
+      fileKey: fileKey || (sameElement ? prev.fileKey : '')
+    } : null;
+    if (prev && (!activeMedia || !sameElement)) pruneCandidatesForActiveMedia();
+    if (hasRuntime()) {
+      sendMessage({
+        type: 'activeMedia',
+        url: activeMedia ? src : '',
+        elementKey: key,
+        reset: !activeMedia,
+        pageUrl: location.href
+      });
+    }
+    return activeMedia;
+  }
+
+  function resetForNavigation() {
+    candidates.clear();
+    originKeys.clear();
+    sizeInfo.clear();
+    streamMeta.clear();
+    requestedMeta.clear();
+    activeMedia = null;
+    hideTooltip();
+    hideDropdown();
+    if (hasRuntime()) {
+      sendMessage({
+        type: 'activeMedia', url: '', elementKey: '', reset: true,
+        pageUrl: location.href
+      });
+    }
+  }
+
+  function watchNavigation() {
+    try {
+      const wrap = (name) => {
+        const original = history[name];
+        if (typeof original !== 'function') return;
+        history[name] = function () {
+          const result = original.apply(this, arguments);
+          try {
+            if (location.href !== lastPageHref) { lastPageHref = location.href; resetForNavigation(); }
+          } catch (e) { /* ignore */ }
+          return result;
+        };
+      };
+      wrap('pushState');
+      wrap('replaceState');
+      const onNav = () => {
+        if (location.href === lastPageHref) return;
+        lastPageHref = location.href;
+        resetForNavigation();
+      };
+      window.addEventListener('popstate', onNav);
+      window.addEventListener('hashchange', onNav);
+    } catch (e) { /* ignore */ }
+  }
+
   function addCandidate(rawUrl, title, mime, element, originUrl) {
     if (!detectEnabled) return;
     try {
@@ -147,6 +306,14 @@
       if (!looksLikeMedia(u.href) &&
           !(mime && (/^(video|audio)\//.test(mime) || isManifestMime(mime)))) return;
       const key = u.href;
+      // Once a playing file is known, only its streams are captured: other
+      // files (background/ad players) are ignored.  With no active media the
+      // legacy behaviour is kept, so pages where detection fails still work.
+      const active = activeMedia || refreshActiveMedia();
+      if (active) {
+        if (!belongsToActiveMedia(key, element)) return;
+        if (!active.fileKey) active.fileKey = mediaFileKey(key);
+      }
       // When the watcher supplies an origin, that pre-redirect URL is the
       // durable key; the observed final URL is only a hint/alias.
       const durableKey = originUrl || key;
@@ -252,7 +419,7 @@
     btn.innerHTML =
       '<span class="mydm-play">▶</span>' +
       '<span class="mydm-label">Download this video</span>' +
-      '<button class="mydm-mini mydm-caret" title="Captured streams">▾</button>' +
+      '<button class="mydm-mini mydm-caret" title="Captured streams" aria-expanded="false">▾</button>' +
       '<button class="mydm-mini mydm-info" title="Download options">i</button>' +
       '<button class="mydm-mini mydm-close" title="Hide">×</button>';
     (document.body || document.documentElement).appendChild(btn);
@@ -563,16 +730,14 @@
   function hideDropdown() {
     const dd = document.querySelector('.mydm-dd');
     if (dd) dd.style.display = 'none';
+    try {
+      document.querySelectorAll('.mydm-caret').forEach((c) => c.setAttribute('aria-expanded', 'false'));
+    } catch (e) { /* ignore */ }
   }
 
-  function toggleDropdown(element, btn) {
-    let dd = document.querySelector('.mydm-dd');
-    if (dd && dd.style.display === 'block' && dd._element === element) {
-      hideDropdown();
-      return;
-    }
+  function showDropdown(element, btn) {
     renderDropdown(element, btn);
-    dd = document.querySelector('.mydm-dd');
+    const dd = document.querySelector('.mydm-dd');
     if (!dd) return;
     dd._element = element;
     const rect = btn.getBoundingClientRect();
@@ -581,6 +746,17 @@
     const maxTop = Math.max(4, window.innerHeight - dd.offsetHeight - 8);
     dd.style.left = Math.min(Math.max(0, Math.round(rect.left)), maxLeft) + 'px';
     dd.style.top = Math.min(Math.round(rect.bottom + 3), maxTop) + 'px';
+    const caret = btn && btn.querySelector ? btn.querySelector('.mydm-caret') : null;
+    if (caret) caret.setAttribute('aria-expanded', 'true');
+  }
+
+  function toggleDropdown(element, btn) {
+    const dd = document.querySelector('.mydm-dd');
+    if (dd && dd.style.display === 'block' && dd._element === element) {
+      hideDropdown();
+      return;
+    }
+    showDropdown(element, btn);
   }
 
   function renderDropdown(element, btn) {
@@ -658,9 +834,10 @@
 
   function primaryDownload(element, btn) {
     const list = Array.from(candidates.values());
-    const owned = list.filter((candidate) => candidate.element === element);
-    if ((owned.length ? owned : list).length > 1) {
-      toggleDropdown(element, btn);
+    if (list.length > 1) {
+      // Multiple captured files: Download reveals the capture list, and a
+      // second press must not hide it again (never an invisible download).
+      showDropdown(element, btn);
     } else {
       showInfo(element);
     }
@@ -710,6 +887,7 @@
   /* ---------------------------------------------------------------- */
   function scan(root) {
     if (!detectEnabled) return;
+    refreshActiveMedia();
     const scope = root || document;
     let media = [];
     try {
@@ -738,6 +916,9 @@
             el.addEventListener(evt, () => {
               if (!detectEnabled) return;
               if (evt === 'play' || evt === 'playing') streamActive = true;
+              // A source/quality switch changes currentSrc on the same
+              // element: keep the file's earlier qualities, add the new one.
+              refreshActiveMedia(true);
               const u = el.currentSrc || el.src;
               if (u && !/^blob:/i.test(u)) addCandidate(u, titleFor(el), guessMime(u), el);
               scheduleRender();
@@ -769,6 +950,7 @@
     sizeInfo.clear();
     streamMeta.clear();
     requestedMeta.clear();
+    activeMedia = null;
     streamActive = false;
     hideTooltip();
     hideDropdown();
@@ -863,10 +1045,14 @@
       runtime.onMessage.addListener((message) => {
         if (message && message.type === 'mediaDetected' && message.url) {
           if (!detectEnabled) return;
+          const active = refreshActiveMedia();
+          // A stream from another file is background/ad media, not part of
+          // the capture list.  With no active media keep legacy detection.
+          if (active && !belongsToActiveMedia(message.url, null)) return;
           streamActive = true;
           addCandidate(message.url, message.title || docTitle(),
                        message.contentType || guessMime(message.url),
-                       findPlayerElement(), message.originUrl || message.url);
+                       null, message.originUrl || message.url);
           scheduleRender();
         }
       });
@@ -907,6 +1093,9 @@
 
   window.addEventListener('scroll', repositionAll, true);
   window.addEventListener('resize', repositionAll);
+  // SPA navigation (pushState/replaceState/popstate) starts a new capture
+  // context: clear the old file's streams so nothing unrelated is enqueued.
+  watchNavigation();
   if (document.readyState === 'loading') {
     document.addEventListener('DOMContentLoaded', () => { if (detectEnabled) scan(document); }, { once: true });
   }

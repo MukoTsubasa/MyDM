@@ -124,6 +124,7 @@
 #include "json.h"
 #include "dpi_scale.h"
 #include "dialog_layout.h"
+#include "ui_dialogs.h"
 #include "ui_parity.h"
 
 #include <algorithm>
@@ -1606,8 +1607,7 @@ inline void centered_position(HWND parent, int width, int height, int& x,
 // WM_DESTROY), then restore the parent and foreground/focus.
 inline void run_modal(HWND parent, HWND dialog) {
     if (parent && IsWindow(parent)) EnableWindow(parent, FALSE);
-    ShowWindow(dialog, SW_SHOW);
-    SetForegroundWindow(dialog);
+    ui_dialogs::detail::activate_owned_window(dialog);
     MSG message{};
     while (GetMessageW(&message, nullptr, 0, 0) > 0) {
         if (!IsDialogMessageW(dialog, &message)) {
@@ -2970,8 +2970,7 @@ inline bool show_progress_dialog(HWND parent, ProgressWindow& window,
     if (window.hwnd && IsWindow(window.hwnd)) {
         if (details_changed) detail::progress_apply_details_visibility(&window);
         window.visible = true;
-        ShowWindow(window.hwnd, SW_SHOW);
-        SetForegroundWindow(window.hwnd);
+        ui_dialogs::detail::activate_owned_window(window.hwnd);
         return refresh_progress_window(window, input.initial);
     }
     const SIZE size = detail::progress_outer_size(input.details_visible, dpi_for_window(parent));
@@ -2987,7 +2986,7 @@ inline bool show_progress_dialog(HWND parent, ProgressWindow& window,
     native_theme_controls::apply(dialog,
         native_theme_controls::current_dark(parent));
     window.visible = true;
-    ShowWindow(dialog, SW_SHOW);
+    ui_dialogs::detail::activate_owned_window(dialog);
     return refresh_progress_window(window, input.initial);
 }
 

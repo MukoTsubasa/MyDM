@@ -95,8 +95,11 @@ class NativeResumeCheckpointTests(unittest.TestCase):
                  len(BODY), len(BODY))).lastrowid
             db.executemany("INSERT INTO native_segments(job_id,idx,start,end,current) "
                            "VALUES(?,?,?,?,?)",
+                           # Keep one segment incomplete: a fully
+                           # checked-out set with a short partial is a
+                           # bounded integrity error now (no probe/reset).
                            [(job, 0, 0, half - 1, half),
-                            (job, 1, half, len(BODY) - 1, len(BODY))])
+                            (job, 1, half, len(BODY) - 1, half)])
             db.execute("CREATE TRIGGER refuse_reset BEFORE UPDATE ON native_segments "
                        "BEGIN SELECT RAISE(ABORT,'reset failed'); END")
             db.commit()
@@ -105,7 +108,7 @@ class NativeResumeCheckpointTests(unittest.TestCase):
         self.assertEqual(partial.read_bytes(), b"old file")
         with closing(sqlite3.connect(self.db)) as db:
             self.assertEqual(db.execute("SELECT current FROM native_segments ORDER BY idx"
-                                        ).fetchall(), [(half,), (len(BODY),)])
+                                        ).fetchall(), [(half,), (half,)])
             db.execute("DROP TRIGGER refuse_reset")
         self.assertEqual(self.invoke("--resume", job), 0)
         self.assertEqual(target.read_bytes(), BODY)

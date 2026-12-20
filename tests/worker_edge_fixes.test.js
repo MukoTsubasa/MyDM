@@ -53,6 +53,7 @@ function makeEnv(opts = {}) {
     nativeRequests: [], cancels: [], erases: [], menusCreated: [], createErrors: [],
     existingMenuIds: new Set(opts.existingMenuIds || []),
     menuRemoveAll: 0, removeAllDone: false, fetchCalls: 0, sent: [], taskSeq: 0,
+    tabMessages: [],
     enqueueMode: opts.enqueueMode || 'persisted',
     syncMode: opts.syncMode || 'ok',
     syncDelayMs: opts.syncDelayMs || 0,
@@ -182,7 +183,8 @@ function makeEnv(opts = {}) {
     permissions: { request: (p, cb) => { if (cb) cb(false); return Promise.resolve(false); } },
     webNavigation: { getFrame: async () => null },
     tabs: {
-      sendMessage: async () => {},
+      onUpdated: event(),
+      sendMessage: async (id, msg) => { state.tabMessages.push({ id, msg }); },
       query: async () => [{ id: 7, url: 'https://site.test/page' }],
       create: async () => {},
       get: async (id) => ({ id, url: 'https://site.test/page', title: 'Page' })
@@ -1038,6 +1040,8 @@ test('content candidates merge by originUrl into one video entry', () => {
       CANDIDATE_CAP: 200,
       candidates: new Map(),
       originKeys: new Map(),
+      activeMedia: null,
+      hasRuntime: () => false,
       scheduleRender() {},
       looksLikeMedia: (u) => /\.(mp4|m3u8)(\/|\?|#|$)/i.test(u),
       isManifestMime: (m) => /mpegurl|dash\+xml/i.test(String(m || '')),
@@ -1066,4 +1070,62 @@ test('content candidates merge by originUrl into one video entry', () => {
   assert.equal(ctx.candidates.size, 1, 'one entry per video');
   assert.deepEqual([...ctx.candidates.keys()], [originUrl]);
   assert.equal(ctx.candidates.get(originUrl).finalUrl, finalUrl);
+});
+
+test('active-file capture list keeps qualities, dedupes, ignores unrelated media and clears on navigation', async () => {
+  const env = makeEnv();
+  await env.tick();
+  const list = async () => (await env.fireMessage({ type: 'captureList', tabId: 7 })).items;
+
+  assert.equal((await list()).length, 0, 'nothing captured before an active file is reported');
+
+  // The video starts at 480p: that stream is the only capture-list entry.
+  await env.fireMessage(
+    { type: 'activeMedia', url: 'https://cdn.test/movie/480p/index.m3u8', elementKey: 'v1' },
+    { tab: { id: 7 } });
+  env.observeGet({ url: 'https://cdn.test/movie/480p/index.m3u8' });
+  await env.tick(40);
+  let items = await list();
+  assert.deepEqual(Array.from(items, (i) => i.quality), ['480p'], JSON.stringify(items));
+
+  // Switching quality adds the 720p stream and keeps the captured 480p.
+  await env.fireMessage(
+    { type: 'activeMedia', url: 'https://cdn.test/movie/720p/index.m3u8', elementKey: 'v1' },
+    { tab: { id: 7 } });
+  env.observeGet({ url: 'https://cdn.test/movie/720p/index.m3u8' });
+  await env.tick(40);
+  items = await list();
+  assert.deepEqual(Array.from(items, (i) => i.quality), ['480p', '720p'], JSON.stringify(items));
+
+  // Re-observing the same stream is deduped by URL + quality.
+  env.observeGet({ url: 'https://cdn.test/movie/480p/index.m3u8' });
+  await env.tick(40);
+  assert.equal((await list()).length, 2, 'no duplicate entry for the same stream');
+
+  // Unrelated background/ad media is not captured nor forwarded.
+  env.observeGet({ url: 'https://ads.test/preroll/ad.mp4' });
+  await env.tick(40);
+  assert.equal((await list()).length, 2, 'ad media is ignored');
+  assert.equal(env.state.tabMessages.filter((m) => m.msg && /ad\.mp4/.test(m.msg.url)).length, 0,
+    'unrelated media is not handed to content.js');
+
+  // Navigation (SPA URL change or a real load) clears the list.
+  env.chrome.tabs.onUpdated.fire(7, { status: 'loading' });
+  assert.equal((await list()).length, 0, 'navigation clears the capture list');
+});
+
+test('capture-list eviction keeps seen keys for other qualities of the same URL', () => {
+  const env = makeEnv();
+  const list = { entries: [], seen: new Set() };
+  // The 480p entry is evicted first while the 720p entry of the SAME URL
+  // survives at the end of the list: its dedupe key must survive too.
+  list.entries.push({ url: 'https://cdn.test/a.m3u8', quality: '480p' });
+  for (let i = 0; i < 45; i++) list.entries.push({ url: `https://cdn.test/v${i}.m3u8`, quality: '' });
+  list.entries.push({ url: 'https://cdn.test/a.m3u8', quality: '720p' });
+  list.seen = new Set(list.entries.map((entry) => entry.url + '|' + entry.quality));
+  env.context.evictCaptureEntries(list);
+  assert.equal(list.entries.length, 40);
+  assert.equal(list.seen.has('https://cdn.test/a.m3u8|480p'), false, 'evicted key is gone');
+  assert.equal(list.seen.has('https://cdn.test/a.m3u8|720p'), true,
+    'a surviving entry keeps its key even when another quality of the URL was evicted');
 });

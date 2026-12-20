@@ -6,6 +6,7 @@ no native binary is rebuilt.  Static assertions cover the size-kind fields the
 content script and bulk picker send to the worker.
 """
 
+import os
 import shutil
 import subprocess
 import tempfile
@@ -77,7 +78,7 @@ const byId = {};
 for (const match of html.matchAll(/id="([^"]+)"/g)) {
   byId[match[1]] = new El("div", match[1]);
 }
-for (const id of ["capture", "detect", "hls", "bulk", "addpage"]) {
+for (const id of ["capture", "detect", "hls", "bulk", "addpage", "captureDownload"]) {
   if (byId[id]) byId[id].tagName = "BUTTON";
 }
 
@@ -120,6 +121,12 @@ const sent = [];
 const createdTabs = [];
 const createdPages = [];
 const downloadReplies = [];
+const captureMode = process.env.MYDM_CAPTURE_MODE || "multi";
+const captureItems = captureMode === "single"
+  ? [{ url: "https://cdn.example/movie/720p/index.m3u8", quality: "720p", label: "720p", filename: "index.m3u8" }]
+  : captureMode === "empty" ? []
+  : [{ url: "https://cdn.example/movie/480p/index.m3u8", quality: "480p", label: "480p", filename: "index.m3u8" },
+     { url: "https://cdn.example/movie/720p/index.m3u8", quality: "720p", label: "720p", filename: "index.m3u8" }];
 let downloadThrow = false;
 let closed = false;
 const chrome = {
@@ -137,6 +144,9 @@ const chrome = {
       if (message && message.type === "download") {
         if (downloadThrow) throw new Error("transport failed token=THROWSECRET");
         return downloadReplies.length ? downloadReplies.shift() : { ok: false, error: "native disconnected" };
+      }
+      if (message && message.type === "captureList") {
+        return { ok: true, items: captureItems };
       }
       return { ok: false };
     }
@@ -256,6 +266,42 @@ async function main() {
   assert.ok(createdTabs[0].url.startsWith("chrome-extension://iomlkcbnpnamjpadiibpdkkkbfokcell/"));
   assert.ok(!sent.some((m) => m && /appUrl|\/sync|\/ping/.test(JSON.stringify(m))));
 
+  // Captured-stream list: Download reveals the collapsed list when more than
+  // one file is captured; a single entry keeps its old behavior.
+  assert.equal(byId.captureDownload.tagName, "BUTTON", "Download is a keyboard-focusable button");
+  if (captureMode === "empty") {
+    assert.equal(byId.captureDownload.disabled, true, "Download is disabled with no captured streams");
+    assert.equal(byId.captureList.childNodes.length, 0);
+    const before = sent.length;
+    await byId.captureDownload.fire("click");
+    assert.equal(sent.length, before, "a disabled Download sends nothing");
+  } else {
+    assert.equal(byId.captureDownload.disabled, false);
+    assert.equal(byId.captureList.hidden, true, "capture list starts collapsed");
+    assert.equal(byId.captureList.childNodes.length, captureMode === "single" ? 1 : 2);
+    assert.equal(byId.captureDownload.getAttribute("aria-expanded"), "false");
+    const before = sent.length;
+    await byId.captureDownload.fire("click");
+    const after = sent.slice(before);
+    if (captureMode === "single") {
+      assert.equal(byId.captureList.hidden, true, "single entry keeps the list as-is");
+      assert.equal(byId.captureDownload.getAttribute("aria-expanded"), "false");
+      assert.equal(after.filter((m) => m.type === "download").length, 1);
+      assert.equal(after.filter((m) => m.type === "bulkDownload").length, 0);
+    } else {
+      assert.equal(byId.captureList.hidden, false, "Download must reveal the list");
+      assert.equal(byId.captureDownload.getAttribute("aria-expanded"), "true");
+      const batches = after.filter((m) => m.type === "bulkDownload");
+      assert.equal(batches.length, 1, "one batch, never duplicate per-item downloads");
+      assert.equal(batches[0].items.length, 2);
+      assert.ok(!after.some((m) => m.type === "download"));
+      await byId.captureDownload.fire("click");
+      assert.equal(byId.captureList.hidden, false, "a second press keeps the list open");
+      assert.equal(sent.filter((m) => m.type === "bulkDownload").length, 1,
+        "a second press must not resend the same capture batch");
+    }
+  }
+
   console.log("popup ok");
 }
 
@@ -272,16 +318,17 @@ class ExtensionPopupUiTest(unittest.TestCase):
         if not self.node:
             self.skipTest("node is required for the popup UI harness")
 
-    def _run_popup(self):
+    def _run_popup(self, capture_mode="multi"):
         with tempfile.TemporaryDirectory() as tmp:
             harness = Path(tmp) / "popup_ui_harness.js"
             harness.write_text(HARNESS, encoding="utf-8")
+            env = dict(os.environ, MYDM_CAPTURE_MODE=capture_mode)
             try:
                 proc = subprocess.run(
                     [self.node, str(harness), str(EXTENSION / "popup.js"),
                      str(EXTENSION / "popup.html")],
                     capture_output=True, encoding="utf-8", errors="replace",
-                    timeout=60)
+                    timeout=60, env=env)
             except subprocess.TimeoutExpired as exc:
                 stdout = exc.stdout or ""
                 stderr = exc.stderr or ""
@@ -298,6 +345,17 @@ class ExtensionPopupUiTest(unittest.TestCase):
     def test_popup_ui_contract(self):
         self._run_popup()
 
+    def test_popup_capture_download_reveals_list(self):
+        # Multiple captured files: Download must show the list as well.
+        self._run_popup("multi")
+
+    def test_popup_capture_single_entry_stays_collapsed(self):
+        # One captured file keeps the old download-only behavior.
+        self._run_popup("single")
+
+    def test_popup_capture_download_disabled_when_empty(self):
+        self._run_popup("empty")
+
     def test_popup_sources_drop_http_app_link(self):
         popup_js = (EXTENSION / "popup.js").read_text(encoding="utf-8")
         popup_html = (EXTENSION / "popup.html").read_text(encoding="utf-8")
@@ -309,6 +367,9 @@ class ExtensionPopupUiTest(unittest.TestCase):
         self.assertIn("Native messaging host", popup_js)
         self.assertIn("role=\"status\"", popup_html)
         self.assertIn("id=\"recentSkips\"", popup_html)
+        self.assertIn("id=\"captureList\"", popup_html)
+        self.assertIn("id=\"captureDownload\"", popup_html)
+        self.assertIn("aria-expanded", popup_html)
 
     def test_content_size_contract(self):
         content = (EXTENSION / "content.js").read_text(encoding="utf-8")
@@ -337,6 +398,17 @@ class ExtensionPopupUiTest(unittest.TestCase):
         self.assertIn("'MyDM host did not accept the request'", content)
         self.assertIn("MyDM host accepted ${", content)
         self.assertNotIn("sizes.set(", content)
+        # Active-file tracking keeps only the playing file's streams.
+        for token in ("refreshActiveMedia", "belongsToActiveMedia", "mediaFileKey",
+                      "watchNavigation", "type: 'activeMedia'"):
+            self.assertIn(token, content)
+        # Download always reveals the capture list when more than one file is
+        # captured; it never toggles the list closed again.
+        start = content.index("function primaryDownload(")
+        end = content.index("\n  }", start)
+        body = content[start:end]
+        self.assertIn("showDropdown(element, btn)", body)
+        self.assertNotIn("toggleDropdown(element, btn)", body)
 
     def test_content_manifest_detected_by_mime_not_only_suffix(self):
         content = (EXTENSION / "content.js").read_text(encoding="utf-8")

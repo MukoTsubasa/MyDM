@@ -1232,6 +1232,160 @@ function noteMediaRequest(tabId, url, contentType) {
   return entry;
 }
 
+/* IDM-style active-stream capture list, per tab.
+ *
+ * The content script reports the actively playing media element and its
+ * currentSrc.  Only streams that belong to that same file enter the list: a
+ * quality/source switch keeps the earlier qualities of the file and adds the
+ * newly selected stream (deduped by URL + quality), while unrelated
+ * background/ad media is ignored.  Navigation resets the tab's list.
+ * Entries hold only http(s) URLs already observed by the worker. */
+const CAPTURE_LIST_CAP = 40;
+const activeMediaByTab = new Map(); // tabId -> { elementKey, url, fileKey, time }
+const captureListByTab = new Map(); // tabId -> { fileKey, seen: Set, entries: [], time }
+
+function mediaQuality(url) {
+  let path = String(url || '');
+  try {
+    const u = new URL(path);
+    path = u.pathname;
+  } catch (e) { /* keep the raw text */ }
+  let m = /(?:^|[^0-9])(\d{3,4})p(?:[^0-9]|$)/i.exec(path);
+  if (m) return m[1] + 'p';
+  m = /(?:^|[^0-9])(\d{3,4})x(\d{3,4})(?:[^0-9]|$)/.exec(path);
+  return m ? m[2] + 'p' : '';
+}
+
+// A file key ignores quality tokens and the file name, so 480p/720p variants
+// of one movie compare equal while a different directory/origin does not.
+function mediaFileKey(url) {
+  try {
+    const u = new URL(String(url || ''));
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') return '';
+    const QUALITY = /(?:\d{3,4}p|\d{3,4}x\d{3,4}|\d{3,4}kbps)/gi;
+    const path = u.pathname.replace(/\/+$/, '');
+    const slash = path.lastIndexOf('/');
+    // Directory only: quality variants (and master/variant playlists) of one
+    // file usually share it, while another origin or media directory does not.
+    const dir = (slash >= 0 ? path.slice(0, slash) : '')
+      .replace(QUALITY, '').replace(/\/+/g, '/').replace(/\/+$/, '');
+    return u.origin + dir;
+  } catch (e) { return ''; }
+}
+
+function resetCaptureList(tabId) {
+  activeMediaByTab.delete(tabId);
+  captureListByTab.delete(tabId);
+}
+
+function activeMediaFor(tabId) {
+  // Kept until navigation, a tab close or an explicit reset: a paused video
+  // is still the active file and must not lose its captured qualities.
+  return activeMediaByTab.get(tabId) || null;
+}
+
+// Keep `seen` exactly in step with `entries`: eviction drops only the removed
+// entry's dedupe key, never every quality sharing the same URL.
+function evictCaptureEntries(list) {
+  while (list.entries.length > CAPTURE_LIST_CAP) list.entries.shift();
+  const seen = new Set();
+  for (const entry of list.entries) seen.add(entry.url + '|' + entry.quality);
+  list.seen = seen;
+}
+
+function offerCapture(tabId, url, meta) {
+  if (typeof tabId !== 'number' || tabId < 0) return null;
+  const active = activeMediaFor(tabId);
+  if (!active) return null; // no active video: legacy detection stays in charge
+  const u = parseUrl(url);
+  if (!u) return null;
+  const fileKey = mediaFileKey(u.href);
+  if (active.fileKey && fileKey && active.fileKey !== fileKey) return null; // unrelated
+  if (!active.fileKey && fileKey) active.fileKey = fileKey;
+  const quality = mediaQuality(u.href);
+  const dedupe = u.href + '|' + quality;
+  let list = captureListByTab.get(tabId);
+  if (!list) {
+    list = { fileKey: active.fileKey || fileKey || '', seen: new Set(), entries: [], time: Date.now() };
+    captureListByTab.set(tabId, list);
+  }
+  if (!list.fileKey && (active.fileKey || fileKey)) list.fileKey = active.fileKey || fileKey;
+  if (list.seen.has(dedupe)) return null;
+  list.seen.add(dedupe);
+  list.entries.push({
+    url: u.href,
+    quality,
+    label: quality || (meta && meta.label) || '',
+    filename: u.pathname.split('/').pop() || '',
+    time: Date.now()
+  });
+  evictCaptureEntries(list);
+  list.time = Date.now();
+  return list.entries[list.entries.length - 1];
+}
+
+function setActiveMedia(tabId, message) {
+  if (typeof tabId !== 'number' || tabId < 0) return null;
+  if (!message || message.reset || !message.url) {
+    resetCaptureList(tabId);
+    return null;
+  }
+  const fileKey = mediaFileKey(message.url);
+  const elementKey = String(message.elementKey || '');
+  const prev = activeMediaByTab.get(tabId);
+  // Same element and same file family (or an unknown/blob source) means a
+  // quality switch: keep the file's earlier qualities. A different element or
+  // media directory is a different file and starts a fresh list.
+  const sameFile = !!prev &&
+    prev.elementKey === elementKey &&
+    (!prev.fileKey || !fileKey || prev.fileKey === fileKey);
+  activeMediaByTab.set(tabId, {
+    elementKey,
+    url: message.url,
+    fileKey,
+    time: Date.now()
+  });
+  let list = captureListByTab.get(tabId);
+  if (!list || !sameFile) {
+    // A different file: the previous file's qualities are no longer relevant.
+    list = { fileKey: fileKey || (prev && prev.fileKey) || '', seen: new Set(), entries: [], time: Date.now() };
+    captureListByTab.set(tabId, list);
+  }
+  const active = activeMediaByTab.get(tabId);
+  if (!list.fileKey && fileKey) list.fileKey = fileKey;
+  if (!active.fileKey && list.fileKey) active.fileKey = list.fileKey;
+  // The selected source itself is a stream of the active file.
+  offerCapture(tabId, message.url, { source: 'currentSrc' });
+  return active;
+}
+
+function captureListFor(tabId) {
+  const list = captureListByTab.get(tabId);
+  return list ? list.entries.slice() : [];
+}
+
+try {
+  if (chrome.tabs && chrome.tabs.onUpdated) {
+    chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
+      if (!changeInfo) return;
+      // SPA navigations report a new URL; a real load reports 'loading'.
+      if (changeInfo.status === 'loading' || typeof changeInfo.url === 'string') {
+        resetCaptureList(tabId);
+      }
+    });
+  }
+  if (chrome.tabs && chrome.tabs.onRemoved) {
+    chrome.tabs.onRemoved.addListener((tabId) => resetCaptureList(tabId));
+  }
+} catch (e) { /* tabs API unavailable */ }
+try {
+  if (chrome.webNavigation && chrome.webNavigation.onCommitted) {
+    chrome.webNavigation.onCommitted.addListener((details) => {
+      if (details && details.frameId === 0) resetCaptureList(details.tabId);
+    });
+  }
+} catch (e) { /* webNavigation unavailable */ }
+
 try {
   chrome.webRequest.onHeadersReceived.addListener((details) => {
     if (typeof details.tabId !== 'number' || details.tabId < 0) return;
@@ -1252,6 +1406,12 @@ try {
         const pair = noteMediaRequest(details.tabId, details.url, contentType);
         if (!pair) return;
         if (!viableMedia(details.url, contentType)) return;
+        // Once the content script has reported the actively playing file,
+        // only its streams are captured; unrelated background/ad media is
+        // dropped. With no active media the legacy detection is unchanged.
+        const active = activeMediaFor(details.tabId);
+        const captured = offerCapture(details.tabId, details.url, { contentType });
+        if (active && !captured) return;
         if (seenMedia(details.tabId, details.url)) return;
         const watched = typeof RequestWatcher.find === 'function'
           ? RequestWatcher.find(details.url) : null;
@@ -1336,6 +1496,10 @@ async function tryPairHls(tabId, url) {
   const observed = RequestWatcher.findObserved(tabId, u.href);
   if (!observed) return; // never relay a body without a real 2xx response
   hlsBodies.delete(key); // one-shot
+
+  // With a reported active file, a playlist from another file (background or
+  // ad player) is never enqueued. Duplicates are already in the capture list.
+  if (activeMediaFor(tabId) && !offerCapture(tabId, u.href, { source: 'hlsBody' })) return;
 
   const ctx = await tabContext(tabId, observed.initiator || '');
   const pair = currentMediaPair(tabId);
@@ -1694,6 +1858,24 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           storeHlsBody(tabId, message.url, message.body);
           tryPairHls(tabId, message.url);
           sendResponse({ ok: true });
+          break;
+        }
+        case 'activeMedia': {
+          // The content script tracks which <video>/<audio> is actually
+          // playing and reports its currentSrc; a reset clears the tab.
+          const tabId = (senderTab && typeof senderTab.id === 'number')
+            ? senderTab.id
+            : (typeof message.tabId === 'number' ? message.tabId : -1);
+          if (message.reset) resetCaptureList(tabId);
+          else setActiveMedia(tabId, message);
+          sendResponse({ ok: true });
+          break;
+        }
+        case 'captureList': {
+          const tabId = (typeof message.tabId === 'number')
+            ? message.tabId
+            : (senderTab && typeof senderTab.id === 'number' ? senderTab.id : -1);
+          sendResponse({ ok: true, items: captureListFor(tabId) });
           break;
         }
         case 'ping': {

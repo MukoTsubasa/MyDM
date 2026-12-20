@@ -261,8 +261,9 @@ class SourceInvariantTests(unittest.TestCase):
         progress = progress[:progress.index("bool start(long long id);")]
         self.assertRegex(
             progress,
-            r"close_progress_window\(existing->second\);\s*"
-            r"progress_windows\.erase\(existing\);\s*"
+            r"if \(existing != progress_windows\.end\(\)\) \{\s*"
+            r"ui_dialogs2::close_progress_window\(existing->second\);\s*"
+            r"progress_windows\.erase\(existing\);\s*\}\s*"
             r"show_download_error\(this, row\);\s*continue;")
         self.assertIn("error_shown.erase(row.id)", progress)
 
