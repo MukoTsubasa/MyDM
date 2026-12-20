@@ -226,3 +226,28 @@ Connect/resume brief (partial):
   refresh matcher (C). These need deeper changes to `run_download_once` and the
   progress UI than fit this pass; the pure decisions above are the seam they
   will use.
+
+## 20 December 2026 — connect/Send-GET loop (A3/B/C wiring)
+
+- A3: origin-leg headers/cookies are stored per job (`capture_origin_headers_*`,
+  `capture_origin_cookies_*`), replayed only on the durable first hop (a local
+  row copy, never persisted), and deleted with the job. Hint attempts keep the
+  final-leg evidence. The transfer's cross-origin filter still drops
+  Cookie/Authorization on later hops.
+- B: `run_download` wraps the durable attempt in a bounded Connecting ->
+  Send GET loop (`kConnectAttempts = 4`, backoff 1/2/4 s, Retry-After capped at
+  30 s, stop polled every 50 ms). The Status column shows an in-memory overlay
+  ("Connecting...", "Send GET (k/4)") that masks the transient `error` between
+  passes and disappears once payload arrives or the job ends; it is never
+  persisted. Expiry-class failures fall through to the existing single
+  `refresh_expired_link`; disk/IO/integrity/http-fatal/pinning do not loop.
+  Queue-level backoff still runs only after `run_download` returns.
+- C: the refresh wait already matches on `link_parity::fingerprint(row.url)`
+  (signed query ignored), so `same_resource_candidate` was left unwired as
+  equivalent; a successful refresh now clears the stale signed hint.
+- Remaining: the interactive accept path does not yet replace the stored
+  origin evidence from the fresh DTO (C2 second half); the loop diagnostic is
+  the attempt counter in the phase text, not a separate tooltip.
+- Verified: zig syntax check (no new warnings) and source-invariant tests
+  (`tests/test_native_connect_phase.py`) plus the http/link/capture fixtures.
+  The loop's real network behaviour is Windows/EXE-only and not run here.

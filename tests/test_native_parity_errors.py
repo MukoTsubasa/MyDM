@@ -139,7 +139,7 @@ class SourceInvariantTests(unittest.TestCase):
         # one refresh retry -- each bounded to a single call.
         self.assertEqual(run.count("run_download_once("), 3)
         self.assertEqual(run.count("run_download_once(app, id, stop, hint)"), 1)
-        self.assertEqual(run.count("if (refreshable_error(row))"), 1)
+        self.assertEqual(run.count("refreshable_error(row)"), 1)
 
     def test_peer_progress_is_fresh_per_attempt_and_busy_retry_is_bounded(self):
         transfer = self.text[self.text.index("SegmentResult transfer_segment("):]

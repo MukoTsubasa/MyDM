@@ -2163,6 +2163,21 @@ public:
             ok = sql.sqlite3_step(st) == SQLITE_DONE;
         }
         if (st) sql.sqlite3_finalize(st);
+        // Per-job metadata (signed hint + origin evidence) goes with the job.
+        if (ok) {
+            sqlite3_stmt* cleanup = nullptr;
+            ok = sql.sqlite3_prepare_v2(db,
+                "DELETE FROM native_settings WHERE key IN (?,?,?,?)", -1,
+                &cleanup, nullptr) == SQLITE_OK;
+            if (ok) {
+                bind_text_value(cleanup, 1, capture_parity::signed_hint_key(id));
+                bind_text_value(cleanup, 2, capture_parity::signed_hint_time_key(id));
+                bind_text_value(cleanup, 3, capture_parity::origin_headers_key(id));
+                bind_text_value(cleanup, 4, capture_parity::origin_cookies_key(id));
+                ok = sql.sqlite3_step(cleanup) == SQLITE_DONE;
+            }
+            if (cleanup) sql.sqlite3_finalize(cleanup);
+        }
         if (!ok) { exec("ROLLBACK"); return false; }
         if (!exec("COMMIT")) { exec("ROLLBACK"); return false; }
         return true;
@@ -3397,6 +3412,40 @@ struct App {
     // Stage-L: per-task progress windows, drop target, site logins (DPAPI),
     // toolbar customization and update-check state.
     std::map<long long, ui_dialogs2::ProgressWindow> progress_windows;
+    // In-memory Connecting / Send GET overlay (never persisted). kind: 0 none,
+    // 1 connecting, 2 send_get. baseline is row.done when the attempt began, so
+    // the overlay hides once payload bytes arrive.
+    struct ConnectPhase { int kind = 0; int attempt = 0; int max = 0; long long baseline = 0; };
+    std::mutex connect_phase_mutex;
+    std::map<long long, ConnectPhase> connect_phases;
+    void set_connect_phase(long long id, int kind, int attempt = 0, int max = 0,
+                           long long baseline = -1) {
+        std::lock_guard<std::mutex> lock(connect_phase_mutex);
+        auto it = connect_phases.find(id);
+        ConnectPhase next{kind, attempt, max,
+            baseline >= 0 ? baseline : (it != connect_phases.end() ? it->second.baseline : 0)};
+        if (it != connect_phases.end() && it->second.kind == next.kind &&
+            it->second.attempt == next.attempt && it->second.max == next.max &&
+            it->second.baseline == next.baseline)
+            return;
+        if (kind == 0) connect_phases.erase(id); else connect_phases[id] = next;
+        if (window) PostMessageW(window, WM_UPDATED, 0, 0);
+    }
+    ConnectPhase connect_phase(long long id) {
+        std::lock_guard<std::mutex> lock(connect_phase_mutex);
+        auto it = connect_phases.find(id);
+        return it == connect_phases.end() ? ConnectPhase{} : it->second;
+    }
+    static std::wstring connect_phase_text(const ConnectPhase& phase) {
+        if (phase.kind == 1) return L"Connecting\u2026";
+        if (phase.kind == 2) {
+            if (phase.attempt <= 1) return L"Send GET";
+            std::wstring text = L"Send GET (" + std::to_wstring(phase.attempt) +
+                                L"/" + std::to_wstring(phase.max) + L")";
+            return text;
+        }
+        return L"";
+    }
     ui_dialogs2::DropTargetWindow drop_window;
     std::vector<credential_store::CredentialEntry> site_logins;
     std::vector<std::wstring> toolbar_order;
@@ -3805,6 +3854,14 @@ struct App {
                 wchar_t buf[32];
                 swprintf(buf, 32, L"%.2f%%", pct);
                 status_text = buf;
+            }
+            // Connecting / Send GET overlay masks the status (and the transient
+            // 'error' written between loop passes) until payload bytes arrive.
+            if (!row.legacy) {
+                ConnectPhase phase = connect_phase(row.id);
+                if (phase.kind != 0 && row.status != L"completed" &&
+                    (row.done <= phase.baseline || row.status == L"error"))
+                    status_text = connect_phase_text(phase);
             }
             if (!row.legacy && pending_removals.count(row.id))
                 status_text = L"Removing…";
@@ -7718,6 +7775,22 @@ void run_download_once(App* app, long long id, std::atomic<bool>& stop,
     Row row = db.find(id);
     if (row.id != id) return;
     if (!url_override.empty()) row.url = url_override;
+    // Durable attempt (no hint): replay the origin-leg evidence if it was
+    // stored. Hint attempts keep the final-leg evidence. The transfer's own
+    // cross-origin filter still drops Cookie/Authorization on later hops.
+    if (url_override.empty()) {
+        const std::wstring stored =
+            db.setting(capture_parity::origin_headers_key(id).c_str());
+        const std::wstring cookies =
+            db.setting(capture_parity::origin_cookies_key(id).c_str());
+        if (!stored.empty() || !cookies.empty()) {
+            row.headers = stored;
+            if (!cookies.empty() && cookies.size() <= 8192 &&
+                cookies.find_first_of(L"\r\n") == std::wstring::npos &&
+                cookies.find(L'\0') == std::wstring::npos)
+                row.headers += L"Cookie: " + cookies + L"\r\n";
+        }
+    }
     {
         std::wstring url_path = row.url.substr(0, row.url.find_first_of(L"?#"));
         if (ends_with_ci(row.filename, L".m3u8") || ends_with_ci(row.filename, L".mpd") ||
@@ -7988,6 +8061,8 @@ std::wstring header_value(const std::wstring& headers, const wchar_t* name) {
         ? std::wstring::npos : end - pos);
 }
 
+void clear_signed_hint(Store& db, long long id); // defined with the hint accessors
+
 bool refresh_expired_link(App* app, Row& row, Store& db, std::atomic<bool>& stop) {
     // The job's captured source page wins; the Referer header is the
     // fallback for rows that only carry headers (Python refresh_from_source).
@@ -8100,6 +8175,9 @@ bool refresh_expired_link(App* app, Row& row, Store& db, std::atomic<bool>& stop
         return false;
     }
     row.url = best_url;
+    // The old signed hint pointed at the expired link: drop it so the next
+    // resume replays the refreshed durable request.
+    clear_signed_hint(db, row.id);
     if (!preserve) {
         row.validator.clear();
         row.done = row.size = 0;
@@ -8139,7 +8217,6 @@ bool refreshable_error(const Row& row) {
 
 void run_download(App* app, long long id, std::atomic<bool>& stop) {
     // Signed-link hint fast path: a fresh captured final URL is tried first.
-    // Exactly one hint attempt and one durable re-resolve per start/resume.
     std::wstring hint;
     {
         Store db(app->native_path);
@@ -8147,19 +8224,62 @@ void run_download(App* app, long long id, std::atomic<bool>& stop) {
         if (row.id == id && row.origin == L"captured" && !stop)
             hint = fresh_signed_hint(db, id);
     }
-    run_download_once(app, id, stop, hint);
+    // Stop-aware wait: never a tight spin, and Pause/Stop interrupts <=50 ms.
+    auto wait_interruptible = [&](int millis) {
+        for (int waited = 0; waited < millis; waited += 50) {
+            if (stop || app->shutdown) return false;
+            Sleep(std::min(50, millis - waited));
+        }
+        return !(stop || app->shutdown);
+    };
+
+    bool run_durable = true;
     if (!hint.empty()) {
+        app->set_connect_phase(id, 1, 1, http_parity::kConnectAttempts);
+        run_download_once(app, id, stop, hint);
+        app->set_connect_phase(id, 0);
         Store db(app->native_path);
         Row row = db.find(id);
         if (row.status == L"error") {
-            // Any failed hint attempt drops it (one shot); a refreshable one
-            // (401/403/410 -> AUTH_REQUIRED/NEEDS_REFRESH) also retries ONCE
-            // through the durable URL, which re-resolves a fresh signed link.
+            // A failed hint is dropped; only an expiry-class failure retries
+            // through the durable URL (which re-resolves a fresh link).
             clear_signed_hint(db, id);
-            if (refreshable_error(row))
-                run_download_once(app, id, stop);
+            run_durable = refreshable_error(row);
+        } else {
+            run_durable = false; // completed or paused
         }
     }
+
+    if (run_durable && !stop && !app->shutdown) {
+        // Connecting -> Send GET loop around the durable attempt. Each pass
+        // replays the original GET so the server can mint a fresh signed link.
+        // Bounded by kConnectAttempts; queue-level retry stays outside this.
+        for (int attempt = 1; attempt <= http_parity::kConnectAttempts;
+             ++attempt) {
+            if (stop || app->shutdown) break;
+            Store db(app->native_path);
+            Row before = db.find(id);
+            app->set_connect_phase(id, attempt == 1 ? 1 : 2, attempt,
+                                   http_parity::kConnectAttempts, before.done);
+            run_download_once(app, id, stop);
+            if (stop || app->shutdown) break;
+            Store after(app->native_path);
+            Row row = after.find(id);
+            if (row.status != L"error") break; // completed or paused
+            const bool expiry = row.error_code == L"NEEDS_REFRESH" ||
+                                row.error_code == L"AUTH_REQUIRED";
+            const bool transient = row.error_code == L"HTTP_RETRYABLE" ||
+                                   row.error_code == L"ERROR";
+            // Fatal (disk/io/integrity/http_fatal/pinning) is not retried.
+            if (!expiry && !transient) break;
+            if (attempt == http_parity::kConnectAttempts) break;
+            if (!wait_interruptible(
+                    http_parity::connect_backoff_ms(attempt - 1)))
+                break;
+        }
+        app->set_connect_phase(id, 0);
+    }
+
     // Retry once with a fresh source-page link, and ONLY for an expired link
     // or a required sign-in. Disk, fatal HTTP, range, integrity and generic
     // network errors are not recoverable this way (Python run(): error_code
@@ -9911,11 +10031,13 @@ struct Capture {
     // `url` is the durable pre-redirect URL; `final_url` is a signed-link hint
     // kept only as metadata (never the sole persisted job URL).
     std::wstring url, final_url, filename, headers, referer, tab_url;
+    // Origin-leg replay block (durable URL), separate from `headers` (final leg).
+    std::wstring origin_headers;
     // Facts surfaced for the File Info prompt (Task 4): captured source page,
     // description (explicit payload description, else tab title), category,
     // and the reported file size.
     std::wstring source_url, description, category;
-    std::string cookies, capture_id, method, mime_type;
+    std::string cookies, origin_cookies, capture_id, method, mime_type;
     long long file_size = 0;
     bool has_file_size = false, observed = false, manual = false;
     bool has_manifest = false;
@@ -10037,6 +10159,17 @@ std::string normalize_capture(const Json& source, Capture& out,
     out.category = wide(fields.string("category"));
     out.headers = wide(capture_parity::replay_headers(
         captured.request_headers, captured.referer, captured.cookies));
+    out.origin_cookies = captured.origin_cookies;
+    {
+        // Origin-leg block: its own Referer (the captured page), no cookie here
+        // (kept separately so it is only ever sent to the durable origin).
+        std::string origin_referer;
+        auto referer = captured.origin_request_headers.find("referer");
+        if (referer != captured.origin_request_headers.end())
+            origin_referer = referer->second;
+        out.origin_headers = wide(capture_parity::replay_headers(
+            captured.origin_request_headers, origin_referer, ""));
+    }
     if (!captured.filename.empty() && wide(captured.filename).empty())
         return "invalid file name";
     if (!captured.filename.empty()) {
@@ -10140,6 +10273,13 @@ std::string enqueue_capture(Store& store, const Capture& capture,
                 capture_parity::signed_hint_time_key(id).c_str(),
                 std::to_wstring(static_cast<long long>(epoch_seconds())));
         }
+        // Origin-leg evidence is bound to the durable URL, not the hint.
+        if (id && !capture.origin_headers.empty())
+            store.set_setting(capture_parity::origin_headers_key(id).c_str(),
+                              capture.origin_headers);
+        if (id && !capture.origin_cookies.empty())
+            store.set_setting(capture_parity::origin_cookies_key(id).c_str(),
+                              wide(capture.origin_cookies));
     }
     if (!id) return "could not persist capture";
     Row saved_row = store.find(id);

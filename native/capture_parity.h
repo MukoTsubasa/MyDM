@@ -136,6 +136,13 @@ inline std::string signed_hint_key(long long id) {
 inline std::string signed_hint_time_key(long long id) {
     return "capture_final_url_time_" + std::to_string(id);
 }
+// Origin-leg evidence bound to the durable URL (never the signed hint).
+inline std::string origin_headers_key(long long id) {
+    return "capture_origin_headers_" + std::to_string(id);
+}
+inline std::string origin_cookies_key(long long id) {
+    return "capture_origin_cookies_" + std::to_string(id);
+}
 // A hint is usable only when it was captured in the past and is within the
 // TTL. Missing (0), future or stale timestamps are never fresh.
 inline bool signed_hint_fresh(long long captured_at, long long now,

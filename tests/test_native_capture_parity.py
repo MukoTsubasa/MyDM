@@ -282,7 +282,7 @@ class NativeCaptureParityTests(unittest.TestCase):
         # existing browser-assisted refresh.
         self.assertIn("fresh_signed_hint(db, id)", run)
         self.assertIn("run_download_once(app, id, stop, hint)", run)
-        self.assertIn("if (refreshable_error(row))", run)
+        self.assertIn("refreshable_error(row)", run)
         self.assertIn("clear_signed_hint(db, id)", run)
         self.assertEqual(run.count("refresh_expired_link("), 1)
         self.assertEqual(run.count("run_download_once("), 3)
