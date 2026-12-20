@@ -14,6 +14,7 @@ MAIN = (ROOT / "native" / "main.cpp").read_text(encoding="utf-8")
 HARNESS = r"""
 #include "download_tuning.h"
 #include "download_trace.h"
+#include "host_profile.h"
 #include <cassert>
 #include <iostream>
 
@@ -103,6 +104,32 @@ int main() {
     auto two = download_trace::stall_stats(
         {{0, 0}, {250, 5}, {750, 5}, {1000, 9}, {1500, 9}});
     assert(two.stalls == 2 && two.stalled_ms == 1250);
+
+    // Learned host profile: tri-state merge, EWMA, TTL, cap, roundtrip.
+    using namespace host_profile;
+    Facts facts;
+    facts.needs_referer = Tri::unknown;
+    facts = infer_necessity(facts, {{true, true, false, false, true}});
+    assert(facts.needs_referer == Tri::yes);
+    facts.needs_referer = merge(facts.needs_referer, Tri::unknown);
+    assert(facts.needs_referer == Tri::yes);
+    assert(ewma(0.0, 1000.0) == 1000.0);
+    assert(ewma(1000.0, 2000.0) == 1300.0);
+    assert(expired(0, 1000, 100));
+    assert(!expired(950, 1000, 100));
+    assert(cooldown_ready(1000, 0, 30));
+    assert(!cooldown_ready(1000, 990, 30));
+    assert(bounded_rows(300, 256) == 256);
+    Facts saved = facts;
+    saved.safe_connections = 4;
+    saved.link_lifetime_ms = 12345;
+    saved.successes = 3;
+    saved.failures = 1;
+    saved.updated_ms = 777;
+    Facts loaded;
+    assert(parse(serialize(saved), loaded));
+    assert(loaded.needs_referer == Tri::yes && loaded.safe_connections == 4);
+    assert(loaded.link_lifetime_ms == 12345 && loaded.updated_ms == 777);
 
     // Summary arithmetic.
     assert(download_trace::percentile({}, 50) == 0);

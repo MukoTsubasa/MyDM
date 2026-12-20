@@ -71,6 +71,7 @@
 #include "popup_geometry.h"
 #include "download_tuning.h"
 #include "download_trace.h"
+#include "host_profile.h"
 #include <functional>
 #include <set>
 #include <array>
@@ -372,7 +373,10 @@ public:
                 "CREATE TABLE IF NOT EXISTS native_settings("
                 "key TEXT PRIMARY KEY, value TEXT NOT NULL);"
                 "CREATE TABLE IF NOT EXISTS native_hidden_history("
-                "key TEXT PRIMARY KEY NOT NULL);",
+                "key TEXT PRIMARY KEY NOT NULL);"
+                "CREATE TABLE IF NOT EXISTS native_host_profiles("
+                "host TEXT PRIMARY KEY, facts TEXT NOT NULL,"
+                "updated_at INTEGER NOT NULL DEFAULT 0);",
                 nullptr, nullptr, nullptr);
             // An existing preview database may contain duplicates. Keep it
             // untouched if so; new databases get atomic path reservations.
@@ -733,6 +737,54 @@ public:
         bool ok = sql.sqlite3_step(st) == SQLITE_DONE;
         sql.sqlite3_finalize(st);
         return ok;
+    }
+    // Learned host facts: hostnames and small counters only, never URLs.
+    host_profile::Facts host_profile_for(const std::wstring& host) {
+        host_profile::Facts facts;
+        if (!db || host.empty()) return facts;
+        sqlite3_stmt* st = nullptr;
+        if (sql.sqlite3_prepare_v2(db,
+                "SELECT facts,updated_at FROM native_host_profiles WHERE host=?",
+                -1, &st, nullptr) != SQLITE_OK) return facts;
+        bind_text_value(st, 1, utf8(host));
+        if (sql.sqlite3_step(st) == SQLITE_ROW) {
+            host_profile::parse(std::string(text(st, 0)), facts);
+            facts.updated_ms = sql.sqlite3_column_int64(st, 1);
+        }
+        sql.sqlite3_finalize(st);
+        return facts;
+    }
+    bool save_host_profile(const std::wstring& host,
+                           const host_profile::Facts& facts) {
+        if (!db || host.empty()) return false;
+        sqlite3_stmt* st = nullptr;
+        if (sql.sqlite3_prepare_v2(db,
+                "INSERT OR REPLACE INTO native_host_profiles(host,facts,updated_at)"
+                " VALUES(?,?,?)", -1, &st, nullptr) != SQLITE_OK) return false;
+        bind_text_value(st, 1, utf8(host));
+        bind_text_value(st, 2, host_profile::serialize(facts));
+        sql.sqlite3_bind_int64(st, 3, facts.updated_ms);
+        const bool ok = sql.sqlite3_step(st) == SQLITE_DONE;
+        sql.sqlite3_finalize(st);
+        return ok;
+    }
+    bool clear_host_profiles() {
+        return exec("DELETE FROM native_host_profiles");
+    }
+    // TTL + row cap keep the table small; entries hold no request detail.
+    bool prune_host_profiles(long long now_ms, long long ttl_ms, int cap) {
+        if (!db) return false;
+        sqlite3_stmt* st = nullptr;
+        if (sql.sqlite3_prepare_v2(db,
+                "DELETE FROM native_host_profiles WHERE updated_at<=?",
+                -1, &st, nullptr) != SQLITE_OK) return false;
+        sql.sqlite3_bind_int64(st, 1, now_ms - ttl_ms);
+        bool ok = sql.sqlite3_step(st) == SQLITE_DONE;
+        sql.sqlite3_finalize(st);
+        const std::string keep = "DELETE FROM native_host_profiles WHERE host NOT IN ("
+            "SELECT host FROM native_host_profiles ORDER BY updated_at DESC LIMIT " +
+            std::to_string(std::max(0, cap)) + ")";
+        return ok && exec(keep.c_str());
     }
     bool set_speed_limit(long long id, double bytes_per_second) {
         if (!db) return false;
@@ -3156,6 +3208,7 @@ constexpr int ID_URL = 101, ID_ADD = 102, ID_LIST = 103, ID_RESUME = 104,
               ID_PROMPT_EDIT = 201, ID_PROMPT_OK = 202, ID_PROMPT_CANCEL = 203,
               ID_DONE_OPEN = 301, ID_DONE_FOLDER = 302,
               ID_DONE_DONTSHOW = 303, ID_DONE_CLOSE = 304, ID_DONE_VERIFY = 305,
+              ID_CLEAR_HOST_PROFILES = 306,
               ID_THEME_DARK = 138,
               ID_COL_RATE = 210, ID_COL_ETA = 211, ID_COL_CATEGORY = 212,
               ID_SPEED_LIMITER_ON = 213, ID_SPEED_LIMITER_OFF = 214,
@@ -7205,10 +7258,14 @@ bool try_segmented(App* app, Row row, Store& db, std::atomic<bool>& stop) {
         if (!GetDiskFreeSpaceExW(folder.c_str(), &free, nullptr, nullptr) ||
             free.QuadPart < ULONGLONG(total))
             return fail(0, total, L"DISK", L"not enough free disk space");
-        // No per-host rule means no artificial cap: row.threads wins.
-        const int host_ceiling = download_tuning::connection_ceiling(
+        // No per-host rule means no artificial cap: row.threads wins. A
+        // learned safe ceiling may only lower it.
+        int host_ceiling = download_tuning::connection_ceiling(
             host_thread_limit(db, row.url, 32),
             app->adaptive_host_limit(url_host(row.url)));
+        const auto learned = db.host_profile_for(url_host(row.url));
+        if (learned.safe_connections > 0)
+            host_ceiling = std::min(host_ceiling, learned.safe_connections);
         long long allowed = std::min<long long>(host_ceiling,
                                                 total / (256 * 1024));
         int count = int(std::min<long long>(std::clamp(row.threads, 1, 32), allowed));
@@ -7334,8 +7391,11 @@ bool try_segmented(App* app, Row row, Store& db, std::atomic<bool>& stop) {
     // H5: the configured/per-host count wins; only a session step-down lowers
     // it, and there is no fixed cap for captured jobs.
     const int host_configured = host_thread_limit(db, row.url, 32);
-    const int host_ceiling = download_tuning::connection_ceiling(
+    int host_ceiling = download_tuning::connection_ceiling(
         host_configured, app->adaptive_host_limit(url_host(row.url)));
+    const auto learned = db.host_profile_for(url_host(row.url));
+    if (learned.safe_connections > 0)
+        host_ceiling = std::min(host_ceiling, learned.safe_connections);
     plan.host_configured = host_configured;
     plan.host_ceiling = host_ceiling;
     const int allowed = int(std::min<long long>(
@@ -8916,7 +8976,8 @@ void clear_signed_hint(Store& db, long long id) {
     db.set_setting(capture_parity::signed_hint_key(id).c_str(), L"");
     db.set_setting(capture_parity::signed_hint_time_key(id).c_str(), L"");
 }
-std::wstring fresh_signed_hint(Store& db, long long id) {
+std::wstring fresh_signed_hint(Store& db, long long id,
+                               double learned_lifetime_ms = 0.0) {
     const std::wstring url =
         db.setting(capture_parity::signed_hint_key(id).c_str());
     if (url.empty()) return L"";
@@ -8927,11 +8988,20 @@ std::wstring fresh_signed_hint(Store& db, long long id) {
     } catch (...) {
         captured_at = 0;
     }
-    if (!capture_parity::signed_hint_fresh(
-            captured_at, static_cast<long long>(epoch_seconds())) ||
+    const long long now = static_cast<long long>(epoch_seconds());
+    if (!capture_parity::signed_hint_fresh(captured_at, now) ||
         !valid_url(url)) {
         clear_signed_hint(db, id); // stale/invalid hints are dropped
         return L"";
+    }
+    // A learned link lifetime may only make us refresh EARLIER, never reuse a
+    // hint beyond the fixed TTL above.
+    if (learned_lifetime_ms > 0.0 && captured_at > 0) {
+        const double age_ms = double(now - captured_at) * 1000.0;
+        if (age_ms > learned_lifetime_ms * 0.8) {
+            clear_signed_hint(db, id);
+            return L"";
+        }
     }
     return url;
 }
@@ -8947,8 +9017,10 @@ void run_download(App* app, long long id, std::atomic<bool>& stop) {
     {
         Store db(app->native_path);
         Row row = db.find(id);
-        if (row.id == id && row.origin == L"captured" && !stop)
-            hint = fresh_signed_hint(db, id);
+        if (row.id == id && row.origin == L"captured" && !stop) {
+            const auto profile = db.host_profile_for(url_host(row.url));
+            hint = fresh_signed_hint(db, id, profile.link_lifetime_ms);
+        }
     }
     // Stop-aware wait: never a tight spin, and Pause/Stop interrupts <=50 ms.
     auto wait_interruptible = [&](int millis) {
@@ -8967,6 +9039,32 @@ void run_download(App* app, long long id, std::atomic<bool>& stop) {
         Store db(app->native_path);
         Row row = db.find(id);
         if (row.status == L"error") {
+            // Learn the observed age-at-expiry (EWMA) for this host. Only an
+            // expiry-class failure is evidence; the value can only make the
+            // next hint refresh earlier.
+            if (refreshable_error(row)) {
+                long long captured_at = 0;
+                try {
+                    captured_at = std::stoll(utf8(db.setting(
+                        capture_parity::signed_hint_time_key(id).c_str())));
+                } catch (...) {
+                    captured_at = 0;
+                }
+                const long long now = static_cast<long long>(epoch_seconds());
+                const double age_ms = double(std::max(0LL, now - captured_at)) * 1000.0;
+                const std::wstring host = url_host(row.url);
+                if (captured_at > 0 && !host.empty()) {
+                    auto facts = db.host_profile_for(host);
+                    facts.link_lifetime_ms = host_profile::ewma(
+                        facts.link_lifetime_ms, age_ms);
+                    facts.failures += 1;
+                    facts.updated_ms = now * 1000LL;
+                    db.save_host_profile(host, facts);
+                    db.prune_host_profiles(now * 1000LL,
+                                           host_profile::kTtlMs,
+                                           host_profile::kMaxRows);
+                }
+            }
             // A failed hint is dropped; only an expiry-class failure retries
             // through the durable URL (which re-resolves a fresh link).
             clear_signed_hint(db, id);
@@ -15717,6 +15815,8 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
         AppendMenuW(tools, MF_STRING, ID_STOP_ALL, L"Pause All");
         AppendMenuW(tools, MF_STRING, ID_STOP_ALL, L"Stop All");
         AppendMenuW(tools, MF_STRING, ID_CLEAR_COMPLETED, L"Delete All Completed");
+        AppendMenuW(tools, MF_STRING, ID_CLEAR_HOST_PROFILES,
+                    L"Clear Learned Host Profiles");
         AppendMenuW(tools, MF_SEPARATOR, 0, nullptr);
         AppendMenuW(tools, MF_STRING, ID_FIND, L"Find (Ctrl-F)");
         AppendMenuW(tools, MF_STRING, ID_FIND_NEXT, L"Find Next (F3)");
@@ -17217,6 +17317,18 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
                         MessageBoxW(hwnd, L"Could not remove a history entry.", L"MyDM",
                                     MB_ICONERROR);
                     app->refresh();
+                }
+                return 0;
+            }
+            if (LOWORD(wparam) == ID_CLEAR_HOST_PROFILES) {
+                if (MessageBoxW(hwnd,
+                        L"Forget the learned per-host download settings?",
+                        L"Clear learned hosts",
+                        MB_YESNO | MB_ICONQUESTION) == IDYES) {
+                    Store native(app->native_path);
+                    if (!native.clear_host_profiles())
+                        MessageBoxW(hwnd, L"Could not clear learned hosts.",
+                                    L"MyDM", MB_ICONERROR);
                 }
                 return 0;
             }
