@@ -358,3 +358,45 @@ Connect/resume brief (partial):
 - Remaining: the live 429 fixture where a running job converges to the new
   ceiling is not added; the pressure policy is covered by pure tests and the
   ceiling currently reshapes the next attempt/job rather than the running pool.
+
+## 20 December 2026 — progress taskbar window, signed-CDN matrix, host profile
+
+- Progress window: it is now an independent top-level window (no owner) with
+  `WS_EX_APPWINDOW`, so it has its own taskbar button and no longer stays above
+  the main GUI when that is maximized or clicked. `ITaskbarList3` shows the bar
+  on that button, yellow (`TBPF_PAUSED`) while paused, and clears on close.
+- Start Menu: the installer already creates `Uninstall MyDM.lnk` beside
+  `MyDM.lnk`; the installer test now asserts that exact entry instead of only
+  counting two links.
+- Signed-CDN matrix: the loopback server moved to
+  `tests/support/signed_cdn_fixture.py` with a `Mode` dataclass and
+  privacy-safe counters. The original four tests keep their meaning. Passing
+  modes: M2 (captured cookie reaches only the durable origin), M4 (UA/Origin
+  positive and negative), M5 (multi-hop Referer), M6 (no validators on a
+  captured stream), M7 (Range ignored), M8 (429 connection cap), M9
+  (mid-transfer drop), M10 (token expiry mid-body), M11 (non-static page fails
+  closed). M3 is skipped: per-connection re-resolution of a single-use signed
+  link is not implemented, so the app fails closed with `NEEDS_REFRESH` and
+  keeps the partial. M12 (tokenised HLS) is skipped: the HLS re-resolution path
+  is not wired into this fixture.
+- Captured provenance (A3): M2 and M6 run through the gated/pinned path using
+  the existing `MYDM_PRIVATE_HOST_FIXTURES` build and
+  `MYDM_NATIVE_ALLOW_PRIVATE_HOSTS=1`. A source test proves the hook is inside
+  that compile-time guard, and scans the release EXE to prove the environment
+  name is absent from it.
+- Real bug found by M7: the redirect reprobe rejected a range-ignoring 200,
+  turning a valid fallback into `reprobe_failed`. It now accepts a bounded 200
+  with a positive Content-Length so the existing redirect policy restarts zero
+  through the gated reset.
+- Learned host profile (partial): additive `native_host_profiles` table keyed
+  by hostname, storing only tri-state header facts, range/validator presence,
+  a safe connection count, EWMA link lifetime, success/failure counts and a
+  timestamp. TTL is 30 days, cap 256 rows, with a "Clear Learned Host
+  Profiles" Tools action. A learned lifetime can only make a signed hint
+  refresh earlier (80% of the EWMA), never extend the fixed TTL. A learned safe
+  connection count may only lower the configured count. Remaining: the
+  bounded header-necessity probe (B2) and the second-job header fixture tests
+  are not wired yet; no URL, path, token, cookie or header value is stored.
+- Windows CI: `.github/workflows/native-tests.yml` builds with `build.ps1`,
+  runs the signed-CDN fixtures first, then the native Python suite and Node
+  tests, and uploads logs/trace on failure.
