@@ -1929,7 +1929,7 @@ inline LRESULT CALLBACK file_properties_proc(HWND hwnd, UINT msg,
         source_is_link(state->input.source_url)) {
         // Hand cursor over the clickable source-page link.
         if (reinterpret_cast<HWND>(wparam) == GetDlgItem(hwnd, kPropsSource)) {
-            SetCursor(LoadCursorW(nullptr, IDC_HAND));
+            SetCursor(LoadCursorW(nullptr, MAKEINTRESOURCEW(32649))); // IDC_HAND
             return TRUE;
         }
     }

@@ -130,7 +130,7 @@ class PinnedSegmentProbeLiveTests(unittest.TestCase):
         self.assertEqual(count, 0)
         self.assertEqual(server.seen, [])
 
-    def test_redirect_reprobes_and_does_not_forward_cross_origin_header(self):
+    def test_captured_replay_redirect_reprobes_with_origin_only_referer(self):
         first, second = self.origin(), self.origin()
         first.redirect_to = f"http://127.0.0.1:{second.server_port}/file"
         run, target, count = self.resume(
@@ -143,7 +143,10 @@ class PinnedSegmentProbeLiveTests(unittest.TestCase):
                             r["referer"] == "https://secret.test/private"
                             for r in first.seen))
         self.assertTrue(any(r["range"] == "bytes=0-0" for r in second.seen))
-        self.assertTrue(all(r["referer"] is None for r in second.seen))
+        # Captured replay keeps browser-neutral headers, but the page path is
+        # never forwarded: a cross-origin hop gets the origin only.
+        self.assertTrue(all(r["referer"] == "https://secret.test/"
+                            for r in second.seen), second.seen)
 
     def test_same_origin_redirect_keeps_header_on_one_byte_probe(self):
         server = self.origin()

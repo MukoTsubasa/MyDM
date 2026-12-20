@@ -1795,7 +1795,7 @@ public:
     }
     struct SyncJob {
         long long id = 0;
-        std::wstring url, path, queue;
+        std::wstring url, path, queue, origin;
         long long size = 0;
         std::string etag, last_modified;
         double next_check = 0;
@@ -1806,9 +1806,9 @@ public:
         if (!db) return job;
         sqlite3_stmt* st = nullptr;
         if (sql.sqlite3_prepare_v2(db,
-                "SELECT url,path,queue,size,etag,last_modified,next_check "
-                "FROM native_jobs WHERE id=? AND status='completed'", -1,
-                &st, nullptr) != SQLITE_OK) return job;
+                "SELECT url,path,queue,size,etag,last_modified,next_check,"
+                "origin FROM native_jobs WHERE id=? AND status='completed'",
+                -1, &st, nullptr) != SQLITE_OK) return job;
         sql.sqlite3_bind_int64(st, 1, id);
         if (sql.sqlite3_step(st) == SQLITE_ROW) {
             job.id = id;
@@ -1819,6 +1819,7 @@ public:
             job.etag = text(st, 4);
             job.last_modified = text(st, 5);
             job.next_check = sql.sqlite3_column_double(st, 6);
+            job.origin = wide(text(st, 7));
             job.valid = true;
         }
         sql.sqlite3_finalize(st);
@@ -6271,6 +6272,8 @@ bool probe_hop_fetch(
             for (const auto& entry : replay_for(current))
                 req.headers.push_back(entry);
         } else {
+            // Captured replay: keep browser-neutral fields and reduce Referer
+            // to its origin on the new origin; drop credentials/session data.
             ProbeReplay replay = replay_for(current);
             std::wstring captured_referer;
             for (const auto& [name, value] : replay)
@@ -6348,7 +6351,8 @@ bool pinned_transfer_probe(const App* app, const Row& row,
                             bool replay_same_origin_headers = false,
                             std::wstring* last_modified_out = nullptr,
                             long long probe_start = 0, long long probe_length = 1,
-                            std::vector<char>* probe_body = nullptr) {
+                            std::vector<char>* probe_body = nullptr,
+                            std::wstring* retry_after_out = nullptr) {
     std::wstring current = target;
     for (std::size_t hop = 0; hop <= http_parity::kMaxDownloadRedirectHops; ++hop) {
         unsigned status = 0;
@@ -6438,6 +6442,7 @@ bool pinned_transfer_probe(const App* app, const Row& row,
             auto it = fields.find(name);
             return it == fields.end() ? std::wstring{} : wide(it->second);
         };
+        if (retry_after_out) *retry_after_out = get("retry-after");
         validator = http_parity::select_validator(
             std::wstring_view(get("etag")),
             std::wstring_view(get("last-modified"))).value;
@@ -6538,20 +6543,23 @@ bool reset_restart_allowed(const App* app, const Row& row) {
 download_redirect::ReprobeResult reprobe_target(
         const App* app, const Row& row, const std::wstring& target) {
     download_redirect::ReprobeResult result;
-    result.http_status = 206;
+    int status = 0;
     long long total = 0;
-    std::wstring validator;
+    std::wstring validator, retry_after;
     // The redirect target is exactly where the transfer's own headers were
     // filtered for the cross-origin hop; the reprobe must replay the same
     // filtered set (origin Referer, no credentials). A headerless reprobe
     // is rejected by such CDNs as 403 and surfaced as a fatal
     // `reprobe_failed`, so it must never be anonymous.
     if (pinned_transfer_probe(app, row, target, total, validator,
-                              nullptr, nullptr, true)) {
+                              &status, nullptr, true, nullptr, 0, 1,
+                              nullptr, &retry_after)) {
         result.ok = true;
         result.total = total > 0 ? std::uint64_t(total) : 0;
         result.validator = std::move(validator);
     }
+    result.http_status = status;
+    result.retry_after = std::move(retry_after);
     return result;
 }
 
@@ -7360,9 +7368,14 @@ bool try_segmented(App* app, Row row, Store& db, std::atomic<bool>& stop) {
         long long total = 0;
         std::wstring validator;
         std::wstring last_modified;
-        if (!probe_segment_source(app, row, total, validator, nullptr, nullptr,
-                                  &last_modified))
+        int probe_status = 0;
+        if (!probe_segment_source(app, row, total, validator, &probe_status,
+                                  nullptr, &last_modified))
             return false;
+        // Segmentation needs a proven ranged answer. A 200 to the Range probe
+        // means the server ignored the range: enable no segments and let the
+        // ordinary single-stream path download it.
+        if (probe_status != 206) return false;
         s8_remember_last_modified(db, row.id, last_modified);
         if (total < 512 * 1024 || total > 100LL * 1024 * 1024 * 1024 ||
             validator.empty()) return false;
@@ -9863,7 +9876,9 @@ bool http_fetch_text(const std::wstring& url, const std::wstring& referer,
                      bool block_redirects, std::string* content_length,
                      bool proxy_configured,
                      const std::map<std::string, std::string>* extra_headers,
-                     std::map<std::string, std::string>* response_headers_out);
+                     std::map<std::string, std::string>* response_headers_out,
+                     bool trusted_manual = false,
+                     bool drop_referer_cross_origin = false);
 
 // Best human title of a fetched page for filename resolution: the first
 // <h1> (the player pages put the item title there), else <title>. Inner
@@ -10894,10 +10909,15 @@ bool http_fetch_text(const std::wstring& url, const std::wstring& referer,
                       std::string* content_length = nullptr,
                       bool proxy_configured = false,
                       const std::map<std::string, std::string>* extra_headers = nullptr,
-                      std::map<std::string, std::string>* response_headers_out = nullptr) {
+                      std::map<std::string, std::string>* response_headers_out = nullptr,
+                      bool trusted_manual,
+                      bool drop_referer_cross_origin) {
     (void)block_redirects;  // validated manual following replaces both modes
     if (proxy_configured) return false;  // proxied plan: refuse pinned path
-    const bool allow_private = allow_private_validation_skip();
+    // Private hosts are permitted only for the compile-time fixture hook or
+    // an explicitly manual job (never captured/browser provenance).
+    const bool allow_private =
+        allow_private_validation_skip() || trusted_manual;
     std::wstring current = url;
     std::wstring current_referer = referer;
     std::vector<std::string> hop_addresses;  // validated answer for `current`
@@ -11008,11 +11028,18 @@ bool http_fetch_text(const std::wstring& url, const std::wstring& referer,
                 if (!verdict.allowed) return false;
             }
             if (!capture_parity::same_origin(utf8(current), utf8(target))) {
-                // Never leak the page URL cross-origin, but keep the origin
-                // (what a browser sends cross-origin): hotlink-protected
-                // CDNs reject a request with no Referer at all.
-                current_referer = wide(capture_parity::cross_origin_detail::
-                    origin_only(utf8(current_referer)));
+                if (drop_referer_cross_origin) {
+                    // Anonymous probes (the extension host probe) send no
+                    // captured page identity to a different origin.
+                    current_referer.clear();
+                } else {
+                    // Captured replay: never leak the page URL cross-origin,
+                    // but keep the origin (what a browser sends cross-origin):
+                    // hotlink-protected CDNs reject a request with no
+                    // Referer at all.
+                    current_referer = wide(capture_parity::cross_origin_detail::
+                        origin_only(utf8(current_referer)));
+                }
             }
             current = target;
             hop_addresses = std::move(target_addresses);  // pin next hop to this answer
@@ -11039,17 +11066,22 @@ bool http_fetch_text(const std::wstring& url, const std::wstring& referer,
 
 
 long long probe_size(const std::wstring& url, const std::wstring& referer,
-                     bool proxy_configured = false) {
+                     bool proxy_configured = false,
+                     bool anonymous_cross_origin = false) {
     // The extension's probeSizes action supplies the page it was discovered
-    // on; that Referer is what the browser itself sent for the media
-    // request, so the probe must carry it (reduced to its origin on any
-    // cross-origin redirect hop by http_fetch_text). Without it a
-    // hotlink-protected origin answers 403 and no size is ever reported.
+    // on. A same-origin Referer is what the browser itself sent for the media
+    // request and may be replayed; an anonymous probe never carries page
+    // identity to another origin, including across redirect hops.
+    std::wstring initial_referer = referer;
+    if (anonymous_cross_origin &&
+        !capture_parity::same_origin(utf8(url), utf8(referer)))
+        initial_referer.clear();
     std::string body, range_header, length_header;
     DWORD status = 0;
-    if (!http_fetch_text(url, referer, L"bytes=0-0", body, &status, &range_header,
-                         nullptr, 4096, true, &length_header,
-                         proxy_configured)) return 0;
+    if (!http_fetch_text(url, initial_referer, L"bytes=0-0", body, &status,
+                         &range_header, nullptr, 4096, true, &length_header,
+                         proxy_configured, nullptr, nullptr, false,
+                         anonymous_cross_origin)) return 0;
     return capture_parity::probe_response_size(status, range_header, length_header);
 }
 
@@ -11115,7 +11147,7 @@ SyncCheckResult run_sync_check(const SyncCheckSettings& settings, long long id) 
     const bool transport_ok = http_fetch_text(
         job.url, L"", L"bytes=0-0", body, &status, &content_range, nullptr,
         64 * 1024, false, &content_length, !settings.proxy_url.empty(),
-        &extra, &response_headers);
+        &extra, &response_headers, job.origin == L"manual");
     sync_parity::HttpResponse response;
     response.transport_ok = transport_ok;
     response.status = status;
@@ -11645,7 +11677,7 @@ std::string native_message(const Json& request, const std::wstring& db_path,
                 std::wstring url = wide(item.text);
                 if (!is_public_url_native(url)) continue;
                 long long size = probe_size(url, referer,
-                    !store.setting("proxy_url").empty());
+                    !store.setting("proxy_url").empty(), true);
                 if (!first) result += ",";
                 first = false;
                 result += json_quote(item.text) + ":" + std::to_string(size);
@@ -18652,10 +18684,16 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t*, int show) {
     bool ui_dialog_test = argv && argc == 2 &&
         wcscmp(argv[1], L"--ui-dialog-test") == 0;
     if (argv) LocalFree(argv);
-    HANDLE single = (ui_test || ui_dialog_test) ? nullptr :
+    // Layout tests need the normal window layout but must not collide with a
+    // developer's already-running preview. This is an isolation hook only;
+    // it does not relax any download/provenance gate.
+    bool isolated_instance =
+        env(L"MYDM_NATIVE_ISOLATED_INSTANCE") == L"1";
+    HANDLE single = (ui_test || ui_dialog_test || isolated_instance) ? nullptr :
         CreateMutexW(nullptr, TRUE, L"Local\\MyDMNativePreview");
     bool already_running = single && GetLastError() == ERROR_ALREADY_EXISTS;
-    if (!ui_test && !ui_dialog_test && (!single || already_running)) {
+    if (!ui_test && !ui_dialog_test && !isolated_instance &&
+        (!single || already_running)) {
         if (already_running) {
             // Relaunching while the first instance sits hidden in the
             // tray must bring it back, not silently exit (the window

@@ -383,8 +383,8 @@ class NativeErrorParityExecutableTests(unittest.TestCase):
                 if source_page else "")
         with closing(sqlite3.connect(self.db)) as connection:
             cursor = connection.execute(
-                "INSERT INTO native_jobs(url,filename,path,status,source_url) "
-                "VALUES(?,?,?,?,?)",
+                "INSERT INTO native_jobs(url,filename,path,status,source_url,"
+                "origin) VALUES(?,?,?,?,?,'manual')",
                 (download_url, "target.bin", str(target), status, page))
             connection.commit()
             return cursor.lastrowid
@@ -498,9 +498,6 @@ class NativeErrorParityExecutableTests(unittest.TestCase):
         self.db.parent.mkdir()
         job_id = self.insert_job(server, status="paused")
         with closing(sqlite3.connect(self.db)) as connection:
-            # Manual jobs are the only ones trusted with a loopback fixture.
-            connection.execute(
-                "UPDATE native_jobs SET origin='manual' WHERE id=?", (job_id,))
             connection.execute(
                 "INSERT OR REPLACE INTO native_queues"
                 "(name,max_active,running,max_retries,manual_stopped) "

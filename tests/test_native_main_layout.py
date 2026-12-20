@@ -127,6 +127,9 @@ class Win32:
         u, k = self.user, self.kernel
         u.FindWindowW.argtypes = (wintypes.LPCWSTR, wintypes.LPCWSTR)
         u.FindWindowW.restype = wintypes.HWND
+        u.FindWindowExW.argtypes = (
+            wintypes.HWND, wintypes.HWND, wintypes.LPCWSTR, wintypes.LPCWSTR)
+        u.FindWindowExW.restype = wintypes.HWND
         u.GetWindowThreadProcessId.argtypes = (
             wintypes.HWND, ctypes.POINTER(wintypes.DWORD))
         u.GetDlgItem.argtypes = (wintypes.HWND, ctypes.c_int)
@@ -163,6 +166,17 @@ class Win32:
         pid = wintypes.DWORD()
         self.user.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
         return pid.value
+
+    def class_window_for_pid(self, class_name, process_id):
+        """Find this test instance's window, never another running app's."""
+        previous = None
+        while True:
+            previous = self.user.FindWindowExW(
+                None, previous, class_name, None)
+            if not previous:
+                return None
+            if self.pid(previous) == process_id:
+                return previous
 
     def rect(self, hwnd, parent=None):
         r = wintypes.RECT()
@@ -315,7 +329,8 @@ class NativeMainLayoutTests(unittest.TestCase):
         self.root = pathlib.Path(self.enterContext(
             tempfile.TemporaryDirectory(prefix="mydm-layout-")))
         self.env = dict(os.environ, LOCALAPPDATA=str(self.root),
-                        APPDATA=str(self.root), USERPROFILE=str(self.root))
+                        APPDATA=str(self.root), USERPROFILE=str(self.root),
+                        MYDM_NATIVE_ISOLATED_INSTANCE="1")
         self.db = self.root / "MyDM" / "native-preview.sqlite3"
         self.db.parent.mkdir()
         subprocess.run((EXE, "--recover", self.db), env=self.env,
@@ -362,9 +377,9 @@ class NativeMainLayoutTests(unittest.TestCase):
             lambda p=proc: (p.kill(), p.wait()) if p.poll() is None else None)
         deadline = time.monotonic() + 8
         while time.monotonic() < deadline:
-            window = self.win.user.FindWindowW("MyDMNativePreview", None)
-            if (window and self.win.pid(window) == proc.pid and
-                    self.win.visible(window)):
+            window = self.win.class_window_for_pid(
+                "MyDMNativePreview", proc.pid)
+            if window and self.win.visible(window):
                 listing = self.win.user.GetDlgItem(window, 103)
                 if (listing and self.win.user.SendMessageW(
                         listing, LVM_GETITEMCOUNT, 0, 0) > 0):
@@ -444,7 +459,7 @@ class NativeMainLayoutTests(unittest.TestCase):
             [label for _handle, _depth, label in items],
             ["All Downloads", "Compressed", "Documents", "Music", "Programs",
              "Video", "Unfinished", "Finished", "Grabber projects",
-             "Images (2)", "Queues", "Main (4) \u00b7 Stopped",
+             "Images (2)", "Queues", "Main (3) \u00b7 Stopped",
              "Slow (1) \u00b7 Running"])
         self.assertEqual([depth for _h, depth, _l in items],
                          [0, 1, 1, 1, 1, 1, 0, 0, 0, 1, 0, 1, 1])
@@ -469,7 +484,8 @@ class NativeMainLayoutTests(unittest.TestCase):
         self.assertEqual(self.count(window), 1)
         self.assertEqual(self.setting("selected_queue"), "Slow")
         self.select_tree(window, 11)  # Main (Default)
-        self.assertEqual(self.count(window), 4)
+        # The completed member was detached from its queue at startup.
+        self.assertEqual(self.count(window), 3)
         self.select_tree(window, 10)  # Queues root shows everything
         self.assertEqual(self.count(window), 5)
         self.select_tree(window, 7)   # Finished
@@ -573,8 +589,7 @@ class NativeMainLayoutTests(unittest.TestCase):
         w = self.win
         w.user.PostMessageW(window, WM_COMMAND, ID_FIND, 0)
         def find_prompt():
-            prompt = w.user.FindWindowW("MyDMNativePrompt", None)
-            return prompt if prompt and w.pid(prompt) == _proc.pid else None
+            return w.class_window_for_pid("MyDMNativePrompt", _proc.pid)
         prompt = self.wait(find_prompt, "Ctrl-F did not open the Find prompt")
         edit = w.user.GetDlgItem(prompt, 201)
         self.assertTrue(edit)

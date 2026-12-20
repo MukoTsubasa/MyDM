@@ -327,7 +327,11 @@ class FileInfoProbeRuntimeTests(unittest.TestCase):
         self.assertEqual(first.get("cookie"), "session=" + COOKIE)
         self.assertEqual(first.get("authorization"), "Basic " + BASIC)
         second = other.requests[0][1]
-        for name in ("referer", "cookie", "authorization"):
+        # Captured replay across an origin boundary: the page path is never
+        # forwarded, but its origin is (browser-style), while credentials and
+        # session headers are dropped entirely.
+        self.assertEqual(second.get("referer"), self.base + "/")
+        for name in ("cookie", "authorization"):
             self.assertNotIn(name, second)
         self.assertEqual(second.get("range"), "bytes=0-0")
 

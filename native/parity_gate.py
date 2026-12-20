@@ -272,22 +272,23 @@ def build_report(root):
         wired=remux_wired))
 
     # -------------------------------------------------------------- capture
-    probe_anon = bool(re.search(r"\(void\)referer", main)) and bool(
-        re.search(r"http_fetch_text\(url,\s*L\"\"", main))
+    # The extension host probe is anonymous: it never carries page Referer
+    # identity to another origin, including across redirect hops.
+    probe_anon = (
+        bool(re.search(r"drop_referer_cross_origin", main)) and
+        bool(re.search(r"current_referer\.clear\(\)", main)))
     gates.append(gate(
         "capture_probe_anonymity",
         "WIRED" if probe_anon else "BLOCKED", not probe_anon,
-        ("probe_size drops the referer ((void)referer) and fetches with an "
-         "empty referer, so captured page/cookies are not forwarded by the "
-         "probe path."
+        ("Anonymous host probe policy is wired in main.cpp: a cross-origin "
+         "hop clears the Referer instead of reducing it to an origin."
          if probe_anon else
-         "Anonymous probe markers not found in main.cpp probe_size."),
-        (refs(main, MAIN, r"\(void\)referer|anonymous probes", 2)
-         + refs(main, MAIN, r"http_fetch_text\(url, L\"\", L\"bytes=0-0\"", 1)
+         "Anonymous probe policy markers not found in main.cpp."),
+        (refs(main, MAIN, r"drop_referer_cross_origin", 2)
+         + refs(main, MAIN, r"current_referer\.clear\(\)", 1)
          + refs(capture_h, CAPTURE_H, r"probe_request_headers|intentionally anonymous", 3)
          + [f"capture_parity::probe_request_headers uses in main.cpp: "
-            f"{count(main, r'probe_request_headers')} (helper is fixture-only; "
-            "anonymity above is via the empty-referer fetch instead)"]),
+            f"{count(main, r'probe_request_headers')}"]),
         fixture_only=False, wired=probe_anon))
 
     block_redir = refs(main, MAIN, r"block_redirects|WINHTTP_DISABLE_REDIRECTS", 4)

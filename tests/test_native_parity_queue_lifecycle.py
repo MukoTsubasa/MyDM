@@ -214,7 +214,8 @@ class QueueLifecycleExecutableTests(unittest.TestCase):
         with closing(sqlite3.connect(self.db)) as connection:
             cursor = connection.execute(
                 "INSERT INTO native_jobs(url,filename,path,status,queue,"
-                "queue_position,resume_override) VALUES(?,?,?,?,?,?,?)",
+                "queue_position,resume_override,origin) "
+                "VALUES(?,?,?,?,?,?,?,'manual')",
                 (url, name, str(self.root / name), status, queue, position,
                  override))
             connection.commit()

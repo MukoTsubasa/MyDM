@@ -379,6 +379,9 @@ struct ReprobeResult {
     std::uint64_t total = 0; // zero = unknown
     std::wstring validator;  // selected validator value (ETag or date)
     int http_status = 0;
+    // Raw Retry-After when the reprobe was refused by a transient status
+    // (429/503); propagated to the caller's backoff.
+    std::wstring retry_after;
 };
 
 struct DownloadFetchRequest {
@@ -1599,6 +1602,17 @@ inline FetchResult fetch_download(const DownloadFetchRequest& request) {
                 have_reprobe = reprobed.ok;
                 if (!reprobed.ok) {
                     result.sink_offset = write_offset;
+                    result.http_status = reprobed.http_status;
+                    // A rate-limited or temporarily unavailable target is not
+                    // a permanent address failure: let the caller back off
+                    // (honouring Retry-After) instead of surfacing a fatal
+                    // "reprobe_failed".
+                    if (reprobed.http_status == 429 ||
+                        reprobed.http_status == 503) {
+                        result.retry_after = reprobed.retry_after;
+                        return finish(FetchOutcome::retryable,
+                                      "reprobe_retryable");
+                    }
                     return finish(FetchOutcome::rejected, "reprobe_failed");
                 }
             } else if (any_saved) {

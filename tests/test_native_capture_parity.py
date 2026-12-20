@@ -280,7 +280,7 @@ class NativeCaptureParityTests(unittest.TestCase):
         run = text[begin:text.index("void download(App* app", begin)]
         # Fresh hint tried first, then exactly one durable re-resolve, then the
         # existing browser-assisted refresh.
-        self.assertIn("fresh_signed_hint(db, id)", run)
+        self.assertIn("fresh_signed_hint(db, id, profile.link_lifetime_ms)", run)
         self.assertIn("run_download_once(app, id, stop, hint)", run)
         self.assertIn("refreshable_error(row)", run)
         self.assertIn("clear_signed_hint(db, id)", run)

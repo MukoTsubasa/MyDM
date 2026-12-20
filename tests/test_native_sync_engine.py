@@ -575,13 +575,13 @@ class NativeSyncEngineExecutableTests(unittest.TestCase):
                 " VALUES('Default',1,1)")
             conn.execute(
                 "INSERT INTO native_jobs(url,filename,path,status,size,done,"
-                "queue,queue_position) VALUES(?,?,?,'completed',5,5,"
-                "'Night',0)",
+                "queue,queue_position,origin) VALUES(?,?,?,'completed',5,5,"
+                "'Night',0,'manual')",
                 (self.url("sync.bin"), sync_path.name, str(sync_path)))
             conn.execute(
                 "INSERT INTO native_jobs(url,filename,path,status,size,done,"
-                "queue,queue_position) VALUES(?,?,?,'completed',5,5,"
-                "'Default',0)",
+                "queue,queue_position,origin) VALUES(?,?,?,'completed',5,5,"
+                "'Default',0,'manual')",
                 (self.url("plain.bin"), plain_path.name, str(plain_path)))
             conn.commit()
 
@@ -714,6 +714,24 @@ class NativeSyncEngineExecutableTests(unittest.TestCase):
             self.assertLessEqual(next_check - before, 700)
             self.assertEqual(sync_path.read_bytes(), DATA[:5])
             self.assertEqual(list(self.downloads.glob("sync.bin.bak-*")), [])
+
+    def test_private_sync_url_requires_manual_provenance(self):
+        sync_path = self.downloads / "sync.bin"
+        sync_path.write_bytes(DATA[:5])
+        plain_path = self.downloads / "plain.bin"
+        plain_path.write_bytes(DATA[:5])
+        self.create_pre_s6_database(sync_path, plain_path)
+        self.assertEqual(self.run_exe("--recover", str(self.db)).returncode, 0)
+        job_id = self.sync_job_id()
+        self.prepare_check_job(interval=3600)
+        # A captured/browser sync row must stay behind the public-host gate.
+        self.execute("UPDATE native_jobs SET origin='captured' WHERE id=?",
+                     (job_id,))
+        before = len(SyncHandler.requests)
+        result = self.run_exe("--sync-check", str(self.db), str(job_id))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(len(SyncHandler.requests), before,
+                         "captured sync job reached a private host")
 
     def test_changed_etag_and_size_backup_requeue(self):
         sync_path = self.downloads / "sync.bin"

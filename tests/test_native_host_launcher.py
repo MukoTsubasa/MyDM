@@ -149,7 +149,8 @@ class HostLauncherTests(unittest.TestCase):
             [str(self.host), "--bogus"], input=b"", capture_output=True,
             env=self.env, cwd=str(self.app), timeout=30)
         self.assertEqual(result.returncode, 2, result.stderr)
-        self.assertIn(b"unrecognized", result.stderr)
+        self.assertIn("unrecognized",
+                      result.stderr.decode("utf-16-le", errors="replace"))
         self.assertFalse(self.database().exists(),
                          "engine must not start for a rejected shape")
 
@@ -209,7 +210,8 @@ class HostLauncherTests(unittest.TestCase):
             [str(host)], input=b"", capture_output=True, env=self.env,
             cwd=str(lonely), timeout=30)
         self.assertEqual(result.returncode, 127, result.stderr)
-        self.assertIn(b"adjacent engine not found", result.stderr)
+        self.assertIn("adjacent engine not found",
+                      result.stderr.decode("utf-16-le", errors="replace"))
 
 
 if __name__ == "__main__":
