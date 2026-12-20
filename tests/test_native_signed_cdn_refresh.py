@@ -20,125 +20,26 @@ Loopback origins are manual provenance (user-entered URLs), so the
 standard build is used. No real site is contacted and no site is named.
 """
 
-import base64
 import hashlib
 import os
 import pathlib
-import re
 import sqlite3
 import subprocess
 import tempfile
-import threading
-import time
 import unittest
 from contextlib import closing
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import parse_qs, urlparse
+
+from tests.support import signed_cdn_fixture as fixture
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 EXE = pathlib.Path(os.environ.get("MYDM_NATIVE_TEST_EXE",
                                  ROOT / "native" / "out" / "MyDMNative.exe"))
-SIX_MB = 6 * 1024 * 1024
-ETAG = '"fixture-signed-6mb"'
-LM = "Wed, 18 Nov 2026 23:41:52 GMT"
-TITLE = "Fixture Title | Extra"
-EXPECTED_NAME = "Fixture Title - Extra.mp4"
-DURABLE_TOKEN = (
-    "o6KMsAlshbYnyG1j1I6nhzhNO3W_NhiKINmNd2WBoOh8XespWbENTA3soKaFNwCLerFjry"
-    "H6mD5yGvuGAlSaUiXKlcYq8iHTXoLVVicyTQgvx_MtaUY4AfsYU5kEIfA")
-CDN_FILE = (
-    "lJnLXOgzcoqsxmvYGb4Xy90x_7cS6M7xTChOUR-KTfBZUB6vFBhpsD8tyqyiHp9I8cYiDuy"
-    "wtFEVRaomjc62xJ4CbFsjZfpk2xeVWdb3sXN2KPb1J3kWqUOXFIyxLZ5X8rkIG0kcCLkCNwp")
-IDENTITY = "1562c64d7683cde45e184d37701758a3c0119"
-CD_NAME = IDENTITY + ".mp4"
-
-
-def acctoken(expires):
-    raw = f"{IDENTITY}|{expires}|145500|fixture.test|1||deadbeef"
-    return base64.urlsafe_b64encode(raw.encode()).decode().rstrip("=")
-
-
-class _Handler(BaseHTTPRequestHandler):
-    def log_message(self, *_args):
-        pass
-
-    def _send(self, code, body=b"", headers=None):
-        self.send_response(code)
-        for key, value in (headers or {}).items():
-            self.send_header(key, value)
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        if body:
-            self.wfile.write(body)
-
-    def do_GET(self):
-        server = self.server
-        parsed = urlparse(self.path)
-        port = server.server_port
-        if parsed.path == "/watch":
-            server.page_hits += 1
-            durable = (f"http://127.0.0.1:{port}/get_file/0/{DURABLE_TOKEN}"
-                       ".mp4/?v-acctoken=abc")
-            body = (
-                f"<html><head><title>{TITLE}</title></head><body>"
-                f"<h1>{TITLE}</h1>"
-                f"<script>var flashvars = {{ video_url: '{durable}', "
-                f"postfix: '.mp4' }};</script></body></html>"
-            ).encode()
-            self._send(200, body, {"Content-Type": "text/html"})
-            return
-        if parsed.path.startswith("/get_file/"):
-            # Durable link: hotlink-protected, needs the source Referer.
-            if not self.headers.get("Referer"):
-                server.durable_no_referer += 1
-                self._send(403)
-                return
-            server.durable_hits += 1
-            location = (
-                f"http://localhost:{port}/remote_control.php"
-                f"?file={CDN_FILE}.mp4&acctoken={acctoken(int(time.time()) + 3600)}")
-            self._send(302, b"", {"Location": location})
-            return
-        if parsed.path == "/remote_control.php":
-            if not self.headers.get("Referer"):
-                server.cdn_no_referer += 1
-                self._send(403)
-                return
-            token = parse_qs(parsed.query).get("acctoken", [""])[0]
-            try:
-                raw = base64.urlsafe_b64decode(token + "=" * (-len(token) % 4))
-                expires = int(raw.decode().split("|")[1])
-            except Exception:
-                expires = 0
-            if expires <= int(time.time()):
-                server.cdn_expired += 1
-                self._send(403, b"", {"X-Edge-Auth-Status": "expired"})
-                return
-            data = server.body
-            total = len(data)
-            start, end = 0, total - 1
-            match = re.match(r"bytes=(\d+)-(\d*)", self.headers.get("Range") or "")
-            if match:
-                start = int(match.group(1))
-                if match.group(2):
-                    end = min(int(match.group(2)), total - 1)
-                chunk = data[start:end + 1]
-                self._send(206, chunk, {
-                    "Content-Type": "video/mp4",
-                    "Content-Range": f"bytes {start}-{end}/{total}",
-                    "ETag": ETAG,
-                    "Last-Modified": LM,
-                    "Content-Disposition": f'inline; filename="{CD_NAME}"',
-                })
-                return
-            self._send(200, data, {
-                "Content-Type": "video/mp4",
-                "ETag": ETAG,
-                "Last-Modified": LM,
-                "Content-Disposition": f'inline; filename="{CD_NAME}"',
-            })
-            return
-        self._send(404)
+SIX_MB = fixture.SIX_MB
+ETAG = fixture.ETAG
+TITLE = fixture.TITLE
+EXPECTED_NAME = fixture.EXPECTED_NAME
+DURABLE_TOKEN = fixture.DURABLE_TOKEN
+CDN_FILE = fixture.CDN_FILE
 
 
 @unittest.skipUnless(os.name == "nt" and EXE.is_file(),
@@ -157,23 +58,16 @@ class SignedCdnRefreshTests(unittest.TestCase):
             folder.mkdir()
             self.env[key] = str(folder)
         self.db = self.root / "state.sqlite3"
-        self.server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
-        self.server.body = bytes((i * 7) % 251 for i in range(SIX_MB))
-        self.server.page_hits = 0
-        self.server.durable_hits = 0
-        self.server.durable_no_referer = 0
-        self.server.cdn_no_referer = 0
-        self.server.cdn_expired = 0
-        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.server = fixture.make_server()
         self.addCleanup(self.server.server_close)
         self.addCleanup(self.server.shutdown)
         self.port = self.server.server_port
-        self.watch = f"http://127.0.0.1:{self.port}/watch"
-        self.durable = (f"http://127.0.0.1:{self.port}/get_file/0/"
-                        f"{DURABLE_TOKEN}.mp4/?v-acctoken=abc")
-        self.expired = (
-            f"http://localhost:{self.port}/remote_control.php"
-            f"?file={CDN_FILE}.mp4&acctoken={acctoken(int(time.time()) - 10)}")
+        self.watch = fixture.watch_url(self.server)
+        self.durable = fixture.durable_url(self.server)
+        self.expired = fixture.expired_url(self.server)
+
+    def counters(self):
+        return fixture.counters(self.server)
 
     def run_exe(self, *args):
         return subprocess.run([str(EXE), *map(str, args)], env=self.env,
@@ -204,7 +98,7 @@ class SignedCdnRefreshTests(unittest.TestCase):
         result = self.run_exe("--file-info-probe", job_id, self.db)
         self.assertEqual(result.returncode, 0, f"{result.stderr!r}")
         self.assertEqual(result.stdout.decode().strip(), str(SIX_MB))
-        self.assertEqual(self.server.cdn_no_referer, 0)
+        self.assertEqual(self.counters().get("cdn_no_referer", 0), 0)
 
     def test_durable_download_completes_with_page_title_name(self):
         # Placeholder name (the URL's own token): preparation must rename
@@ -225,8 +119,8 @@ class SignedCdnRefreshTests(unittest.TestCase):
         self.assertEqual(
             hashlib.sha256(final.read_bytes()).hexdigest(),
             hashlib.sha256(self.server.body).hexdigest())
-        self.assertEqual(self.server.cdn_no_referer, 0)
-        self.assertEqual(self.server.durable_no_referer, 0)
+        self.assertEqual(self.counters().get("cdn_no_referer", 0), 0)
+        self.assertEqual(self.counters().get("durable_no_referer", 0), 0)
 
     def test_segmented_download_completes_with_page_title_name(self):
         # The multi-worker path reprobes the redirect target from every
@@ -245,8 +139,8 @@ class SignedCdnRefreshTests(unittest.TestCase):
         self.assertEqual(
             hashlib.sha256(final.read_bytes()).hexdigest(),
             hashlib.sha256(self.server.body).hexdigest())
-        self.assertEqual(self.server.cdn_no_referer, 0)
-        self.assertEqual(self.server.durable_no_referer, 0)
+        self.assertEqual(self.counters().get("cdn_no_referer", 0), 0)
+        self.assertEqual(self.counters().get("durable_no_referer", 0), 0)
 
     def test_expired_signed_link_refreshes_from_source_page(self):
         # The job URL is the expired signed form; the page only offers the
@@ -268,9 +162,9 @@ class SignedCdnRefreshTests(unittest.TestCase):
         self.assertEqual(
             hashlib.sha256(final.read_bytes()).hexdigest(),
             hashlib.sha256(self.server.body).hexdigest())
-        self.assertGreaterEqual(self.server.cdn_expired, 1)
-        self.assertGreaterEqual(self.server.page_hits, 1)
-        self.assertEqual(self.server.cdn_no_referer, 0)
+        self.assertGreaterEqual(self.counters().get("cdn_expired", 0), 1)
+        self.assertGreaterEqual(self.counters().get("page_hits", 0), 1)
+        self.assertEqual(self.counters().get("cdn_no_referer", 0), 0)
 
 
 if __name__ == "__main__":

@@ -6361,6 +6361,15 @@ bool pinned_transfer_probe(const App* app, const Row& row,
             std::wstring_view(get("last-modified"))).value;
         if (validator_out) *validator_out = validator;
         if (last_modified_out) *last_modified_out = get("last-modified");
+        // A range-ignoring 200 is a valid answer to the reprobe: the caller's
+        // redirect policy restarts from zero (and the partial is discarded
+        // only through the gated reset). Do not read its body.
+        if (status == 200) {
+            auto length = http_parity::parse_content_length(
+                std::wstring_view(get("content-length")));
+            total = length ? static_cast<long long>(*length) : 0;
+            return total > 0;
+        }
         if (status != 206 || !response.transport.ok() || received != 1)
             return false;
         auto range = http_parity::parse_content_range(
