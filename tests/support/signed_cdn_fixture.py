@@ -7,6 +7,7 @@ import base64
 from collections import Counter
 from dataclasses import dataclass
 import re
+import socket
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -174,9 +175,14 @@ class _Handler(BaseHTTPRequestHandler):
             return
         if parsed.path == "/remote_control.php":
             with server.lock:
-                server.active += 1
-                server.peak = max(server.peak, server.active)
-                over = mode.connection_cap and server.active > mode.connection_cap
+                # Peak measures connections actually being served. A request
+                # refused with 429 is not admitted, so it must not inflate the
+                # peak (several can be refused before the first one returns).
+                over = bool(mode.connection_cap) and \
+                    server.active >= mode.connection_cap
+                if not over:
+                    server.active += 1
+                    server.peak = max(server.peak, server.active)
             try:
                 if over:
                     self._count("cdn_429")
@@ -248,13 +254,29 @@ class _Handler(BaseHTTPRequestHandler):
                 self._serve_body(data, 0, total - 1)
                 return
             finally:
-                with server.lock:
-                    server.active -= 1
+                if not over:
+                    with server.lock:
+                        server.active -= 1
         self._send(404)
 
 
+class _DualStackServer(ThreadingHTTPServer):
+    """Loopback fixture reachable as both 127.0.0.1 and ::1.
+
+    The signed-CDN URLs use ``localhost`` while the durable/page URLs use
+    ``127.0.0.1``. Windows resolves localhost to ::1 first, so an IPv4-only
+    fixture times out on CI even though both names mean loopback.
+    """
+
+    address_family = socket.AF_INET6
+
+    def server_bind(self):
+        self.socket.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
+        super().server_bind()
+
+
 def make_server(body=None, mode=None):
-    server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    server = _DualStackServer(("::", 0), _Handler)
     server.mode = mode or Mode()
     server.body = body if body is not None else \
         bytes((i * 7) % 251 for i in range(SIX_MB))

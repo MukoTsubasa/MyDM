@@ -185,7 +185,10 @@ class SignedCdnMatrixTests(MatrixBase):
         self.assert_completed(job, result)
 
     def test_m8_connection_cap_is_bounded_and_completes(self):
-        self.start(fixture.Mode(connection_cap=2))
+        # Throttle so the eight workers reliably overlap the two-connection
+        # cap; otherwise a fast loopback run can serialize them and never
+        # exercise the 429 path this test is about.
+        self.start(fixture.Mode(connection_cap=2, throttle_bps=2 * 1024 * 1024))
         job = self.insert_job(fixture.durable_url(self.server), "cap.mp4",
                               headers=self.watch_headers(), threads=8)
         result = self.resume(job)
