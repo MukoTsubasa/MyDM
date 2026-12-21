@@ -41,6 +41,12 @@ class MediaOrigin(BaseHTTPRequestHandler):
         elif path == "/init.mp4":
             body = b"INIT"
         elif path == "/piece.m4s":
+            if self.headers.get("Range") and self.server.refuse_range:
+                self.send_response(416)
+                self.send_header("Content-Range", "bytes */8")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
             if self.server.redirect_to:
                 self.send_response(302)
                 self.send_header("Location", self.server.redirect_to)
@@ -97,6 +103,7 @@ class NativeMediaPinnedTests(unittest.TestCase):
         server.redirect_to = None
         server.ignore_range = False
         server.bad_range = False
+        server.refuse_range = False
         threading.Thread(target=server.serve_forever, daemon=True).start()
         self.addCleanup(server.server_close)
         self.addCleanup(server.shutdown)
@@ -162,6 +169,19 @@ class NativeMediaPinnedTests(unittest.TestCase):
                 self.assertNotEqual(proc.returncode, 0)
                 self.assertFalse(target.exists())
                 self.assertTrue(any(r[4] == "bytes=2-4" for r in server.seen))
+
+    def test_range_refusing_segment_server_falls_back_from_start(self):
+        # A CDN that answers the Range with 416 may still serve the whole
+        # segment; the wanted slice is cut locally, never a truncated body.
+        server = self.origin()
+        server.refuse_range = True
+        proc, target = self.resume(
+            f"http://127.0.0.1:{server.server_port}/dash.mpd", "norange.mp4")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(target.read_bytes(), b"INITSEG")
+        self.assertTrue(any(r[4] == "bytes=2-4" for r in server.seen))
+        self.assertTrue(any(r[0] == "/piece.m4s" and r[4] is None
+                            for r in server.seen))
 
 
 if __name__ == "__main__":

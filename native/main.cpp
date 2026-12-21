@@ -8136,7 +8136,8 @@ bool fetch_bytes_app(App* app, const Row& row, const std::wstring& url,
                       const std::wstring& range_header, std::vector<char>& out,
                       std::atomic<bool>& stop,
                        size_t max_bytes = 512ULL * 1024 * 1024,
-                       std::wstring* final_url = nullptr) {
+                       std::wstring* final_url = nullptr,
+                       int* status_out = nullptr) {
     // Manifests, keys, segments, live reloads and refreshed-link pages all
     // enter here. A fresh pinned hop validates ALL DNS answers after the
     // production direct-route gate, then dials only the validated literal.
@@ -8192,6 +8193,7 @@ bool fetch_bytes_app(App* app, const Row& row, const std::wstring& url,
         std::map<std::string, std::string> fields;
         req.on_headers = [&](unsigned code, const auto& headers) {
             status = code;
+            if (status_out) *status_out = int(code);
             fields = headers;
             auto it = headers.find("content-range");
             const std::string content_range = it == headers.end() ? "" : it->second;
@@ -8284,10 +8286,18 @@ bool fetch_media_item(App* app, const Row& row,
     const std::size_t needed = offset + length;
     if (!media_parity::range_needed(item.resource) && from_start(length))
         return true;
+    int last_status = 0;
     if (fetch_bytes_app(app, row, url,
                         wide(media_parity::range_header(item.resource)),
-                        data, stop))
+                        data, stop, 512ULL * 1024 * 1024, nullptr,
+                        &last_status))
         return true;
+    // Only an explicit refusal of the Range is retried from the start. A 200
+    // (server ignored Range) stays a failure: splicing a whole body into a
+    // ranged assembly is exactly what the range checks exist to prevent.
+    if (last_status != 403 && last_status != 404 && last_status != 410 &&
+        last_status != 416)
+        return false;
     if (!from_start(needed)) return false;
     data.erase(data.begin(), data.begin() + static_cast<std::ptrdiff_t>(offset));
     data.resize(length);

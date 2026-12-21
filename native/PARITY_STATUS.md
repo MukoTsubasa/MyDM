@@ -531,9 +531,9 @@ Connect/resume brief (partial):
   the child's own query keeps its URL unchanged.
 - D3: one `fetch_media_item` helper serves every assembly item. A segment
   requested from its start is fetched without a Range header (some CDNs
-  reject any Range on segments); a refused Range is retried once from the
-  start and the wanted slice is cut locally; a body shorter than the slice is
-  never used.
+  reject any Range on segments); a Range refused with 403/404/410/416 is
+  retried once from the start and the wanted slice is cut locally; a 200 that
+  ignores Range, and any shorter body, is never used.
 - D5: verified the pinned raw-request writer already emits Host first and
   keeps each captured header name's case (`pinned_probe::build_request`);
   the rest of the order is the map's alphabetical order. The WinHTTP branch's
