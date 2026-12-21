@@ -87,6 +87,15 @@ int main() {
     auto lm = select_validator(L"W/\"weak\""sv,
                                L"Sun, 06 Nov 1994 08:49:37 GMT"sv);
     assert(lm.kind == ValidatorKind::last_modified);
+    // Identity order: a usable Last-Modified wins over an ETag (mirrors and
+    // edges disagree on tags); the ETag is still recorded when there is no
+    // date, and a weak tag never is.
+    auto both = select_validator(L"\"version-1\""sv,
+                                 L"Sun, 06 Nov 1994 08:49:37 GMT"sv);
+    assert(both.kind == ValidatorKind::last_modified);
+    assert(both.value == L"Sun, 06 Nov 1994 08:49:37 GMT");
+    assert(select_validator(L"\"version-1\""sv, L""sv).kind ==
+           ValidatorKind::strong_etag);
     assert(saved_validator(L"W/\"weak\""sv).kind == ValidatorKind::none);
     assert(!may_preserve_partial(100, 100, weak, weak));
     assert(may_preserve_partial(100, 100, etag, same));
@@ -96,6 +105,11 @@ int main() {
     assert(!may_preserve_partial(0, 100, lm, lm));
     assert(!may_preserve_partial(0, 0, etag, same));
     assert(may_preserve_partial(100, 100, lm, lm));
+    // The refresh path may keep an ETag-described partial at the same size:
+    // the byte-sampling resume check that follows is the real identity test.
+    assert(!may_preserve_partial(100, 100, etag, lm));
+    assert(may_preserve_partial(100, 100, etag, lm, false, true));
+    assert(!may_preserve_partial(100, 101, etag, lm, false, true));
 
     // Resume identity: size mismatch is hard; validator mismatch at the same
     // size is soft and must be resolved by sampling, not by failing.

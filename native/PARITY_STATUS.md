@@ -472,3 +472,33 @@ Connect/resume brief (partial):
   step-down), M14 (all segment requests refused until the clock stalls ->
   expiry -> refresh), M15 (Retry-After is busy and honoured) in
   `tests/test_native_signed_cdn_matrix.py`.
+
+## 21 December 2026 - Last-Modified identity and If-Range (Phase B)
+
+- `http_parity::select_validator` now prefers a usable Last-Modified date over
+  an ETag. An ETag is still recorded (and still used to confirm an in-flight
+  range response) but it is no longer the cross-request identity. A synthetic
+  `size:<total>` identity remains the last resort for captured jobs with no
+  usable validator.
+- `compare_saved_source` keeps equal values as "same", a different known
+  total as a hard change and every other same-size difference (including
+  ETag vs date) as a soft mismatch resolved by the existing byte sampling.
+  `ignore_last_modified` still treats a date-only change as the same.
+- The refresh path (`may_preserve_partial(..., etag_is_soft=true)`) keeps an
+  ETag-described partial at the same size so the sampling check decides;
+  every path that could splice bytes directly keeps the strict comparison.
+- A legacy single-stream ETag row is resolved once before resuming: probe,
+  sample the committed bytes immediately before the cursor with a plain Range,
+  then adopt the fresh Last-Modified on a match (mismatch/unverifiable keeps
+  the partial and reports INTEGRITY).
+- If-Range carries the Last-Modified date for bounded range requests (it was
+  already sent for a saved validator, never for synthetic identities, and is
+  suppressed for hosts with unstable validators). A 200 answer to a bounded
+  If-Range request in a segmented worker is never spliced: at most one
+  resolution per run samples the saved bytes; equal bytes adopt the mirror's
+  date and retry, different bytes fail INTEGRITY. A range-ignoring server
+  still falls through to the existing restart policy (no persisted no-range
+  flag exists yet).
+- Tests: pure precedence/soft-keep cases in `tests/test_native_http_parity.py`;
+  `tests/test_native_resume_identity.py` adds ETag-flap-with-stable-date (no
+  sampling) and date-differs-same-bytes (sampling adopts).

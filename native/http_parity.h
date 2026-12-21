@@ -213,8 +213,11 @@ struct Validator {
     explicit operator bool() const { return kind != ValidatorKind::none; }
 };
 
-// Last-Modified is the Python downloader's fallback to a strong ETag. Only
-// accept a well-formed IMF-fixdate for If-Range; a weak ETag is never usable.
+// Identity order: Last-Modified (an HTTP-date) is the stable identity when
+// present -- mirrors and edges of one file disagree on ETags. An ETag is still
+// recorded as the fallback when no usable date exists, but it is never the
+// preferred identity. Only a well-formed IMF-fixdate is usable; a weak ETag is
+// never usable.
 template <typename Char>
 std::optional<std::chrono::sys_seconds> parse_http_date(
     std::basic_string_view<Char> raw) {
@@ -257,6 +260,10 @@ std::optional<std::chrono::sys_seconds> parse_http_date(
 template <typename Char>
 Validator<Char> select_validator(std::basic_string_view<Char> etag,
                                  std::basic_string_view<Char> last_modified) {
+    last_modified = detail::trim(last_modified);
+    if (parse_http_date(last_modified))
+        return {ValidatorKind::last_modified,
+                std::basic_string<Char>(last_modified)};
     etag = detail::trim(etag);
     if (etag.size() >= 2 && etag.front() == Char('"') &&
         etag.back() == Char('"')) {
@@ -267,10 +274,6 @@ Validator<Char> select_validator(std::basic_string_view<Char> etag,
         if (valid) return {ValidatorKind::strong_etag,
                            std::basic_string<Char>(etag)};
     }
-    last_modified = detail::trim(last_modified);
-    if (parse_http_date(last_modified))
-        return {ValidatorKind::last_modified,
-                std::basic_string<Char>(last_modified)};
     return {};
 }
 
@@ -435,14 +438,22 @@ RangeDecision assess_response(
 
 // Used in prepare(), refresh_expired_link(), and completed-segment re-probe:
 // a matching filename/fingerprint or size alone never validates old bytes.
+// etag_is_soft is for the refresh path only: an ETag-described partial at the
+// same size may be kept so the byte-sampling resume check can decide, because
+// an ETag is never an identity. Everywhere bytes could be spliced directly the
+// default strict comparison stays.
 template <typename Char>
 bool may_preserve_partial(std::uint64_t saved_size,
                           std::uint64_t live_size,
                           const Validator<Char>& saved,
                           const Validator<Char>& live,
-                          bool ignore_last_modified = false) {
-    return saved_size && saved_size == live_size &&
-        matching_validator(saved, live, ignore_last_modified);
+                          bool ignore_last_modified = false,
+                          bool etag_is_soft = false) {
+    if (!saved_size || saved_size != live_size) return false;
+    if (matching_validator(saved, live, ignore_last_modified)) return true;
+    return etag_is_soft &&
+        (saved.kind == ValidatorKind::strong_etag ||
+         live.kind == ValidatorKind::strong_etag);
 }
 
 // ---- Connect / Send-GET loop decisions (pure, no I/O) ---------------------

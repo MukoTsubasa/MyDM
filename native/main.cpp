@@ -6715,7 +6715,19 @@ struct DynamicPlan {
     // not reading).
     download_tuning::DownloadClock clock;
     std::atomic<int> readers{0};
+    // B3: at most one If-Range 200 resolution per run, and the adopted
+    // identity (guarded by mutex) so peers can reload instead of restarting.
+    std::atomic<bool> if_range_resolved{false};
+    std::wstring adopted_validator;
 };
+
+// Defined with the resume sampling helpers below; used by transfer_segment to
+// resolve a 200 answer to a bounded If-Range request without splicing bytes.
+enum class SampleVerdict { verified, mismatch, unverifiable };
+SampleVerdict verify_saved_bytes(const App* app, const Row& row,
+                                 const std::wstring& partial,
+                                 const std::vector<Segment>& parts,
+                                 std::wstring* validator_out = nullptr);
 
 SegmentResult transfer_segment(App* app, Row row, Segment part,
                                std::atomic<bool>& abort, std::atomic<bool>& stop,
@@ -6923,10 +6935,16 @@ SegmentResult transfer_segment(App* app, Row row, Segment part,
             // An unstable host may only be resumed by size: a synthetic
             // validator makes the transfer accept a matching total without
             // trusting (or sending) a flapping entity tag.
+            std::wstring identity = row.validator;
+            if (plan) {
+                std::lock_guard<std::mutex> lock(plan->mutex);
+                if (!plan->adopted_validator.empty())
+                    identity = plan->adopted_validator;
+            }
             req.saved_validator = unstable && row.size > 0
                 ? http_parity::synthetic_size_validator<wchar_t>(
                       std::uint64_t(row.size))
-                : row.validator;
+                : identity;
             req.ignore_last_modified = app->ignore_last_modified;
             req.suppress_if_range = unstable;
             req.headers = headers_with_site_login(
@@ -7169,6 +7187,51 @@ SegmentResult transfer_segment(App* app, Row row, Segment part,
             if (trace)
                 trace->record_status(out.fetch.http_status, out.fetch.win32_error);
             retry_after = out.retry_after;
+            // B3: a 200 answer to a bounded If-Range request means the file
+            // changed or the server ignored the range. Never splice it.
+            // Resolve at most once per run with a plain Range sampling probe:
+            // equal bytes mean a mirror with a different date (adopt it and
+            // retry the same part); different bytes are a real change.
+            {
+                const auto saved_identity = http_parity::saved_validator(
+                    std::wstring_view(req.saved_validator));
+                const bool bounded_if_range =
+                    out.fetch.http_status == 200 && part.end >= part.start &&
+                    !req.suppress_if_range &&
+                    http_parity::send_if_range(saved_identity,
+                                               req.ignore_last_modified);
+                if (bounded_if_range && plan) {
+                    bool peer_adopted = false;
+                    {
+                        std::lock_guard<std::mutex> lock(plan->mutex);
+                        peer_adopted = !plan->adopted_validator.empty() &&
+                            plan->adopted_validator != row.validator;
+                    }
+                    if (peer_adopted) return AttemptOutcome::retry;
+                    if (!plan->if_range_resolved.exchange(true)) {
+                        std::wstring mirror;
+                        const Segment sample{part.index, part.start, part.end,
+                                             part.current};
+                        const SampleVerdict verdict = verify_saved_bytes(
+                            app, row, app->partial_path(row), {sample}, &mirror);
+                        if (verdict == SampleVerdict::mismatch) {
+                            attempt_failure = {L"INTEGRITY",
+                                L"the source changed since the partial download"};
+                            return AttemptOutcome::fatal;
+                        }
+                        if (verdict == SampleVerdict::verified &&
+                            !mirror.empty()) {
+                            std::wstring adopted = mirror;
+                            if (db.update(row.id, "downloading", row.done,
+                                          row.size, &adopted)) {
+                                std::lock_guard<std::mutex> lock(plan->mutex);
+                                plan->adopted_validator = adopted;
+                                return AttemptOutcome::retry;
+                            }
+                        }
+                    }
+                }
+            }
             download_tuning::RefusalAction refusal_action =
                 download_tuning::RefusalAction::none;
             if (out.outcome != download_redirect::CallerOutcome::done &&
@@ -7421,11 +7484,10 @@ void s8_remember_last_modified(Store& db, long long id,
 // segments (spread across the file, always including the one closest to its
 // cursor) read the committed prefix just before the cursor from the partial
 // and request exactly that range from the source with Range (no If-Range).
-enum class SampleVerdict { verified, mismatch, unverifiable };
-
 SampleVerdict verify_saved_bytes(const App* app, const Row& row,
                                  const std::wstring& partial,
-                                 const std::vector<Segment>& parts) {
+                                 const std::vector<Segment>& parts,
+                                 std::wstring* validator_out) {
     std::vector<Segment> eligible;
     for (const Segment& part : parts)
         if (part.current > part.start) eligible.push_back(part);
@@ -7482,6 +7544,7 @@ SampleVerdict verify_saved_bytes(const App* app, const Row& row,
             status != 206 ||
             (row.size > 0 && total != row.size))
             return SampleVerdict::unverifiable;
+        if (validator_out) *validator_out = validator;
         if (fresh != saved) return SampleVerdict::mismatch;
     }
     return SampleVerdict::verified;
@@ -8976,6 +9039,44 @@ void run_download_once(App* app, long long id, std::atomic<bool>& stop,
         resume = done > 0 && done < total && length.QuadPart == done &&
                  http_parity::saved_validator(std::wstring_view(row.validator));
     }
+    // B2: a legacy row may still store an ETag. An ETag is not an identity, so
+    // resolve it once before resuming: probe the source, compare the bytes
+    // immediately before the saved cursor with a plain Range request, and
+    // adopt the fresh Last-Modified only when they match. A byte mismatch
+    // keeps the partial and fails as changed; an unverifiable sample keeps it
+    // too and reports that plainly.
+    if (resume && http_parity::saved_validator(
+                      std::wstring_view(row.validator)).kind ==
+                      http_parity::ValidatorKind::strong_etag) {
+        long long probe_total = 0;
+        std::wstring probe_validator;
+        int probe_status = 0;
+        if (pinned_transfer_probe(app, row, row.url, probe_total,
+                                  probe_validator, &probe_status, nullptr,
+                                  true) &&
+            probe_total == total && !probe_validator.empty()) {
+            Segment whole{0, 0, total - 1, done};
+            const SampleVerdict verdict =
+                verify_saved_bytes(app, row, partial, {whole});
+            if (verdict == SampleVerdict::mismatch) {
+                failure = {L"INTEGRITY",
+                           L"the source changed since the partial download"};
+                goto finish;
+            }
+            if (verdict == SampleVerdict::unverifiable) {
+                failure = {L"INTEGRITY",
+                           L"the source's version could not be verified"};
+                goto finish;
+            }
+            std::wstring adopted = probe_validator;
+            if (!db.update(id, "paused", done, total, &adopted)) {
+                failure = {L"IO",
+                           L"could not save the verified source version"};
+                goto finish;
+            }
+            row.validator = adopted;
+        }
+    }
     if (!db.update(id, "downloading", done, total)) {
         failure = {L"IO", L"could not save the download state"};
         goto finish;
@@ -9324,7 +9425,7 @@ bool refresh_expired_link(App* app, Row& row, Store& db, std::atomic<bool>& stop
     bool preserve = row.done > 0 && row.size > 0 && best_total > 0 &&
         http_parity::may_preserve_partial(
             std::uint64_t(row.size), std::uint64_t(best_total),
-            saved_live, live_validator);
+            saved_live, live_validator, false, true);
     // The partial is never deleted before the DB commit: move it aside, and
     // restore it if replace_refreshed_url fails (same principle as S4 accept).
     std::wstring partial = s8_operable_partial(app, db, row);

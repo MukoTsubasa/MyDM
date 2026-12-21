@@ -43,13 +43,19 @@ class Origin(BaseHTTPRequestHandler):
             return
         body = s.body
         total = len(body) + s.total_delta
-        etag = f'"flap-{serial}"' if s.flap else s.saved_etag
+        etag = f'"flap-{serial}"' if (s.flap or s.flap_etag) else s.saved_etag
         stamp = email.utils.formatdate(time.time() + serial, usegmt=True) \
             if s.flap else s.saved_stamp
         if serial <= s.no_validator_first:
             etag = stamp = ""
         match = None if s.ignore_range else \
             __import__("re").match(r"bytes=(\d+)-(\d*)", self.headers.get("Range", ""))
+        if match and int(match[1]) > 0:
+            with s.lock:
+                if self.headers.get("If-Range"):
+                    s.if_range_requests += 1
+                else:
+                    s.plain_nonzero += 1
         start = int(match[1]) if match else 0
         end = min(int(match[2]) if match and match[2] else len(body) - 1, len(body) - 1)
         self.send_response(206 if match else 200)
@@ -95,6 +101,9 @@ class ResumeIdentityTests(unittest.TestCase):
         self.server.saved_etag = ETAG
         self.server.saved_stamp = "Wed, 18 Nov 2026 23:41:52 GMT"
         self.server.flap = False
+        self.server.flap_etag = False
+        self.server.if_range_requests = 0
+        self.server.plain_nonzero = 0
         self.server.ignore_range = False
         self.server.fail_once = False
         self.server.failed = False
@@ -172,6 +181,37 @@ class ResumeIdentityTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, f"{result.stderr!r} {dict(row)}")
         self.assertEqual(row["status"], "completed", dict(row))
         self.assertTrue(self.hash_ok(target))
+
+    def test_etag_flap_with_stable_last_modified_skips_sampling(self):
+        # A modern row already stores Last-Modified: edges disagreeing on the
+        # ETag must not trigger byte sampling.
+        job, target, _ = self.add_job(
+            done=256 * 1024, validator=self.server.saved_stamp,
+            segments=((0, 0, SIZE // 2 - 1, 256 * 1024),
+                      (1, SIZE // 2, SIZE - 1, SIZE // 2)))
+        self.server.flap_etag = True
+        result = self.invoke("--resume", job)
+        row = self.job(job)
+        self.assertEqual(result.returncode, 0, f"{result.stderr!r} {dict(row)}")
+        self.assertEqual(row["status"], "completed", dict(row))
+        self.assertTrue(self.hash_ok(target))
+        self.assertEqual(self.server.plain_nonzero, 0)
+        self.assertGreater(self.server.if_range_requests, 0)
+
+    def test_last_modified_differs_same_bytes_samples_and_adopts(self):
+        job, target, _ = self.add_job(
+            done=256 * 1024, validator=self.server.saved_stamp,
+            segments=((0, 0, SIZE // 2 - 1, 256 * 1024),
+                      (1, SIZE // 2, SIZE - 1, SIZE // 2)))
+        changed_stamp = "Thu, 19 Nov 2026 23:41:52 GMT"
+        self.server.saved_stamp = changed_stamp
+        result = self.invoke("--resume", job)
+        row = self.job(job)
+        self.assertEqual(result.returncode, 0, f"{result.stderr!r} {dict(row)}")
+        self.assertEqual(row["status"], "completed", dict(row))
+        self.assertTrue(self.hash_ok(target))
+        self.assertGreater(self.server.plain_nonzero, 0)  # sampling was used
+        self.assertEqual(row["validator"], changed_stamp)
 
     def test_real_change_same_size_fails_sampling(self):
         job, target, partial = self.add_job(
