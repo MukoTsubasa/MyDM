@@ -261,6 +261,27 @@ inline void note_refresh(RefreshGate& gate, long long done,
 // A run refreshes at most this many times even when every gate check passes.
 inline constexpr int kMaxMidRunRefreshes = 8;
 
+// ---- Refresh capture classification (interactive wait) --------------------
+// A capture offered to a waiting refresh must look like the media, not a
+// poster thumbnail or an HTML error page.
+// Absolute floor: a response below this is never the file being refreshed.
+inline constexpr long long kRefreshMinCaptureBytes = 64 * 1024;
+// The relative check applies only when the expected file is large enough for
+// a fraction to be meaningful; a 5% answer of a 2 GB file is still 100 MB.
+inline constexpr long long kRefreshMinExpectedBytes = 1024 * 1024;
+// Below this fraction of the expected size the answer is a "tiny response".
+inline constexpr double kRefreshMinCaptureFraction = 0.05;
+
+inline bool refresh_capture_too_small(long long capture_bytes,
+                                      long long expected_bytes) {
+    if (capture_bytes < kRefreshMinCaptureBytes) return true;
+    if (expected_bytes >= kRefreshMinExpectedBytes &&
+        double(capture_bytes) <
+            double(expected_bytes) * kRefreshMinCaptureFraction)
+        return true;
+    return false;
+}
+
 // P1: drain when the buffer is full or the time bound elapsed.
 inline bool should_drain(std::size_t pending_bytes,
                          unsigned long long ms_since_last_write) {
