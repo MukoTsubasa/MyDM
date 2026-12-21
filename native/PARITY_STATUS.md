@@ -549,3 +549,19 @@ Connect/resume brief (partial):
   chunked or gzip+base64 frames with an explicit length/hash). Both need a new
   extension<->native transfer protocol and durable key storage; the current
   128 KiB single-frame cap and 256 KiB host frame limit are unchanged.
+
+## 21 December 2026 - F checks
+
+- F2 verified, no behaviour change: the webRequest listener ignores
+  non-2xx responses, RequestWatcher never returns a non-2xx record, and the
+  per-tab capture list is cleared on loading/URL change, frame-0 commit and
+  tab close. A source contract test now pins this.
+- F1 verified as a gap: the media extension list is still hardcoded in
+  `extension/background.js` (`MEDIA_EXT`); native sync pushes
+  `allowed_extensions` and `blocked_sites`, not the media filters. Deferred.
+- F3: the engine already has per-job limiting (`native_jobs.speed_limit`,
+  `RateLimiter::set_job`, settable from the job context menu); a control in the
+  progress window is UI-parity work and was deferred.
+- F4: not implemented. The smooth-transfer trace baseline it requires is not
+  part of this checkout; current traces show idle workers mostly during
+  refusals/stalls, which is not evidence for tail racing.

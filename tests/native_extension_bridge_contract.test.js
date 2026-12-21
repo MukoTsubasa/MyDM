@@ -70,6 +70,17 @@ test('manifest bodies are sniffed by prefix on both sides', () => {
   assert.match(bg, /mimeType: manifestKind\(stored\.body\) === 'dash'/);
 });
 
+test('failed responses are never offered and navigation clears captures', () => {
+  const bg = read('extension/background.js');
+  assert.match(bg, /details\.statusCode < 200 \|\| details\.statusCode >= 300/);
+  assert.match(bg, /changeInfo\.status === 'loading' \|\| typeof changeInfo\.url === 'string'/);
+  assert.match(bg, /resetCaptureList\(tabId\)/);
+  assert.match(bg, /frameId === 0\) resetCaptureList\(details\.tabId\)/);
+  assert.match(bg, /chrome\.tabs\.onRemoved\.addListener\(\(tabId\) => resetCaptureList\(tabId\)\)/);
+  const watcher = read('extension/request-watcher.js');
+  assert.match(watcher, /if \(rec\.status < 200 \|\| rec\.status >= 300\) return null;/);
+});
+
 test('native normalizer keeps the durable URL and reduces the Referer', () => {
   const cpp = read('native/capture_parity.h');
   assert.match(cpp, /c\.url = c\.original_url\.empty\(\)/);
