@@ -341,6 +341,29 @@ struct Segment {
     long long start = 0, end = 0, current = 0;
 };
 
+// Identity of one capture ROW, not just its id.  SQLite reuses a deleted
+// maximum id for the next insert and a File Info placeholder can be replaced
+// in place, so refresh-wait bookkeeping is tagged with the row it was decided
+// for: a re-created or changed row is evaluated afresh instead of inheriting
+// a stale rejection, probe result or "probe running" marker from its id.
+struct RefreshIdentity {
+    long long id = 0;
+    double created_at = 0;
+    long long size = 0;
+    std::wstring url;
+    std::wstring filename;
+    bool operator==(const RefreshIdentity& other) const {
+        return id == other.id && created_at == other.created_at &&
+               size == other.size && url == other.url &&
+               filename == other.filename;
+    }
+};
+
+inline RefreshIdentity refresh_identity(const Row& row) {
+    return RefreshIdentity{row.id, row.created_at, row.size, row.url,
+                           row.filename};
+}
+
 class Store {
     sqlite3* db = nullptr;
 public:
@@ -3958,6 +3981,9 @@ std::wstring url_host(const std::wstring& url);
 // carries only the decision and the display facts the prompts show.
 struct RefreshProbeResult {
     long long capture_id = 0;
+    // The exact row version this probe was run for.  A result is applied only
+    // while the row still has this identity.
+    RefreshIdentity identity;
     long long wait_task = 0;
     refresh_offer::Decision decision;
     std::wstring server_name;
@@ -4030,10 +4056,11 @@ struct App {
     std::mutex refresh_wait_mutex;
     refresh_wait::Wait refresh_wait;
     bool refresh_wait_scanning = false;
-    std::unordered_set<long long> refresh_rejected;
+    // Keyed by row id, valued by the row version the entry was decided for.
+    std::unordered_map<long long, RefreshIdentity> refresh_rejected;
     // One bounded classification probe per capture, off the UI thread.
     std::mutex refresh_probe_mutex;
-    std::unordered_set<long long> refresh_probing;
+    std::unordered_map<long long, RefreshIdentity> refresh_probing;
     std::unordered_map<long long, RefreshProbeResult> refresh_probe_results;
     HWND add_dialog_window = nullptr;
     // Stage-L: per-task progress windows, drop target, site logins (DPAPI),
@@ -12840,13 +12867,31 @@ void clear_refresh_wait_settings(Store& store) {
         store.set_setting(key, L"");
 }
 
+// A row id alone is not an identity (see RefreshIdentity).  A rejection is
+// remembered only for the exact row version it was decided on: once the row's
+// URL, size, name or timestamp changes -- or the id is reused by a new capture
+// -- the old answer no longer applies and the row may be evaluated again.
+bool refresh_row_rejected(App* app, const Row& row) {
+    if (!app) return false;
+    auto it = app->refresh_rejected.find(row.id);
+    if (it == app->refresh_rejected.end()) return false;
+    if (it->second == refresh_identity(row)) return true;
+    app->refresh_rejected.erase(it);
+    return false;
+}
+
+void reject_refresh_row(App* app, const Row& row) {
+    if (!app) return;
+    app->refresh_rejected[row.id] = refresh_identity(row);
+}
+
 // true when a queued row belongs to the waiting page and must stay queued
 // until the wait claims or rejects it.
 bool refresh_wait_reserves(App* app, long long id, const Row& row) {
     if (!app) return false;
     std::lock_guard<std::mutex> lock(app->refresh_wait_mutex);
     if (!app->refresh_wait.active) return false;
-    if (app->refresh_rejected.count(id)) return false;
+    if (refresh_row_rejected(app, row)) return false;
     return refresh_wait::reserve_from_auto_start(
         app->refresh_wait, id, utf8(row.source_url),
         utf8(header_value(row.headers, L"Referer")), std::string_view{},
@@ -12889,7 +12934,7 @@ bool accept_refresh_offer(App* app, const Row& capture) {
     }
     Store db(app->native_path);
     auto fail = [&](const std::wstring& detail, bool stop) {
-        app->refresh_rejected.insert(capture.id);
+        reject_refresh_row(app, capture);
         if (stop) stop_refresh_wait(app, false);
         else advance_queue(app);
         app->refresh();
@@ -12987,6 +13032,27 @@ bool refresh_prompt_name(App* app, const RefreshProbeResult& result) {
                                 : result.job_name) +
         L"\nServer: " + result.server_name +
         L"\n\nRename the download to the server's name?";
+    return refresh_message(app, text, L"Refresh address",
+                           MB_YESNO | MB_ICONQUESTION) == IDYES;
+}
+
+// A capture that is probably the replacement but is not an exact match (for
+// example the browser numbered the duplicate name).  Per the feature spec:
+// Yes continues the download with the new address under the name it already
+// had; No keeps waiting and lets the capture become its own download.
+bool refresh_prompt_new_link(App* app, const RefreshProbeResult& result) {
+    std::wstring text =
+        L"Is this the new link for your download?\n\n"
+        L"Download: " +
+        (result.job_name.empty() ? std::wstring(L"(unknown)")
+                                 : result.job_name) +
+        L" (" + refresh_size_text(result.job_size) + L")\n"
+        L"New link: " +
+        (result.server_name.empty() ? std::wstring(L"(unknown)")
+                                    : result.server_name) +
+        L" (" + refresh_size_text(result.capture_size) + L")\n\n"
+        L"Yes continues the download with this link and keeps the current "
+        L"name. No keeps waiting and opens the new file as its own download.";
     return refresh_message(app, text, L"Refresh address",
                            MB_YESNO | MB_ICONQUESTION) == IDYES;
 }
@@ -13283,28 +13349,42 @@ bool restart_refresh_capture(App* app, const Row& capture,
 // One bounded probe per capture, off the UI thread: normal gated transfer path
 // using the capture's OWN evidence, then classification.  Sampling proves the
 // saved bytes only when the size/class/extension already agree and the names
-// differ.
-void start_refresh_probe(App* app, long long capture_id) {
+// differ.  Both the "probe running" marker and the result are tagged with the
+// row identity, so a capture that is replaced while its probe runs can never
+// inherit that probe's answer.
+void start_refresh_probe(App* app, const Row& candidate) {
     if (!app) return;
+    const long long capture_id = candidate.id;
+    const RefreshIdentity identity = refresh_identity(candidate);
     {
         std::lock_guard<std::mutex> lock(app->refresh_probe_mutex);
-        if (app->refresh_probing.count(capture_id) ||
-            app->refresh_probe_results.count(capture_id))
+        auto running = app->refresh_probing.find(capture_id);
+        if (running != app->refresh_probing.end() &&
+            running->second == identity)
             return;
-        app->refresh_probing.insert(capture_id);
+        auto done = app->refresh_probe_results.find(capture_id);
+        if (done != app->refresh_probe_results.end() &&
+            done->second.identity == identity)
+            return;
+        app->refresh_probing[capture_id] = identity;
     }
     HWND window = app->window;
-    std::thread([app, capture_id, window] {
+    std::thread([app, capture_id, identity, window] {
         struct Done {
             App* app;
             long long id;
+            RefreshIdentity identity;
             ~Done() {
                 std::lock_guard<std::mutex> lock(app->refresh_probe_mutex);
-                app->refresh_probing.erase(id);
+                auto it = app->refresh_probing.find(id);
+                if (it != app->refresh_probing.end() &&
+                    it->second == identity)
+                    app->refresh_probing.erase(it);
             }
-        } done{app, capture_id};
+        } done{app, capture_id, identity};
         RefreshProbeResult result;
         result.capture_id = capture_id;
+        result.identity = identity;
         Store db(app->native_path);
         if (!db.valid()) return;
         refresh_wait::Wait wait;
@@ -13312,6 +13392,9 @@ void start_refresh_probe(App* app, long long capture_id) {
         Row capture = db.find(capture_id);
         Row task = db.find(wait.task_id);
         if (capture.id != capture_id || task.id != wait.task_id) return;
+        // The row changed since the probe was scheduled: its answer would be
+        // about different bytes.
+        if (!(refresh_identity(capture) == identity)) return;
 
         SourceProbeResult probe = probe_segment_source_result(app, capture);
         refresh_offer::JobFacts job;
@@ -13365,6 +13448,13 @@ void start_refresh_probe(App* app, long long capture_id) {
         result.decision = refresh_offer::classify(job, facts);
         {
             std::lock_guard<std::mutex> lock(app->refresh_probe_mutex);
+            // Only the probe that still owns this row version may publish:
+            // a newer probe for a replaced row would otherwise be overwritten
+            // by this older answer.
+            auto it = app->refresh_probing.find(capture_id);
+            if (it == app->refresh_probing.end() ||
+                !(it->second == identity))
+                return;
             app->refresh_probe_results[capture_id] = result;
         }
         if (window) PostMessageW(window, WM_UPDATED, 0, 0);
@@ -13381,7 +13471,8 @@ bool handle_refresh_probe_result(App* app, const RefreshProbeResult& result) {
     if (!db.valid()) return false;
     Row capture = db.find(result.capture_id);
     if (capture.id != result.capture_id ||
-        app->refresh_rejected.count(capture.id))
+        !(result.identity == refresh_identity(capture)) ||
+        refresh_row_rejected(app, capture))
         return true;
     bool accepted = false;
     switch (result.decision.kind) {
@@ -13389,8 +13480,8 @@ bool handle_refresh_probe_result(App* app, const RefreshProbeResult& result) {
         accepted = adopt_refresh_capture(app, capture, result, false);
         break;
     case refresh_offer::Kind::name_differs:
-        accepted = adopt_refresh_capture(
-            app, capture, result, refresh_prompt_name(app, result));
+        if (refresh_prompt_new_link(app, result))
+            accepted = adopt_refresh_capture(app, capture, result, false);
         break;
     case refresh_offer::Kind::size_differs:
         if (refresh_prompt_restart(app, result))
@@ -13402,8 +13493,9 @@ bool handle_refresh_probe_result(App* app, const RefreshProbeResult& result) {
     }
     if (accepted) return false;
     // Never match this capture again; its normal File Info/start flow handles
-    // it as a separate download while the wait keeps running.
-    app->refresh_rejected.insert(capture.id);
+    // it as a separate download while the wait keeps running.  The rejection
+    // is tied to this row version, so a replaced capture is re-evaluated.
+    reject_refresh_row(app, capture);
     return true;
 }
 
@@ -13430,7 +13522,7 @@ void scan_refresh_candidates(App* app) {
         refresh_wait::Offer offer;
         bool found = false;
         for (const Row& row : db.rows()) {
-            if (app->refresh_rejected.count(row.id)) continue;
+            if (refresh_row_rejected(app, row)) continue;
             // A File Info placeholder owned by the prompt queue is never
             // claimed by the refresh wait.
             if (row.status == L"awaiting" &&
@@ -13453,6 +13545,7 @@ void scan_refresh_candidates(App* app) {
             break;
         }
         if (!found) break;
+        const RefreshIdentity identity = refresh_identity(candidate);
         RefreshProbeResult probe;
         bool ready = false, need_probe = false;
         {
@@ -13461,14 +13554,19 @@ void scan_refresh_candidates(App* app) {
             if (it != app->refresh_probe_results.end()) {
                 probe = it->second;
                 app->refresh_probe_results.erase(it);
-                ready = true;
-            } else if (!app->refresh_probing.count(candidate.id)) {
-                need_probe = true;
+                // A result for an earlier version of this row says nothing
+                // about the capture that exists now.
+                ready = probe.identity == identity;
+            }
+            if (!ready) {
+                auto running = app->refresh_probing.find(candidate.id);
+                need_probe = running == app->refresh_probing.end() ||
+                             !(running->second == identity);
             }
         }
         if (!ready) {
             // Keep the capture reserved while its one bounded probe runs.
-            if (need_probe) start_refresh_probe(app, candidate.id);
+            if (need_probe) start_refresh_probe(app, candidate);
             break;
         }
         if (!handle_refresh_probe_result(app, probe)) break;
@@ -17836,6 +17934,11 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
                 if (native.setting("auto_check_updates") == L"1")
                     start_update_check(app, true);
             }
+            // The capture host is a separate process and cannot post
+            // WM_UPDATED, so this timer is the only wake-up for its rows: a
+            // capture must be scanned (and claimed by an active wait) before
+            // the File Info prompt or the queue touches it.
+            if (!app->prompting_file_info) scan_refresh_candidates(app);
             prompt_for_awaiting_rows(app);
             advance_queue(app);
             return 0;

@@ -361,12 +361,21 @@ class RefreshWorkflowSourceTests(unittest.TestCase):
         self.assertIn("refresh_wait_reserves(app, id, queued_row)",
                       self.advance)
         # A non-accepted capture is released to the normal flow: the wait
-        # keeps running and never matches that same row again.
-        self.assertIn("app->refresh_rejected.insert(capture.id);", self.text)
+        # keeps running and never matches that same row version again.
+        self.assertIn("void reject_refresh_row(App* app, const Row& row)",
+                      self.text)
+        self.assertIn("app->refresh_rejected[row.id] = refresh_identity(row);",
+                      self.text)
         self.assertNotIn('db.update(candidate.id, "paused"', self.scan)
         # Ending the wait for any reason also releases reservations.
         self.assertIn("advance_queue(app);", self.stop)
         self.assertIn("refresh_rejected.clear();", self.stop)
+        # A rejection belongs to one row version, not to a reusable id: a
+        # capture replaced under the same id is evaluated again.
+        self.assertIn("bool refresh_row_rejected(App* app, const Row& row)",
+                      self.text)
+        self.assertIn("it->second == refresh_identity(row)", self.text)
+        self.assertIn("app->refresh_rejected.erase(it);", self.text)
 
     def test_accept_is_atomic_and_never_loses_the_capture(self):
         self.assertIn(
@@ -401,17 +410,28 @@ class RefreshWorkflowSourceTests(unittest.TestCase):
 
     def test_scan_claims_new_rows_and_reject_continues(self):
         self.assertNotIn("row.id <= wait.max_id", self.scan)
-        self.assertIn("refresh_rejected.count(row.id)", self.scan)
+        self.assertIn("refresh_row_rejected(app, row)", self.scan)
         self.assertIn('row.status != L"queued"', self.scan)
         self.assertIn("app->prompting_ids.count(row.id)", self.scan)
         self.assertIn("app->prompt_queue.contains(row.id)", self.scan)
         self.assertIn("offer.created_at = row.created_at;", self.scan)
-        # One bounded probe per capture, then classification.
-        self.assertIn("start_refresh_probe(app, candidate.id)", self.scan)
+        # One bounded probe per capture, then classification.  Probe bookkeeping
+        # is tied to the row version so a replaced capture is probed again.
+        self.assertIn("start_refresh_probe(app, candidate)", self.scan)
         self.assertIn("handle_refresh_probe_result(app, probe)", self.scan)
         self.assertIn("app->refresh_probe_results.find(candidate.id)",
                       self.scan)
+        self.assertIn("ready = probe.identity == identity;", self.scan)
         self.assertNotIn("refresh_wait::auto_accept(wait, offer)", self.scan)
+
+    def test_timer_scans_before_prompting(self):
+        # The capture host is a separate process and cannot post WM_UPDATED,
+        # so the main timer must scan before the File Info prompt opens.
+        timer = slice_between(self.text, "case WM_TIMER:",
+                              "case WM_UPDATE_OFFER:")
+        self.assertIn("scan_refresh_candidates(app);", timer)
+        self.assertLess(timer.index("scan_refresh_candidates(app);"),
+                        timer.index("prompt_for_awaiting_rows(app);"))
 
     def test_stop_reports_no_replacement_without_discarding_rows(self):
         self.assertIn("No replacement address was found", self.stop)

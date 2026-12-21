@@ -379,7 +379,7 @@ class SmartRefreshTests(unittest.TestCase):
         proc.wait(timeout=15)
 
     # -- tests -------------------------------------------------------------
-    def test_same_size_mirror_rename_yes_keeps_progress(self):
+    def test_same_size_mirror_different_name_yes_keeps_name_and_progress(self):
         job_id, target, partial = self.prepare_job()
         with closing(sqlite3.connect(self.db)) as conn:
             for key, value in (
@@ -397,11 +397,13 @@ class SmartRefreshTests(unittest.TestCase):
             f"http://127.0.0.1:{self.server.server_port}/mirror/movie.mp4",
             "mirror.mp4", len(BODY))
         self.wake(window)
+        # Yes continues with the new link but keeps the name the job had.
         row = self.wait_for(
-            lambda: (self.job(job_id)["filename"] == "mirror.mp4"
+            lambda: ("mirror" in self.job(job_id)["url"]
                      and dict(self.job(job_id))),
-            message="rename not applied")
-        self.assertIn("mirror", row["url"])
+            message="link was not adopted")
+        self.assertEqual(row["filename"], "movie.mp4")
+        self.assertEqual(pathlib.Path(row["path"]).name, "movie.mp4")
         self.wait_for(lambda: self.job(job_id)["status"] == "completed",
                       message="download did not complete")
         # The resumed transfer asked for the remainder, not the whole file
@@ -423,22 +425,22 @@ class SmartRefreshTests(unittest.TestCase):
             "MyDMNativeRefreshWaiting", None), "wait window stayed open")
         self.close_app(proc, window)
 
-    def test_same_size_mirror_rename_no_keeps_name(self):
-        job_id, target, _ = self.prepare_job()
+    def test_same_size_mirror_different_name_no_keeps_waiting(self):
+        job_id, _, _ = self.prepare_job()
         proc, window = self.launch(answer="no", select_id=job_id)
         self.start_wait(window)
-        self.insert_capture(
+        capture = self.insert_capture(
             f"http://127.0.0.1:{self.server.server_port}/mirror/movie.mp4",
             "mirror.mp4", len(BODY))
         self.wake(window)
-        row = self.wait_for(
-            lambda: ("mirror" in self.job(job_id)["url"] and dict(self.job(job_id))),
-            message="link not adopted")
-        self.assertEqual(row["filename"], "movie.mp4")
-        self.wait_for(lambda: self.job(job_id)["status"] == "completed",
-                      message="download did not complete")
-        final = pathlib.Path(self.job(job_id)["path"])
-        self.assertEqual(final.read_bytes(), BODY)
+        # No keeps waiting: the waiting job is untouched and the capture is
+        # released to become its own download.
+        self.wait_for(lambda: self.job(capture)["status"] != "queued",
+                      message="capture was not released")
+        self.assertTrue(self.job(job_id)["url"].endswith("movie.mp4"),
+                        "waiting job must stay untouched")
+        self.assertTrue(self.user32.lib.FindWindowW(
+            "MyDMNativeRefreshWaiting", None), "wait must continue")
         self.close_app(proc, window)
 
     def test_numbered_capture_claims_waiting_job(self):
@@ -458,12 +460,55 @@ class SmartRefreshTests(unittest.TestCase):
                      dict(self.job(job_id))),
             message="numbered capture was not adopted")
         self.assertEqual(row["filename"], "movie.mp4")
-        self.assertEqual(pathlib.Path(row["path"]), target)
+        self.assertEqual(pathlib.Path(row["path"]).name, "movie.mp4")
         self.wait_for(lambda: self.job(job_id)["status"] == "completed",
                       message="download did not complete")
         self.assertEqual(pathlib.Path(self.job(job_id)["path"]).read_bytes(),
                          BODY)
         self.assertIsNone(self.job(capture), "capture row was not retired")
+        self.close_app(proc, window)
+
+    def test_replaced_capture_under_reused_id_is_evaluated_again(self):
+        # The capture host cannot post WM_UPDATED and SQLite reuses a deleted
+        # maximum id.  A rejected capture that is replaced by a new one under
+        # the same id must be probed again instead of inheriting the stale
+        # rejection (which used to open File Info and start a numbered job).
+        job_id, _, _ = self.prepare_job(done=0)
+        self.server.mirror_name = "movie.mp4"
+        proc, window = self.launch(answer="no", select_id=job_id)
+        self.start_wait(window)
+        bad = f"http://127.0.0.1:{self.server.server_port}/forbidden/movie.mp4"
+        first = self.insert_capture(bad, "movie.mp4", len(BODY),
+                                    capture_id="cap-bad")
+        self.wake(window)
+        self.wait_for(lambda: self.server.forbidden_hits >= 1,
+                      message="bad capture was not probed")
+        self.wait_for(
+            lambda: self.job(first)["status"] in ("error", "completed"),
+            message="rejected capture was not released")
+        with closing(sqlite3.connect(self.db)) as conn:
+            conn.execute("DELETE FROM native_jobs WHERE id=?", (first,))
+            conn.commit()
+        second = self.insert_capture(
+            f"http://127.0.0.1:{self.server.server_port}/mirror/movie.mp4",
+            "movie.mp4", len(BODY), capture_id="cap-good")
+        self.assertEqual(second, first, "expected the row id to be reused")
+        self.wake(window)
+        self.wait_for(lambda: "mirror" in self.job(job_id)["url"],
+                      message="replacement capture was not adopted")
+        self.close_app(proc, window)
+
+    def test_timer_claims_capture_without_wm_updated(self):
+        # No wake(): the main timer alone must discover the capture row.
+        job_id, _, _ = self.prepare_job(done=0)
+        self.server.mirror_name = "movie.mp4"
+        proc, window = self.launch(answer="no", select_id=job_id)
+        self.start_wait(window)
+        self.insert_capture(
+            f"http://127.0.0.1:{self.server.server_port}/mirror/movie.mp4",
+            "movie.mp4", len(BODY), capture_id="cap-timer")
+        self.wait_for(lambda: "mirror" in self.job(job_id)["url"], timeout=40,
+                      message="timer did not claim the capture")
         self.close_app(proc, window)
 
     def test_resumed_error_opens_refresh_waiting_window(self):
