@@ -4116,6 +4116,10 @@ struct App {
     // explicitly resumed this job.
     std::unordered_set<long long> error_shown;
     std::unordered_set<long long> resumed_for_error;
+    // Error prompts are shown from WM_UPDATED after refresh()/advance_queue()
+    // finish, never from inside refresh_progress() (a prompt may open another
+    // refresh through the Refresh Address command).
+    std::vector<long long> pending_error_prompts;
     // The first progress tick seeds error_shown for rows already in error
     // at startup so they never pop a dialog unbidden.
     bool error_rows_seeded = false;
@@ -4804,7 +4808,14 @@ struct App {
                         ui_dialogs2::close_progress_window(existing->second);
                         progress_windows.erase(existing);
                     }
-                    show_download_error(this, row);
+                    // Defer presentation: a prompt may call back into
+                    // refresh() through the Refresh Address command, so it
+                    // must run after this refresh pass has finished.
+                    if (!is_running(row.id) && !error_shown.count(row.id) &&
+                        std::find(pending_error_prompts.begin(),
+                                  pending_error_prompts.end(), row.id) ==
+                            pending_error_prompts.end())
+                        pending_error_prompts.push_back(row.id);
                     continue;
                 }
                 if (existing == progress_windows.end()) {
@@ -13133,8 +13144,12 @@ bool adopt_refresh_capture(App* app, const Row& capture,
     if (rename) {
         const std::wstring folder =
             task.path.substr(0, task.path.find_last_of(L'\\'));
+        // A numbered capture name is a collision artifact, never a proposed
+        // rename: fall back to its un-numbered base when the server is silent.
+        const std::wstring fallback = wide(
+            refresh_wait::strip_numbered_suffix(utf8(capture.filename)));
         std::wstring wanted = extension_kept_name(
-            result.server_name.empty() ? capture.filename : result.server_name,
+            result.server_name.empty() ? fallback : result.server_name,
             task.filename);
         const std::wstring base = folder + L"\\" + wanted;
         // The capture row is retired by this adoption, so its own reservation
@@ -16878,7 +16893,10 @@ void request_refresh_address(App* app, HWND hwnd, Row row, bool prompt_source) {
 // a resumed job with a source page is offered a link refresh; everything else
 // gets an ordinary error box. Deduped by App::error_shown per attempt.
 void show_download_error(App* app, const Row& row) {
-    if (!app || !app->window || app->error_shown.count(row.id)) return;
+    // A live worker still owns this row (it may be inside refresh_expired_link).
+    // Defer with no side effects: the next WM_UPDATED after reap() retries.
+    if (!app || !app->window || app->is_running(row.id)) return;
+    if (app->error_shown.count(row.id)) return;
     app->error_shown.insert(row.id);
     std::wstring detail = row.error_message.empty()
         ? L"The download could not be completed." : row.error_message;
@@ -16887,17 +16905,10 @@ void show_download_error(App* app, const Row& row) {
         // One wait at a time: do not offer a second browser refresh while
         // another download is waiting for its link.
         if (refresh_wait_busy(app, app->window)) return;
-        std::wstring page = row_source_page(row);
-        std::wstring text = row.filename + L" failed to resume.\n\n" + detail;
-        text += page.empty()
-            ? L"\n\nNo original web page is saved. Refresh its download "
-              L"address in the browser anyway?"
-            : L"\n\nRefresh its download address from the original page?";
-        if (MessageBoxW(app->window, text.c_str(), L"Download failed",
-                        MB_YESNO | MB_ICONWARNING) == IDYES)
-            // prompt_source=true: a job without a saved page asks for it so
-            // the browser refresh is still possible (Redownload included).
-            request_refresh_address(app, app->window, row, true);
+        // The same single flow as the context-menu command: its confirmation,
+        // missing-source-page prompt, waiting window and browser launch are
+        // the prompt (no extra Yes/No box first).
+        request_refresh_address(app, app->window, row, true);
         return;
     }
     MessageBoxW(app->window,
@@ -17888,6 +17899,21 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
             scan_refresh_candidates(app);
             prompt_for_awaiting_rows(app);
             advance_queue(app);
+            // Present pending error prompts only now that refresh() and the
+            // queue pass are complete. Re-read the row: its state may have
+            // changed (completed, restarted or reaped) since it was queued.
+            {
+                std::vector<long long> prompts;
+                prompts.swap(app->pending_error_prompts);
+                if (!prompts.empty()) {
+                    Store native(app->native_path);
+                    for (long long id : prompts) {
+                        Row row = native.find(id);
+                        if (row.id == id && row.status == L"error")
+                            show_download_error(app, row);
+                    }
+                }
+            }
             // --ui-test hook: select one row by id so tests can drive the
             // row commands without synthesising mouse input.
             if (app->ui_test_mode) {

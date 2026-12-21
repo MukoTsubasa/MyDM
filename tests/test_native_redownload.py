@@ -62,14 +62,15 @@ class RedownloadSourceTests(unittest.TestCase):
         body = self.slice(
             "// One-time terminal-error presentation, matching Python",
             "// S10b: drag-out of completed download files")
-        self.assertIn("row_source_page(row)", body)
+        # The resumed branch delegates the whole prompt (including the
+        # missing-page ask) to the shared Refresh Address command.
+        self.assertIn("if (resumed)", body)
+        self.assertIn("refresh_wait_busy(app, app->window)", body)
         self.assertIn("request_refresh_address(app, app->window, row, true)",
                       body)
+        self.assertNotIn("MB_YESNO", body)
         # The plain error box is only the non-resumed branch.
-        self.assertIn("std::wstring page = row_source_page(row);", body)
-        self.assertIn("No original web page is saved", body)
-        self.assertIn("request_refresh_address(app, app->window, row, true)",
-                      body)
+        self.assertIn("MB_ICONERROR", body)
 
     def test_wait_owns_the_job_before_the_silent_scan(self):
         run = self.slice("void run_download(", "void download(App* app")

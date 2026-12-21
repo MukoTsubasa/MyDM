@@ -342,15 +342,17 @@ class SmartRefreshTests(unittest.TestCase):
             time.sleep(.05)
         self.fail("waiting window did not appear")
 
-    def insert_capture(self, url, filename, size, capture_id="cap-smart-1"):
+    def insert_capture(self, url, filename, size, capture_id="cap-smart-1",
+                       page=None):
+        page_url = page or self.page_url()
         with closing(sqlite3.connect(self.db)) as conn:
             capture = conn.execute(
                 "INSERT INTO native_jobs(url,filename,path,status,source_url,"
                 "origin,size,headers,capture_id) "
                 "VALUES(?,?,?,'queued',?,'captured',?,?,?)",
                 (url, filename, str(self.downloads / ("capture-" + filename)),
-                 self.page_url(),
-                 size, f"Referer: {self.page_url()}\r\n", capture_id)).lastrowid
+                 page_url, size, f"Referer: {page_url}\r\n",
+                 capture_id)).lastrowid
             conn.commit()
         return capture
 
@@ -437,6 +439,49 @@ class SmartRefreshTests(unittest.TestCase):
                       message="download did not complete")
         final = pathlib.Path(self.job(job_id)["path"])
         self.assertEqual(final.read_bytes(), BODY)
+        self.close_app(proc, window)
+
+    def test_numbered_capture_claims_waiting_job(self):
+        job_id, target, _partial = self.prepare_job()
+        self.server.mirror_name = "movie.mp4"
+        proc, window = self.launch(answer="no", select_id=job_id)
+        self.start_wait(window)
+        # The browser-generated duplicate name and a re-opened tab URL (same
+        # page path, different query) must still identify the waiting file.
+        capture = self.insert_capture(
+            f"http://127.0.0.1:{self.server.server_port}/mirror/movie.mp4",
+            "movie (1).mp4", len(BODY),
+            page=self.page_url() + "?again=1")
+        self.wake(window)
+        row = self.wait_for(
+            lambda: ("mirror" in self.job(job_id)["url"] and
+                     dict(self.job(job_id))),
+            message="numbered capture was not adopted")
+        self.assertEqual(row["filename"], "movie.mp4")
+        self.assertEqual(pathlib.Path(row["path"]), target)
+        self.wait_for(lambda: self.job(job_id)["status"] == "completed",
+                      message="download did not complete")
+        self.assertEqual(pathlib.Path(self.job(job_id)["path"]).read_bytes(),
+                         BODY)
+        self.assertIsNone(self.job(capture), "capture row was not retired")
+        self.close_app(proc, window)
+
+    def test_resumed_error_opens_refresh_waiting_window(self):
+        job_id, _, _ = self.prepare_job(done=0)
+        with closing(sqlite3.connect(self.db)) as conn:
+            conn.execute(
+                "UPDATE native_jobs SET status='error',url=?,source_url=?,"
+                "error_code='NEEDS_REFRESH',error_message='HTTP 403' "
+                "WHERE id=?",
+                (f"http://127.0.0.1:{self.server.server_port}/forbidden.mp4",
+                 self.page_url(), job_id))
+            conn.commit()
+        proc, window = self.launch(answer="yes", select_id=job_id)
+        self.user32.lib.PostMessageW(window, WM_COMMAND, 104, 0)  # Resume
+        self.wait_for(
+            lambda: self.user32.lib.FindWindowW(
+                "MyDMNativeRefreshWaiting", None),
+            message="resume error did not open the waiting window")
         self.close_app(proc, window)
 
     def test_different_size_restart_yes_replaces_job(self):

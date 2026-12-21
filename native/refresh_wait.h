@@ -58,6 +58,25 @@ inline std::string lower_ascii(std::string_view text) {
     return fold_name(text);
 }
 
+// Remove a trailing auto-number suffix (" (N)") immediately before the final
+// extension, matching ui_parity::numbered_filename's format.  A name without a
+// real stem before the suffix is left alone: "(1).mp4" stays "(1).mp4".
+inline std::string strip_numbered_suffix(std::string_view filename) {
+    const std::string unchanged(filename);
+    const size_t dot = filename.find_last_of('.');
+    if (dot == std::string_view::npos || dot == 0 || dot + 1 >= filename.size())
+        return unchanged;
+    const std::string_view stem = filename.substr(0, dot);
+    if (stem.size() < 4 || stem.back() != ')') return unchanged;
+    const size_t open = stem.rfind(" (");
+    if (open == std::string_view::npos || open == 0) return unchanged;
+    if (open + 2 >= stem.size() - 1) return unchanged;  // at least one digit
+    for (size_t i = open + 2; i + 1 < stem.size(); ++i)
+        if (stem[i] < '0' || stem[i] > '9') return unchanged;
+    return std::string(stem.substr(0, open)) +
+           std::string(filename.substr(dot));
+}
+
 // Python refresh_wait._page_key: only http(s) URLs with a host are keys;
 // scheme and authority are lower-cased, the path loses trailing slashes, the
 // query is kept verbatim and the fragment is dropped.  Path case is kept
@@ -136,8 +155,9 @@ inline bool same_page(const Wait& wait, const Offer& offer) {
 // byte size.  Everything else is unrelated and stays a separate download.
 inline bool same_file_details(const Wait& wait, std::string_view filename,
                               long long file_size) {
-    const std::string name = fold_name(filename);
-    const std::string expected = fold_name(wait.expected_filename);
+    const std::string name = fold_name(strip_numbered_suffix(filename));
+    const std::string expected =
+        fold_name(strip_numbered_suffix(wait.expected_filename));
     if (!name.empty() && !expected.empty() && name == expected) return true;
     return wait.expected_size > 0 && file_size == wait.expected_size;
 }
@@ -167,8 +187,9 @@ inline Match match(const Wait& wait, const Offer& offer) {
         if (same_file_family(wait, offer)) return Match::different_page;
         return Match::reject;
     }
-    std::string name = fold_name(offer.filename);
-    std::string expected = fold_name(wait.expected_filename);
+    std::string name = fold_name(strip_numbered_suffix(offer.filename));
+    std::string expected =
+        fold_name(strip_numbered_suffix(wait.expected_filename));
     if (!name.empty() && !expected.empty() && name == expected &&
         wait.expected_size > 0 && offer.file_size >= 0 &&
         offer.file_size == wait.expected_size)

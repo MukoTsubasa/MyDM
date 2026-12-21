@@ -118,6 +118,39 @@ int main() {
     Offer folded = offer;
     folded.filename = "MOVIE.MKV";
     check(match(wait, folded) == Match::exact, "casefolded filename");
+
+    // Auto-numbered duplicate names are the same file family.
+    check(strip_numbered_suffix("movie (1).mp4") == "movie.mp4",
+          "strip numbered suffix");
+    check(strip_numbered_suffix("movie (12).mkv") == "movie.mkv",
+          "strip multi-digit suffix");
+    check(strip_numbered_suffix("movie.mp4") == "movie.mp4",
+          "plain name unchanged");
+    check(strip_numbered_suffix("movie (1)") == "movie (1)",
+          "no extension unchanged");
+    check(strip_numbered_suffix("(1).mp4") == "(1).mp4",
+          "empty stem unchanged");
+    Offer numbered = offer;
+    numbered.filename = "movie (1).mkv";
+    check(match(wait, numbered) == Match::exact, "numbered exact");
+    Offer numbered_unknown = numbered;
+    numbered_unknown.file_size = -1;
+    check(match(wait, numbered_unknown) == Match::uncertain,
+          "numbered unknown size asks");
+    Offer numbered_page = numbered;
+    numbered_page.source_url = "https://other.example/download";
+    numbered_page.tab_url.clear();
+    numbered_page.referer.clear();
+    check(match(wait, numbered_page) == Match::different_page,
+          "numbered different page asks");
+    check(reserve_from_auto_start(wait, 11, "https://other.example/", "",
+                                  "", "movie (12).mkv", -1),
+          "numbered capture reserved");
+    Offer numbered_unrelated = numbered_page;
+    numbered_unrelated.filename = "other (1).mkv";
+    numbered_unrelated.file_size = 42;
+    check(match(wait, numbered_unrelated) == Match::reject,
+          "numbered unrelated still rejected");
     Offer unknown = offer;
     unknown.file_size = -1;
     check(match(wait, unknown) == Match::uncertain, "unknown size");
@@ -416,6 +449,12 @@ class RefreshWorkflowSourceTests(unittest.TestCase):
             self.text, "void show_download_error(App* app, const Row& row) {",
             "// S10b: drag-out")
         self.assertIn("refresh_wait_busy(app, app->window)", show)
+        self.assertIn("app->is_running(row.id)", show)
+        self.assertIn("app->error_shown", show)
+        self.assertIn("app->resumed_for_error.erase(row.id)", show)
+        self.assertNotIn("MB_YESNO", show)
+        self.assertIn("request_refresh_address(app, app->window, row, true)",
+                      show)
         waiting = slice_between(
             self.text, "void show_refresh_waiting_window(",
             "// --- Interactive Refresh Address")

@@ -248,17 +248,21 @@ class SourceInvariantTests(unittest.TestCase):
             self.assertNotIn(forbidden, classify)
 
     def test_gui_error_popup_is_one_time_and_gated(self):
-        show = self.text[self.text.index("void show_download_error(App* app"):]
-        show = show[:show.index("LRESULT CALLBACK window_proc(")]
+        show = self.text[self.text.index(
+            "void show_download_error(App* app, const Row& row) {"):]
+        show = show[:show.index("// S10b: drag-out")]
+        # A live worker defers the prompt with no bookkeeping side effects.
+        self.assertIn("app->is_running(row.id)", show)
+        self.assertLess(show.index("app->is_running(row.id)"),
+                        show.index("app->error_shown.insert(row.id)"))
         self.assertIn("app->error_shown.count(row.id)", show)
         self.assertIn("app->error_shown.insert(row.id)", show)
         self.assertIn("app->resumed_for_error.erase(row.id)", show)
-        # Ordinary error unless the job was explicitly resumed; Yes reuses
-        # the Refresh Address command path, asking for a page when none was
-        # saved (so a Redownload can always fall back to the browser).
+        # The resumed path uses the same single Refresh Address flow as the
+        # context-menu command; only the ordinary path has a plain error box.
         self.assertIn("if (resumed)", show)
-        self.assertIn("row_source_page(row)", show)
-        self.assertIn("MB_YESNO", show)
+        self.assertNotIn("MB_YESNO", show)
+        self.assertIn("refresh_wait_busy(app, app->window)", show)
         self.assertIn("request_refresh_address(app, app->window, row, true)",
                       show)
         self.assertIn("MB_ICONERROR", show)
@@ -266,14 +270,22 @@ class SourceInvariantTests(unittest.TestCase):
     def test_progress_window_closed_before_single_error_report(self):
         progress = self.text[self.text.index("void refresh_progress("):]
         progress = progress[:progress.index("bool start(long long id);")]
-        self.assertRegex(
-            progress,
-            r"if \(existing != progress_windows\.end\(\)\) \{\s*"
-            r"(?:set_taskbar_progress\([^\n]*\);\s*)?"
-            r"ui_dialogs2::close_progress_window\(existing->second\);\s*"
-            r"progress_windows\.erase\(existing\);\s*\}\s*"
-            r"show_download_error\(this, row\);\s*continue;")
+        close = progress.index(
+            "ui_dialogs2::close_progress_window(existing->second);")
+        queued = progress.index("pending_error_prompts.push_back(row.id);")
+        self.assertLess(close, queued)
+        self.assertIn("progress_windows.erase(existing);", progress[close:])
+        self.assertIn("if (!is_running(row.id) && !error_shown.count(row.id)",
+                      progress)
+        self.assertNotIn("show_download_error(this, row);", progress)
         self.assertIn("error_shown.erase(row.id)", progress)
+        updated = self.text[self.text.index("case WM_UPDATED:"):]
+        updated = updated[:updated.index("case WM_COMMAND:")]
+        self.assertLess(updated.index("app->refresh();"),
+                        updated.index("advance_queue(app);"))
+        self.assertLess(updated.index("advance_queue(app);"),
+                        updated.index("prompts.swap(app->pending_error_prompts);"))
+        self.assertIn("show_download_error(app, row);", updated)
 
     def test_resume_paths_mark_resumed_for_error(self):
         self.assertIn("app->resumed_for_error.insert(row->id)", self.text)
@@ -485,13 +497,13 @@ class NativeErrorParityExecutableTests(unittest.TestCase):
         self.assertLessEqual(len(row["error_message"]), 243)
 
     def test_explicit_resume_offers_refresh_on_403(self):
-        """A user-resumed paused job that hits 403 gets the refresh offer.
+        """A user-resumed paused job that hits 403 enters the refresh flow.
 
         The durable link always answers 403 and the source page only repeats
         that same link, so the refresh cannot silently repair the row. The
-        dialog must therefore be the MB_YESNO refresh offer, never the plain
-        MB_ICONERROR box, and the expired link must not enter the queue-level
-        scheduled retry.
+        resumed path must open the same waiting window as the context-menu
+        Refresh Address command, never the plain MB_ICONERROR box, and the
+        expired link must not enter the queue-level scheduled retry.
         """
         server = self.start_server(status=403)
         # The UI uses the profile database, not the standalone CLI path.
@@ -615,21 +627,11 @@ class NativeErrorParityExecutableTests(unittest.TestCase):
             "the paused job could not be selected")
 
         user32.PostMessageW(window, 0x0111, 104, 0)  # Resume Download
-        box = find_window("#32770", 20)
-        self.assertTrue(box, "no error dialog after an explicit resume")
-        yes = user32.GetDlgItem(box, 6)  # IDYES
-        no = user32.GetDlgItem(box, 7)  # IDNO
-        ok = user32.GetDlgItem(box, 1)  # IDOK
-        self.assertTrue(yes, "refresh offer (Yes) was not shown")
-        self.assertTrue(no, "refresh offer (No) was not shown")
-        self.assertFalse(ok, "the plain error box was shown instead")
-
-        user32.SendMessageW(box, 0x0111, 7, 0)  # No: keep the job as it is
-        deadline = time.monotonic() + 5
-        while user32.IsWindow(box) and time.monotonic() < deadline:
-            time.sleep(.05)
-        self.assertFalse(user32.IsWindow(box), "refresh offer did not close")
-
+        waiting = find_window("MyDMNativeRefreshWaiting", 20)
+        self.assertTrue(waiting,
+                        "refresh waiting window did not open after resume error")
+        self.assertFalse(find_window("#32770", 1),
+                         "the plain error box was shown instead")
         time.sleep(.5)
         row = self.job(job_id)
         self.assertEqual(row["status"], "error")

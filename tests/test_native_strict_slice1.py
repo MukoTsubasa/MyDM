@@ -157,7 +157,8 @@ class SourceInvariantTests(unittest.TestCase):
         error = block.index('if (row.status == L"error")')
         window_gate = block.index("if (existing == progress_windows.end())")
         self.assertLess(error, window_gate)
-        self.assertIn("show_download_error(this, row);", block[error:])
+        self.assertIn("pending_error_prompts.push_back(row.id);", block[error:])
+        self.assertNotIn("show_download_error(this, row);", block)
         self.assertIn("if (!error_rows_seeded)", block)
         self.assertIn("error_shown.insert(row.id)", block)
 
