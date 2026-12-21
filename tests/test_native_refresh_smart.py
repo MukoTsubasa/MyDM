@@ -1,0 +1,632 @@
+"""Interactive refresh offer classification through the real --ui-test app.
+
+Loopback only: the waiting job and the capture point at one local server. The
+test drives the real main window (select row, Refresh Address), inserts the
+capture row the extension would insert, and checks the classified outcome:
+silent adoption, rename prompt, restart swap or error-and-keep-waiting.
+"""
+
+import ctypes
+import os
+import pathlib
+import re
+import sqlite3
+import subprocess
+import tempfile
+import threading
+import time
+import unittest
+from contextlib import closing
+from ctypes import wintypes
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import urlparse
+
+if __package__:
+    from .native_capture_fixture import private_host_fixture
+else:
+    from native_capture_fixture import private_host_fixture
+
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+BODY = bytes((i * 11) % 251 for i in range(512 * 1024))
+OTHER = bytes((i * 7) % 253 for i in range(300 * 1024))
+ETAG = '"smart-refresh-fixture"'
+PARTIAL = 100 * 1024
+ID_REFRESH_ADDRESS = 222
+WM_UPDATED = 0x8001
+WM_COMMAND = 0x0111
+ID_EXIT = 132
+
+
+class _Handler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        server = self.server
+        path = urlparse(self.path).path
+        if path == "/page.html":
+            body = b"<html><body>watch</body></html>"
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        if path.startswith("/forbidden"):
+            server.forbidden_hits += 1
+            self.send_response(403)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        if path.startswith("/html"):
+            body = b"<html><body>not a file</body></html>"
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        if path.startswith("/mirror") or path.startswith("/media"):
+            data = server.body
+            mime = "video/mp4"
+            name = "movie.mp4"
+            if path.startswith("/mirror"):
+                server.mirror_hits += 1
+                data = server.mirror_body
+                mime = server.mirror_mime
+                name = server.mirror_name
+                match = re.match(r"bytes=(\d+)-(\d*)",
+                                 self.headers.get("Range") or "")
+                if match:
+                    server.mirror_ranges.append(
+                        (int(match.group(1)),
+                         int(match.group(2)) if match.group(2) else -1))
+                server.mirror_cookies.append(self.headers.get("Cookie") or "")
+            total = len(data)
+            start, end = 0, total - 1
+            match = re.match(r"bytes=(\d+)-(\d*)", self.headers.get("Range") or "")
+            if match:
+                start = int(match.group(1))
+                if match.group(2):
+                    end = min(int(match.group(2)), total - 1)
+                if start > end or start >= total:
+                    self.send_response(416)
+                    self.send_header("Content-Range", f"bytes */{total}")
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                chunk = data[start:end + 1]
+                self.send_response(206)
+                self.send_header("Content-Range", f"bytes {start}-{end}/{total}")
+            else:
+                chunk = data
+                self.send_response(200)
+            self.send_header("Content-Length", str(len(chunk)))
+            self.send_header("Content-Type", mime)
+            self.send_header("ETag", ETAG)
+            self.send_header("Accept-Ranges", "bytes")
+            self.send_header("Content-Disposition",
+                             f'attachment; filename="{name}"')
+            self.end_headers()
+            self.wfile.write(chunk)
+            return
+        self.send_response(404)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    def log_message(self, *_args):
+        pass
+
+
+class MONITORINFO(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", wintypes.DWORD),
+        ("rcMonitor", wintypes.RECT),
+        ("rcWork", wintypes.RECT),
+        ("dwFlags", wintypes.DWORD),
+    ]
+
+
+class User32:
+    def __init__(self):
+        self.lib = ctypes.WinDLL("user32", use_last_error=True)
+        self.lib.FindWindowW.argtypes = (wintypes.LPCWSTR, wintypes.LPCWSTR)
+        self.lib.FindWindowW.restype = wintypes.HWND
+        self.lib.GetWindowThreadProcessId.argtypes = (
+            wintypes.HWND, ctypes.POINTER(wintypes.DWORD))
+        self.lib.GetDlgItem.argtypes = (wintypes.HWND, ctypes.c_int)
+        self.lib.GetDlgItem.restype = wintypes.HWND
+        self.lib.SendMessageW.argtypes = (
+            wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM)
+        self.lib.SendMessageW.restype = wintypes.LPARAM
+        self.lib.PostMessageW.argtypes = (
+            wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM)
+        self.lib.GetWindowTextW.argtypes = (
+            wintypes.HWND, wintypes.LPWSTR, ctypes.c_int)
+        self.lib.GetWindowLongPtrW.argtypes = (wintypes.HWND, ctypes.c_int)
+        self.lib.GetWindowLongPtrW.restype = ctypes.c_ssize_t
+        self.lib.GetClassNameW.argtypes = (
+            wintypes.HWND, wintypes.LPWSTR, ctypes.c_int)
+        self.lib.GetDlgCtrlID.argtypes = (wintypes.HWND,)
+        self.lib.GetDlgCtrlID.restype = ctypes.c_int
+        self.lib.EnumChildWindows.argtypes = (
+            wintypes.HWND, ctypes.c_void_p, wintypes.LPARAM)
+        self.lib.EnumDisplayMonitors.argtypes = (
+            wintypes.HDC, ctypes.c_void_p, ctypes.c_void_p, wintypes.LPARAM)
+        self.lib.GetMonitorInfoW.argtypes = (wintypes.HANDLE, ctypes.c_void_p)
+        self.lib.GetMonitorInfoW.restype = wintypes.BOOL
+
+    def second_monitor_work_area(self):
+        areas = []
+
+        @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HANDLE, wintypes.HDC,
+                            ctypes.POINTER(wintypes.RECT), wintypes.LPARAM)
+        def each(monitor, _dc, _rect, _data):
+            info = MONITORINFO()
+            info.cbSize = ctypes.sizeof(info)
+            if self.lib.GetMonitorInfoW(monitor, ctypes.byref(info)):
+                areas.append(info.rcWork)
+            return True
+
+        self.lib.EnumDisplayMonitors(None, None, each, 0)
+        if len(areas) > 1:
+            return areas[1]
+        return areas[0] if areas else wintypes.RECT(0, 0, 1024, 768)
+
+    def find_main(self, pid):
+        handle = self.lib.FindWindowW("MyDMNativePreview", None)
+        if not handle:
+            return None
+        owner = wintypes.DWORD()
+        self.lib.GetWindowThreadProcessId(handle, ctypes.byref(owner))
+        return handle if owner.value == pid else None
+
+    def text(self, hwnd):
+        buffer = ctypes.create_unicode_buffer(1024)
+        self.lib.GetWindowTextW(hwnd, buffer, 1024)
+        return buffer.value
+
+    def find_child(self, parent, ctrl_id):
+        found = []
+
+        @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+        def each(hwnd, _):
+            if self.lib.GetDlgCtrlID(hwnd) == ctrl_id:
+                found.append(hwnd)
+                return False
+            return True
+
+        self.lib.EnumChildWindows(parent, each, 0)
+        return found[0] if found else None
+
+
+@unittest.skipUnless(os.name == "nt", "needs Windows")
+class SmartRefreshTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        # Captured-origin loopback probes need the private-host fixture build
+        # (MYDM_PRIVATE_HOST_FIXTURES gates the local test hook). Reuse one
+        # build across runs with MYDM_NATIVE_FIXTURE_EXE when iterating.
+        provided = os.environ.get("MYDM_NATIVE_FIXTURE_EXE")
+        cls.exe = pathlib.Path(provided) if provided else private_host_fixture()
+
+    def setUp(self):
+        isolated = pathlib.Path(tempfile.gettempdir()) / "opencode"
+        self.temp = tempfile.TemporaryDirectory(
+            prefix="mydm-refresh-smart-",
+            dir=str(isolated) if isolated.is_dir() else None)
+        self.addCleanup(self.temp.cleanup)
+        self.root = pathlib.Path(self.temp.name)
+        self.env = os.environ.copy()
+        for key in ("APPDATA", "LOCALAPPDATA", "USERPROFILE"):
+            folder = self.root / key
+            folder.mkdir()
+            self.env[key] = str(folder)
+        self.env["MYDM_NATIVE_ALLOW_PRIVATE_HOSTS"] = "1"
+        self.downloads = pathlib.Path(self.env["USERPROFILE"]) / "Downloads"
+        self.downloads.mkdir()
+        self.db = pathlib.Path(self.env["LOCALAPPDATA"]) / "MyDM" / \
+            "native-preview.sqlite3"
+        self.db.parent.mkdir()
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+        self.server.body = BODY
+        self.server.mirror_body = BODY
+        self.server.mirror_mime = "video/mp4"
+        self.server.mirror_name = "mirror.mp4"
+        self.server.mirror_hits = 0
+        self.server.mirror_ranges = []
+        self.server.mirror_cookies = []
+        self.server.forbidden_hits = 0
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.addCleanup(self.server.server_close)
+        self.addCleanup(self.server.shutdown)
+        self.user32 = User32()
+
+    # -- helpers -----------------------------------------------------------
+    def run_exe(self, *args):
+        return subprocess.run([str(self.exe), *map(str, args)], env=self.env,
+                              capture_output=True, timeout=120)
+
+    def prepare_job(self, *, done=PARTIAL, size=len(BODY)):
+        self.assertEqual(self.run_exe("--recover", self.db).returncode, 0)
+        # Keep spawned UI off the primary monitor.
+        work = self.user32.second_monitor_work_area()
+        width = min(900, work.right - work.left)
+        height = min(650, work.bottom - work.top)
+        x = work.left + max(0, (work.right - work.left - width) // 2)
+        y = work.top + max(0, (work.bottom - work.top - height) // 2)
+        with closing(sqlite3.connect(self.db)) as conn:
+            conn.execute(
+                "INSERT OR REPLACE INTO native_settings(key,value) "
+                "VALUES('window_rect',?)", (f"{x},{y},{width},{height},0",))
+            conn.commit()
+        target = self.downloads / "movie.mp4"
+        partial = self.root / "partials" / "job-1.part"
+        partial.parent.mkdir()
+        with closing(sqlite3.connect(self.db)) as conn:
+            job = conn.execute(
+                "INSERT INTO native_jobs(url,filename,path,status,source_url,"
+                "origin,size,done,validator,partial_path) "
+                "VALUES(?,?,?,'paused',?,'manual',?,?,?,?)",
+                (f"http://127.0.0.1:{self.server.server_port}/media/movie.mp4",
+                 "movie.mp4", str(target), self.page_url(), size, done, ETAG,
+                 str(partial) if done else "")).lastrowid
+            if done:
+                # The segmented engine requires a contiguous partition with
+                # at least two parts, and the partial holds each part's
+                # committed prefix at its absolute offset.
+                half = size // 2
+                each = done // 2
+                with open(partial, "wb") as handle:
+                    for start in (0, half):
+                        handle.seek(start)
+                        handle.write(BODY[start:start + each])
+                    handle.truncate(half + each)
+                conn.execute(
+                    "INSERT INTO native_segments(job_id,idx,start,end,current) "
+                    "VALUES(?,0,0,?,?)", (job, half - 1, each))
+                conn.execute(
+                    "INSERT INTO native_segments(job_id,idx,start,end,current) "
+                    "VALUES(?,1,?,?,?)", (job, half, size - 1, half + each))
+            conn.commit()
+        return job, target, partial
+
+    def page_url(self):
+        return f"http://127.0.0.1:{self.server.server_port}/page.html"
+
+    def launch(self, answer="no", select_id=0):
+        self.env["MYDM_UI_TEST_REFRESH_ANSWER"] = answer
+        if select_id:
+            self.env["MYDM_UI_TEST_SELECT_ID"] = str(select_id)
+        proc = subprocess.Popen([str(self.exe), "--ui-test"], env=self.env)
+        self.addCleanup(
+            lambda p=proc: (p.kill(), p.wait()) if p.poll() is None else None)
+        deadline = time.monotonic() + 10
+        window = None
+        while time.monotonic() < deadline and not window:
+            window = self.user32.find_main(proc.pid)
+            if not window:
+                time.sleep(.05)
+        self.assertTrue(window, "main window did not appear")
+        self.window = window
+        listing = None
+        deadline = time.monotonic() + 10
+        while not listing and time.monotonic() < deadline:
+            listing = self.user32.find_child(window, 103)
+            if not listing:
+                time.sleep(.05)
+        self.assertTrue(listing, "download list not found")
+        self.user32.lib.PostMessageW(window, WM_UPDATED, 0, 0)
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline and \
+                self.user32.lib.SendMessageW(listing, 0x1004, 0, 0) < 1:
+            time.sleep(.05)
+        self.assertGreaterEqual(
+            self.user32.lib.SendMessageW(listing, 0x1004, 0, 0), 1,
+            "download row not shown")
+        if select_id:
+            deadline = time.monotonic() + 10
+            while time.monotonic() < deadline and \
+                    self.user32.lib.SendMessageW(listing, 0x1032, 0, 0) != 1:
+                self.user32.lib.PostMessageW(window, WM_UPDATED, 0, 0)
+                time.sleep(.1)
+            self.assertEqual(
+                self.user32.lib.SendMessageW(listing, 0x1032, 0, 0), 1,
+                "row was not selected")
+        return proc, window
+
+    def start_wait(self, window):
+        self.user32.lib.PostMessageW(window, WM_COMMAND, ID_REFRESH_ADDRESS, 0)
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            waiting = self.user32.lib.FindWindowW("MyDMNativeRefreshWaiting", None)
+            if waiting:
+                return waiting
+            time.sleep(.05)
+        self.fail("waiting window did not appear")
+
+    def insert_capture(self, url, filename, size, capture_id="cap-smart-1"):
+        with closing(sqlite3.connect(self.db)) as conn:
+            capture = conn.execute(
+                "INSERT INTO native_jobs(url,filename,path,status,source_url,"
+                "origin,size,headers,capture_id) "
+                "VALUES(?,?,?,'queued',?,'captured',?,?,?)",
+                (url, filename, str(self.downloads / ("capture-" + filename)),
+                 self.page_url(),
+                 size, f"Referer: {self.page_url()}\r\n", capture_id)).lastrowid
+            conn.commit()
+        return capture
+
+    def wake(self, window):
+        self.user32.lib.PostMessageW(window, WM_UPDATED, 0, 0)
+
+    def job(self, job_id):
+        with closing(sqlite3.connect(self.db)) as conn:
+            conn.row_factory = sqlite3.Row
+            return conn.execute("SELECT * FROM native_jobs WHERE id=?",
+                                (job_id,)).fetchone()
+
+    def wait_for(self, predicate, timeout=30, message="condition"):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            value = predicate()
+            if value:
+                return value
+            time.sleep(.1)
+        self.fail(message + " not reached")
+
+    def close_app(self, proc, window):
+        self.user32.lib.PostMessageW(window, WM_COMMAND, ID_EXIT, 0)
+        proc.wait(timeout=15)
+
+    # -- tests -------------------------------------------------------------
+    def test_same_size_mirror_rename_yes_keeps_progress(self):
+        job_id, target, partial = self.prepare_job()
+        with closing(sqlite3.connect(self.db)) as conn:
+            for key, value in (
+                    ("capture_origin_headers_1", "X-Old: 1"),
+                    ("capture_origin_cookies_1", "old=1"),
+                    ("capture_final_url_1", "http://old.invalid/hint"),
+                    ("capture_origin_headers_2", "X-New: 2"),
+                    ("capture_origin_cookies_2", "new=1")):
+                conn.execute("INSERT OR REPLACE INTO native_settings(key,value) "
+                             "VALUES(?,?)", (key, value))
+            conn.commit()
+        proc, window = self.launch(answer="yes", select_id=job_id)
+        self.start_wait(window)
+        capture = self.insert_capture(
+            f"http://127.0.0.1:{self.server.server_port}/mirror/movie.mp4",
+            "mirror.mp4", len(BODY))
+        self.wake(window)
+        row = self.wait_for(
+            lambda: (self.job(job_id)["filename"] == "mirror.mp4"
+                     and dict(self.job(job_id))),
+            message="rename not applied")
+        self.assertIn("mirror", row["url"])
+        self.wait_for(lambda: self.job(job_id)["status"] == "completed",
+                      message="download did not complete")
+        # The resumed transfer asked for the remainder, not the whole file
+        # again: the saved progress was reused.
+        self.assertTrue(any(start >= PARTIAL // 2
+                            for start, _ in self.server.mirror_ranges),
+                        self.server.mirror_ranges)
+        final = pathlib.Path(self.job(job_id)["path"])
+        self.assertEqual(final.read_bytes(), BODY)
+        # Silent evidence adoption: the old origin material and hint are
+        # gone, the capture's origin evidence took their place, and the old
+        # cookie never reached the new origin.
+        self.assertEqual(self.setting("capture_origin_headers_1"), "X-New: 2")
+        self.assertEqual(self.setting("capture_origin_cookies_1"), "new=1")
+        self.assertEqual(self.setting("capture_final_url_1"), "")
+        self.assertEqual(self.setting("capture_origin_headers_2"), "")
+        self.assertNotIn("old=1", " ".join(self.server.mirror_cookies))
+        self.assertFalse(self.user32.lib.FindWindowW(
+            "MyDMNativeRefreshWaiting", None), "wait window stayed open")
+        self.close_app(proc, window)
+
+    def test_same_size_mirror_rename_no_keeps_name(self):
+        job_id, target, _ = self.prepare_job()
+        proc, window = self.launch(answer="no", select_id=job_id)
+        self.start_wait(window)
+        self.insert_capture(
+            f"http://127.0.0.1:{self.server.server_port}/mirror/movie.mp4",
+            "mirror.mp4", len(BODY))
+        self.wake(window)
+        row = self.wait_for(
+            lambda: ("mirror" in self.job(job_id)["url"] and dict(self.job(job_id))),
+            message="link not adopted")
+        self.assertEqual(row["filename"], "movie.mp4")
+        self.wait_for(lambda: self.job(job_id)["status"] == "completed",
+                      message="download did not complete")
+        final = pathlib.Path(self.job(job_id)["path"])
+        self.assertEqual(final.read_bytes(), BODY)
+        self.close_app(proc, window)
+
+    def test_different_size_restart_yes_replaces_job(self):
+        job_id, target, partial = self.prepare_job()
+        self.server.mirror_body = OTHER
+        proc, window = self.launch(answer="yes", select_id=job_id)
+        self.start_wait(window)
+        capture = self.insert_capture(
+            f"http://127.0.0.1:{self.server.server_port}/mirror/movie.mp4",
+            "movie.mp4", len(OTHER))
+        self.wake(window)
+        replacement = self.wait_for(
+            lambda: next((r["id"] for r in self.rows()
+                          if r["id"] not in (job_id, capture)), None),
+            message="replacement job not created")
+        self.wait_for(lambda: self.job(job_id) is None,
+                      message="old job was not deleted")
+        self.assertFalse(partial.exists(), "old partial was not deleted")
+        self.wait_for(
+            lambda: self.job(replacement)["status"] == "completed",
+            message="replacement did not complete")
+        final = pathlib.Path(self.job(replacement)["path"])
+        self.assertEqual(final.read_bytes(), OTHER)
+        with closing(sqlite3.connect(self.db)) as conn:
+            self.assertEqual(conn.execute(
+                "SELECT COUNT(*) FROM native_jobs").fetchone()[0], 1)
+        self.close_app(proc, window)
+
+    def test_different_size_restart_no_keeps_waiting(self):
+        job_id, _, _ = self.prepare_job()
+        self.server.mirror_body = OTHER
+        proc, window = self.launch(answer="no", select_id=job_id)
+        self.start_wait(window)
+        capture = self.insert_capture(
+            f"http://127.0.0.1:{self.server.server_port}/mirror/movie.mp4",
+            "movie.mp4", len(OTHER))
+        self.wake(window)
+        self.wait_for(lambda: self.job(capture)["status"] != "queued",
+                      message="capture was not released")
+        self.assertTrue(self.job(job_id)["url"].endswith("movie.mp4"),
+                        "waiting job must stay untouched")
+        self.assertTrue(self.user32.lib.FindWindowW(
+            "MyDMNativeRefreshWaiting", None), "wait must continue")
+        # A later update must not adopt the same capture into the waiting job.
+        self.wake(window)
+        time.sleep(1.0)
+        self.assertTrue(self.job(job_id)["url"].endswith("movie.mp4"),
+                        "waiting job must stay untouched")
+        self.close_app(proc, window)
+
+    def test_extension_change_errors_and_wait_continues(self):
+        job_id, _, _ = self.prepare_job(done=0)
+        self.server.mirror_mime = "video/webm"
+        self.server.mirror_name = "movie.webm"
+        proc, window = self.launch(answer="no", select_id=job_id)
+        waiting = self.start_wait(window)
+        capture = self.insert_capture(
+            f"http://127.0.0.1:{self.server.server_port}/mirror/movie.webm",
+            "movie.webm", len(BODY))
+        self.wake(window)
+        self.wait_for(lambda: self.job(job_id)["url"].endswith("movie.mp4"),
+                      message="job URL must stay untouched")
+        self.assertTrue(self.user32.lib.FindWindowW(
+            "MyDMNativeRefreshWaiting", None), "wait must continue")
+        # The rejected capture is released to the normal flow exactly once.
+        self.wait_for(lambda: self.job(capture) is not None,
+                      message="capture row disappeared")
+        self.close_app(proc, window)
+
+    def test_html_response_errors_and_wait_continues(self):
+        job_id, _, _ = self.prepare_job(done=0)
+        proc, window = self.launch(answer="no", select_id=job_id)
+        self.start_wait(window)
+        self.insert_capture(
+            f"http://127.0.0.1:{self.server.server_port}/html/movie.mp4",
+            "movie.mp4", len(BODY))
+        self.wake(window)
+        self.wait_for(lambda: self.job(job_id)["url"].endswith("movie.mp4"),
+                      message="job must stay untouched")
+        self.assertTrue(self.user32.lib.FindWindowW(
+            "MyDMNativeRefreshWaiting", None), "wait must continue")
+        self.close_app(proc, window)
+
+    def test_refused_capture_is_an_ordinary_error(self):
+        job_id, _, _ = self.prepare_job(done=0)
+        proc, window = self.launch(answer="no", select_id=job_id)
+        self.start_wait(window)
+        self.insert_capture(
+            f"http://127.0.0.1:{self.server.server_port}/forbidden/movie.mp4",
+            "movie.mp4", len(BODY))
+        self.wake(window)
+        self.wait_for(lambda: self.server.forbidden_hits >= 1,
+                      message="capture was not probed")
+        self.wait_for(lambda: self.job(job_id)["url"].endswith("movie.mp4"),
+                      message="job must stay untouched")
+        self.assertTrue(self.user32.lib.FindWindowW(
+            "MyDMNativeRefreshWaiting", None), "wait must continue")
+        self.close_app(proc, window)
+
+    def test_second_wait_is_refused(self):
+        job_id, _, _ = self.prepare_job(done=0)
+        proc, window = self.launch(answer="no", select_id=job_id)
+        first = self.start_wait(window)
+        self.user32.lib.PostMessageW(window, WM_COMMAND, ID_REFRESH_ADDRESS, 0)
+        time.sleep(.5)
+        second = self.user32.lib.FindWindowW("MyDMNativeRefreshWaiting", None)
+        self.assertEqual(first, second, "a second wait window was created")
+        status = self.user32.find_child(window, 108)
+        self.assertIn("Already waiting for a new link",
+                      self.user32.text(status))
+        self.close_app(proc, window)
+
+    def test_swap_journal_finishes_an_interrupted_restart(self):
+        job_id, _, partial = self.prepare_job()
+        mirror = f"http://127.0.0.1:{self.server.server_port}/mirror/movie.mp4"
+        replacement_path = self.downloads / "replacement.mp4"
+        with closing(sqlite3.connect(self.db)) as conn:
+            new_id = conn.execute(
+                "INSERT INTO native_jobs(url,filename,path,status,source_url,"
+                "origin,size,queue_position) VALUES(?,?,?,'paused',?,"
+                "'captured',?,1)",
+                (mirror, "replacement.mp4", str(replacement_path),
+                 self.page_url(), len(BODY))).lastrowid
+            for key, value in (("refresh_swap_old", str(job_id)),
+                               ("refresh_swap_new", str(new_id)),
+                               ("refresh_swap_phase", "1")):
+                conn.execute("INSERT OR REPLACE INTO native_settings(key,value) "
+                             "VALUES(?,?)", (key, value))
+            conn.commit()
+        proc, window = self.launch()
+        self.wait_for(lambda: self.job(job_id) is None,
+                      message="journal did not delete the old job")
+        self.assertFalse(partial.exists(), "old partial survived recovery")
+        self.wait_for(lambda: self.job(new_id)["status"] == "completed",
+                      message="replacement did not complete")
+        with closing(sqlite3.connect(self.db)) as conn:
+            self.assertEqual(conn.execute(
+                "SELECT COUNT(*) FROM native_jobs").fetchone()[0], 1)
+            self.assertEqual(conn.execute(
+                "SELECT value FROM native_settings WHERE key='refresh_swap_old'"
+            ).fetchone()[0], "")
+        self.close_app(proc, window)
+
+    def test_swap_journal_drops_when_no_replacement_was_committed(self):
+        job_id, _, _ = self.prepare_job(done=0)
+        with closing(sqlite3.connect(self.db)) as conn:
+            for key, value in (("refresh_swap_old", str(job_id)),
+                               ("refresh_swap_new", "9999"),
+                               ("refresh_swap_phase", "0")):
+                conn.execute("INSERT OR REPLACE INTO native_settings(key,value) "
+                             "VALUES(?,?)", (key, value))
+            conn.commit()
+        proc, window = self.launch()
+        self.wait_for(lambda: self.setting("refresh_swap_old") == "",
+                      message="journal was not dropped")
+        self.assertIsNotNone(self.job(job_id), "old job must survive")
+        self.close_app(proc, window)
+
+    def test_wait_token_released_on_stop_and_job_delete(self):
+        job_id, _, _ = self.prepare_job(done=0)
+        proc, window = self.launch(select_id=job_id)
+        waiting = self.start_wait(window)
+        self.user32.lib.PostMessageW(waiting, WM_COMMAND, 902, 0)
+        self.wait_for(
+            lambda: not self.user32.lib.FindWindowW(
+                "MyDMNativeRefreshWaiting", None),
+            message="Stop waiting did not release the token")
+        # The token is really gone: a new wait can start.
+        self.start_wait(window)
+        with closing(sqlite3.connect(self.db)) as conn:
+            conn.execute("DELETE FROM native_jobs WHERE id=?", (job_id,))
+            conn.commit()
+        self.wake(window)
+        self.wait_for(
+            lambda: not self.user32.lib.FindWindowW(
+                "MyDMNativeRefreshWaiting", None),
+            message="deleting the job did not end the wait")
+        self.close_app(proc, window)
+
+    def setting(self, key):
+        with closing(sqlite3.connect(self.db)) as conn:
+            row = conn.execute("SELECT value FROM native_settings WHERE key=?",
+                               (key,)).fetchone()
+            return row[0] if row else ""
+
+    def rows(self):
+        with closing(sqlite3.connect(self.db)) as conn:
+            conn.row_factory = sqlite3.Row
+            return conn.execute("SELECT * FROM native_jobs").fetchall()
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -66,11 +66,10 @@ class RedownloadSourceTests(unittest.TestCase):
         self.assertIn("request_refresh_address(app, app->window, row, true)",
                       body)
         # The plain error box is only the non-resumed branch.
-        resumed = body[body.index("if (resumed)"):]
-        resumed = resumed[:resumed.index("return;")]
-        self.assertIn("No original web page is saved", resumed)
+        self.assertIn("std::wstring page = row_source_page(row);", body)
+        self.assertIn("No original web page is saved", body)
         self.assertIn("request_refresh_address(app, app->window, row, true)",
-                      resumed)
+                      body)
 
     def test_wait_owns_the_job_before_the_silent_scan(self):
         run = self.slice("void run_download(", "void download(App* app")

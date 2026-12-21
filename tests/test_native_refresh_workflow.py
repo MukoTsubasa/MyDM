@@ -261,7 +261,7 @@ class RefreshWorkflowSourceTests(unittest.TestCase):
             "// One-time terminal-error presentation")
         cls.accept = slice_between(
             text, "bool accept_refresh_offer(App* app, const Row& capture) {",
-            "// UI-thread discovery")
+            "// --- Smart refresh offers")
         cls.store_accept = slice_between(
             text, "bool accept_refreshed_capture(",
             "struct QueueInfo {")
@@ -327,9 +327,10 @@ class RefreshWorkflowSourceTests(unittest.TestCase):
                       self.advance)
         self.assertIn("refresh_wait_reserves(app, id, queued_row)",
                       self.advance)
-        # A No keeps the row as a normal download and releases its slot.
-        position = self.scan.index("refresh_rejected.insert(candidate.id)")
-        self.assertIn("advance_queue(app);", self.scan[position:])
+        # A non-accepted capture is released to the normal flow: the wait
+        # keeps running and never matches that same row again.
+        self.assertIn("app->refresh_rejected.insert(capture.id);", self.text)
+        self.assertNotIn('db.update(candidate.id, "paused"', self.scan)
         # Ending the wait for any reason also releases reservations.
         self.assertIn("advance_queue(app);", self.stop)
         self.assertIn("refresh_rejected.clear();", self.stop)
@@ -372,13 +373,12 @@ class RefreshWorkflowSourceTests(unittest.TestCase):
         self.assertIn("app->prompting_ids.count(row.id)", self.scan)
         self.assertIn("app->prompt_queue.contains(row.id)", self.scan)
         self.assertIn("offer.created_at = row.created_at;", self.scan)
-        self.assertIn("refresh_wait::auto_accept(wait, offer)", self.scan)
-        self.assertIn("confirm_refresh_capture(", self.scan)
-        self.assertIn("candidate.filename, offer.file_size", self.scan)
-        self.assertIn("refresh_wait::Match::different_page", self.scan)
-        self.assertIn("accept_refresh_offer(app, candidate)", self.scan)
-        # No parks the row and keeps waiting instead of starting it.
-        self.assertIn('db.update(candidate.id, "paused"', self.scan)
+        # One bounded probe per capture, then classification.
+        self.assertIn("start_refresh_probe(app, candidate.id)", self.scan)
+        self.assertIn("handle_refresh_probe_result(app, probe)", self.scan)
+        self.assertIn("app->refresh_probe_results.find(candidate.id)",
+                      self.scan)
+        self.assertNotIn("refresh_wait::auto_accept(wait, offer)", self.scan)
 
     def test_stop_reports_no_replacement_without_discarding_rows(self):
         self.assertIn("No replacement address was found", self.stop)
@@ -395,8 +395,8 @@ class RefreshWorkflowSourceTests(unittest.TestCase):
         self.assertNotIn("manual_refresh_stop", self.waiting_proc)
 
     def test_startup_clears_legacy_wait_state(self):
-        self.assertIn("if (store.valid()) clear_refresh_wait_settings(store);",
-                      self.text)
+        self.assertIn("clear_refresh_wait_settings(store);", self.text)
+        self.assertIn("finish_refresh_swap(&app, store, true);", self.text)
 
     def test_wait_claims_before_the_file_info_prompt(self):
         updated = slice_between(self.text, "case WM_UPDATED:",

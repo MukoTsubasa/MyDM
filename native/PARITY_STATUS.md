@@ -1,6 +1,6 @@
 # Native parity status
 
-_Last updated: 19 December 2026._
+_Last updated: 21 December 2026._
 
 This is the current status register for the native engine. It supersedes
 stale statements in the historical audits and in older README text. The
@@ -48,7 +48,7 @@ Legend: **closed** = engine behaviour implemented and reviewed;
 | Download File Info workflow | residual | Dialog, async probe, auth replay and shared duplicate policy exist; broad dialog parity deferred. |
 | Automatic download starting | closed | Startup restores queue processing, runs the scheduler pass immediately, honours manual stop and fires `start_on_startup` once. |
 | Error reporting/handling | closed | Bounded message/code persisted; HTTP/range/disk/IO/integrity classification; deduplicated failure dialog; refresh offer after failed Resume; true peer-progress detection. |
-| Refresh download address | closed | Browser-assisted wait and claim, exact/uncertain matching, existing-job URL/header replacement, atomic accept, resume, separation of rejects, failure/timeout reporting. |
+| Refresh download address | closed | One browser-assisted wait at a time; each offered capture is probed once off the UI thread through the normal pinned path with its own evidence and classified as same-resource, name-only, size-only or a bounded error. Same-resource and verified mirrors preserve progress (rename is a prompt), a size change prompts before a journaled replacement swap, and errors keep waiting while the capture returns to its normal File Info/start flow. |
 | Automatic expired-link recovery | closed | Only `NEEDS_REFRESH`/`AUTH_REQUIRED`, once per attempt, source page preferred, no refresh for disk/IO/404/5xx/generic, partial guarded by validator/length. |
 | Queue admission/execution | closed | Global and per-queue limits, stopped-queue one-job override, running-queue order, startup processing. |
 | Queue completion/failure rules | closed | Completion detaches and compacts transactionally; sync members are retained; new failures sink to the error section with bounded retries. |
@@ -586,3 +586,40 @@ Connect/resume brief (partial):
   - `test_failure_classification_reuses_http_parity_and_transfer_outcome`: an
     unrelated A1 comment in the inspected source range was reworded (it
     contained the test's forbidden phrase "response body").
+
+## 21 December 2026 - smart refresh offers, restart swap, rename, evidence
+
+- **One wait at a time.** A Refresh Address request is refused while another
+  wait is active: the notice names the active download and can raise its
+  topmost waiting window. The failure dialog shows the same notice instead of
+  a second Yes offer. The token is in memory only and is released on accept,
+  cancel, window close, timeout, redownload, job deletion and target
+  completion.
+- **Classification.** Every capture offered to a wait is probed once on a
+  worker through the normal pinned/validated transfer path using the
+  capture's own headers, then classified by `native/refresh_offer.h`:
+  `same_resource`, `name_differs`, `size_differs` or a bounded error reason
+  (`extension_differs` with a small alias table, `media_class_differs`,
+  `html_response`, `too_small`, `kind_differs`, `size_unknown`,
+  `probe_failed`). Thresholds are named in `download_tuning.h`.
+- **Outcomes.** `same_resource` adopts silently and keeps progress;
+  `name_differs` keeps progress and asks whether to rename (No keeps the old
+  name, the link is still adopted); `size_differs` explains that progress
+  cannot be reused and, on Yes, deletes the old partial and replaces the job;
+  errors keep waiting and release the capture to its normal File Info/start
+  flow exactly once.
+- **Restart swap.** The replacement is committed before the old job/partial
+  are removed. A settings journal (old id, new id, phase) is finished at the
+  next startup when the replacement exists and dropped when it does not, so a
+  crash leaves exactly one usable job and no orphaned partial identity.
+- **Rename and evidence.** Renaming changes display name and final target but
+  never the per-job partial identity. Adoption copies the capture's origin
+  headers/cookies, clears the old signed hint, resets the refresh gate and the
+  host validator/no-range memory, and takes over the capture id so later
+  captures of that link find the job.
+- **Part 6 (duplicate notice)** was not implemented (optional).
+- Tests: pure `refresh_offer`/`refresh_swap` table and thresholds; loopback
+  `--ui-test` end-to-end cases for rename Yes/No, size restart Yes/No,
+  extension mismatch, HTML response, refused probe, single-wait refusal,
+  silent evidence adoption and journal recovery. UI tests place the window on
+  the second monitor when one exists.

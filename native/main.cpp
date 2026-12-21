@@ -55,6 +55,8 @@
 #include "pinned_probe.h"
 #include "capture_prompt_service.h"
 #include "refresh_wait.h"
+#include "refresh_offer.h"
+#include "refresh_swap.h"
 #include "ui_windows.h"
 #include "ui_dialogs2.h"
 #include "grabber_projects.h"
@@ -895,6 +897,172 @@ public:
         }
         return true;
     }
+    // Adopt a capture into an existing job while KEEPING its progress
+    // identity (done/size/validator/segments/partial_path).  Used when the
+    // refreshed link serves the same bytes under another name.
+    bool adopt_refreshed_capture(long long task_id, long long capture_id,
+                                 const std::wstring& url,
+                                 const std::wstring& headers,
+                                 const std::wstring& capture_identity,
+                                 const std::wstring& source_url,
+                                 bool rename, const std::wstring& filename,
+                                 const std::wstring& path) {
+        if (!db || task_id == capture_id || !exec("BEGIN IMMEDIATE"))
+            return false;
+        // The capture-id index is unique: release the capture's identity
+        // before the adopting job takes it, all inside this transaction.
+        if (!exec(("UPDATE native_jobs SET capture_id='', path=path || "
+                   "'.refresh-capture-" + std::to_string(capture_id) +
+                   "' WHERE id=" + std::to_string(capture_id)).c_str())) {
+            exec("ROLLBACK");
+            return false;
+        }
+        sqlite3_stmt* st = nullptr;
+        bool ok = sql.sqlite3_prepare_v2(db,
+            "UPDATE native_jobs SET url=?1,headers=?2,origin='captured',"
+            "capture_id=CASE WHEN ?4!='' THEN ?4 ELSE capture_id END,"
+            "filename=CASE WHEN ?5 THEN ?6 ELSE filename END,"
+            "path=CASE WHEN ?5 THEN ?7 ELSE path END,"
+            "source_url=CASE WHEN ?8!='' THEN ?8 ELSE source_url END,"
+            "status='queued',resume_override=1,retry_count=0,next_retry_at=0,"
+            "error_message='',error_code='' "
+            "WHERE id=?3 AND status IN ('paused','error','canceled','queued')",
+            -1, &st, nullptr) == SQLITE_OK;
+        if (ok) {
+            bind_text_value(st, 1, utf8(url));
+            bind_text_value(st, 2, utf8(headers));
+            sql.sqlite3_bind_int64(st, 3, task_id);
+            bind_text_value(st, 4, utf8(capture_identity));
+            sql.sqlite3_bind_int64(st, 5, rename ? 1 : 0);
+            bind_text_value(st, 6, utf8(filename));
+            bind_text_value(st, 7, utf8(path));
+            bind_text_value(st, 8, utf8(source_url));
+            ok = sql.sqlite3_step(st) == SQLITE_DONE &&
+                 sql.sqlite3_changes(db) == 1;
+        }
+        if (st) sql.sqlite3_finalize(st);
+        if (ok) ok = exec(("DELETE FROM native_segments WHERE job_id=" +
+                          std::to_string(capture_id)).c_str());
+        if (ok) ok = exec(("DELETE FROM native_jobs WHERE id=" +
+                          std::to_string(capture_id)).c_str());
+        if (ok) ok = move_capture_evidence(task_id, capture_id);
+        if (!ok || !exec("COMMIT")) {
+            exec("ROLLBACK");
+            return false;
+        }
+        return true;
+    }
+    // Copy the capture's origin evidence to the adopting job and drop the
+    // old hint/evidence.  CDN-host cookies stay with a hint, never the job.
+    bool move_capture_evidence(long long task_id, long long capture_id) {
+        if (!db) return false;
+        const std::string task_origin = capture_parity::origin_headers_key(task_id);
+        const std::string task_cookies = capture_parity::origin_cookies_key(task_id);
+        const std::string cap_origin = capture_parity::origin_headers_key(capture_id);
+        const std::string cap_cookies = capture_parity::origin_cookies_key(capture_id);
+        const std::string task_hint = capture_parity::signed_hint_key(task_id);
+        const std::string task_hint_time = capture_parity::signed_hint_time_key(task_id);
+        const std::string cap_hint = capture_parity::signed_hint_key(capture_id);
+        const std::string cap_hint_time = capture_parity::signed_hint_time_key(capture_id);
+        auto key_list = [](const std::vector<std::string>& keys) {
+            std::string out;
+            for (const auto& key : keys) {
+                if (!out.empty()) out += ",";
+                out += "'" + key + "'";
+            }
+            return out;
+        };
+        if (!exec(("DELETE FROM native_settings WHERE key IN (" +
+                   key_list({task_origin, task_cookies, task_hint,
+                             task_hint_time}) + ")").c_str()))
+            return false;
+        if (!exec(("INSERT OR REPLACE INTO native_settings(key,value) "
+                   "SELECT '" + task_origin + "',value FROM native_settings "
+                   "WHERE key='" + cap_origin + "'").c_str()))
+            return false;
+        if (!exec(("INSERT OR REPLACE INTO native_settings(key,value) "
+                   "SELECT '" + task_cookies + "',value FROM native_settings "
+                   "WHERE key='" + cap_cookies + "'").c_str()))
+            return false;
+        return exec(("DELETE FROM native_settings WHERE key IN (" +
+                     key_list({cap_origin, cap_cookies, cap_hint,
+                               cap_hint_time}) + ")").c_str());
+    }
+    // Swap a capture in as a NEW job at the old job's final path.  The old row
+    // is moved to a tombstone path in the same transaction, so the unique path
+    // index stays valid and a failure leaves everything untouched.  The caller
+    // deletes the old partial and row afterwards (journaled).
+    long long swap_in_replacement(long long old_id, Row replacement,
+                                  long long capture_id,
+                                  const std::wstring& capture_identity,
+                                  const std::wstring& source_url) {
+        if (!db || old_id == capture_id || !exec("BEGIN IMMEDIATE")) return 0;
+        Row old = find(old_id);
+        if (old.id != old_id || old.status == L"downloading" ||
+            old.path.empty()) {
+            exec("ROLLBACK");
+            return 0;
+        }
+        sqlite3_stmt* st = nullptr;
+        bool ok = sql.sqlite3_prepare_v2(db,
+            "UPDATE native_jobs SET path=?1 WHERE id=?2", -1, &st,
+            nullptr) == SQLITE_OK;
+        if (ok) {
+            bind_text_value(st, 1, utf8(old.path + L".refresh-old-" +
+                                        std::to_wstring(old_id)));
+            sql.sqlite3_bind_int64(st, 2, old_id);
+            ok = sql.sqlite3_step(st) == SQLITE_DONE &&
+                 sql.sqlite3_changes(db) == 1;
+        }
+        if (st) sql.sqlite3_finalize(st);
+        if (!exec(("UPDATE native_jobs SET capture_id='', path=path || "
+                   "'.refresh-capture-" + std::to_string(capture_id) +
+                   "' WHERE id=" + std::to_string(capture_id)).c_str())) {
+            exec("ROLLBACK");
+            return 0;
+        }
+        long long new_id = ok ? add(replacement) : 0;
+        if (new_id) {
+            st = nullptr;
+            ok = sql.sqlite3_prepare_v2(db,
+                "UPDATE native_jobs SET capture_id=?1,origin='captured',"
+                "source_url=CASE WHEN ?2!='' THEN ?2 ELSE source_url END "
+                "WHERE id=?3", -1, &st, nullptr) == SQLITE_OK;
+            if (ok) {
+                bind_text_value(st, 1, utf8(capture_identity));
+                bind_text_value(st, 2, utf8(source_url));
+                sql.sqlite3_bind_int64(st, 3, new_id);
+                ok = sql.sqlite3_step(st) == SQLITE_DONE;
+            }
+            if (st) sql.sqlite3_finalize(st);
+        }
+        if (ok && new_id) ok = move_capture_evidence(new_id, capture_id);
+        if (ok && new_id)
+            ok = exec(("DELETE FROM native_segments WHERE job_id=" +
+                       std::to_string(capture_id)).c_str());
+        if (ok && new_id)
+            ok = exec(("DELETE FROM native_jobs WHERE id=" +
+                       std::to_string(capture_id)).c_str());
+        // The journal's new id commits with the replacement row itself: a
+        // crash can never leave a committed replacement that startup would
+        // drop as "never created".
+        if (ok && new_id) {
+            std::string journal =
+                "INSERT OR REPLACE INTO native_settings(key,value) VALUES('";
+            journal += refresh_swap::kOldKey;
+            journal += "','" + std::to_string(old_id) + "'),('";
+            journal += refresh_swap::kNewKey;
+            journal += "','" + std::to_string(new_id) + "'),('";
+            journal += refresh_swap::kPhaseKey;
+            journal += "','1')";
+            ok = exec(journal.c_str());
+        }
+        if (!ok || !new_id || !exec("COMMIT")) {
+            exec("ROLLBACK");
+            return 0;
+        }
+        return new_id;
+    }
     struct QueueInfo {
         std::wstring name;
         int max_active = 3;
@@ -1575,6 +1743,19 @@ public:
         bool ok = sql.sqlite3_step(st) == SQLITE_DONE;
         sql.sqlite3_finalize(st);
         return ok ? sql.sqlite3_last_insert_rowid(db) : 0;
+    }
+    // Capture identity stored on a job ('' when it was never captured).
+    std::wstring capture_id_of(long long id) {
+        if (!db) return L"";
+        sqlite3_stmt* st = nullptr;
+        if (sql.sqlite3_prepare_v2(db,
+                "SELECT capture_id FROM native_jobs WHERE id=?", -1, &st,
+                nullptr) != SQLITE_OK) return L"";
+        sql.sqlite3_bind_int64(st, 1, id);
+        std::wstring value;
+        if (sql.sqlite3_step(st) == SQLITE_ROW) value = wide(text(st, 0));
+        sql.sqlite3_finalize(st);
+        return value;
     }
     long long find_capture(const std::string& capture_id, const std::wstring& url) {
         if (!db || capture_id.empty()) return 0;
@@ -2396,6 +2577,19 @@ public:
         bool used = sql.sqlite3_step(st) == SQLITE_ROW;
         sql.sqlite3_finalize(st);
         return used;
+    }
+    long long id_for_path(const std::wstring& path) {
+        if (!db) return 0;
+        sqlite3_stmt* st = nullptr;
+        if (sql.sqlite3_prepare_v2(db,
+                "SELECT id FROM native_jobs WHERE path=? LIMIT 1", -1, &st,
+                nullptr) != SQLITE_OK) return 0;
+        bind_text_value(st, 1, utf8(path));
+        long long id = 0;
+        if (sql.sqlite3_step(st) == SQLITE_ROW)
+            id = sql.sqlite3_column_int64(st, 0);
+        sql.sqlite3_finalize(st);
+        return id;
     }
     std::set<std::string> python_download_columns() {
         std::set<std::string> fields;
@@ -3760,6 +3954,22 @@ struct JobTrace {
 
 std::wstring url_host(const std::wstring& url);
 
+// Result of the one bounded probe a waiting refresh runs for a capture.  It
+// carries only the decision and the display facts the prompts show.
+struct RefreshProbeResult {
+    long long capture_id = 0;
+    long long wait_task = 0;
+    refresh_offer::Decision decision;
+    std::wstring server_name;
+    std::wstring job_name;
+    long long capture_size = -1;
+    long long job_size = 0;
+    long long job_done = 0;
+    std::wstring content_type;
+    std::wstring job_extension;
+    std::wstring capture_extension;
+};
+
 struct App {
     HWND window = nullptr, list = nullptr, input = nullptr, add = nullptr,
           resume = nullptr, pause = nullptr, tree = nullptr, details = nullptr,
@@ -3821,6 +4031,10 @@ struct App {
     refresh_wait::Wait refresh_wait;
     bool refresh_wait_scanning = false;
     std::unordered_set<long long> refresh_rejected;
+    // One bounded classification probe per capture, off the UI thread.
+    std::mutex refresh_probe_mutex;
+    std::unordered_set<long long> refresh_probing;
+    std::unordered_map<long long, RefreshProbeResult> refresh_probe_results;
     HWND add_dialog_window = nullptr;
     // Stage-L: per-task progress windows, drop target, site logins (DPAPI),
     // toolbar customization and update-check state.
@@ -3980,6 +4194,14 @@ struct App {
     bool validators_unstable(const std::wstring& host) {
         std::lock_guard<std::mutex> lock(validator_host_mutex);
         return unstable_validator_hosts.count(host) != 0;
+    }
+    // An adopted link is a fresh session for that host: drop its remembered
+    // validator/no-range evidence so the next resume probes honestly.
+    void forget_host_memory(const std::wstring& host) {
+        if (host.empty()) return;
+        std::lock_guard<std::mutex> lock(validator_host_mutex);
+        host_validators.erase(host);
+        unstable_validator_hosts.erase(host);
     }
     // Periodic recovery: called from the UI refresh, steps a host back up
     // after a quiet period and drops fully recovered entries.
@@ -6239,7 +6461,10 @@ bool probe_segment_source(const App* app, const Row& row, long long& total,
                            int* status_out = nullptr,
                            std::wstring* validator_out = nullptr,
                            std::wstring* last_modified_out = nullptr,
-                           std::wstring* content_type_out = nullptr);
+                           std::wstring* content_type_out = nullptr,
+                           std::wstring* content_disposition_out = nullptr,
+                           std::wstring* final_url_out = nullptr,
+                           bool* accept_ranges_out = nullptr);
 
 // --- download_redirect wiring helpers (Tasks 2) ---------------------------
 // Stored captured headers are CRLF-delimited "Name: value" lines; the
@@ -6419,14 +6644,18 @@ bool pinned_transfer_probe(const App* app, const Row& row,
                             long long probe_start = 0, long long probe_length = 1,
                             std::vector<char>* probe_body = nullptr,
                             std::wstring* retry_after_out = nullptr,
-                            std::wstring* content_type_out = nullptr) {
+                            std::wstring* content_type_out = nullptr,
+                            std::wstring* content_disposition_out = nullptr,
+                            std::wstring* final_url_out = nullptr,
+                            bool* accept_ranges_out = nullptr) {
     std::wstring current = target;
     for (std::size_t hop = 0; hop <= http_parity::kMaxDownloadRedirectHops; ++hop) {
         unsigned status = 0;
         std::map<std::string, std::string> fields;
         download_pinned_hop::Request req;
         req.url = current;
-        req.trusted_manual = row.origin == L"manual";
+        req.trusted_manual = row.origin == L"manual" ||
+                             allow_private_validation_skip();
         req.user_agent = app->user_agent;
         req.configure_session = [&](HINTERNET session) {
             return apply_proxy(session, app);
@@ -6505,12 +6734,16 @@ bool pinned_transfer_probe(const App* app, const Row& row,
             continue;
         }
         if (status_out) *status_out = int(status);
+        if (final_url_out) *final_url_out = current;
         auto get = [&](const char* name) {
             auto it = fields.find(name);
             return it == fields.end() ? std::wstring{} : wide(it->second);
         };
         if (retry_after_out) *retry_after_out = get("retry-after");
         if (content_type_out) *content_type_out = get("content-type");
+        if (content_disposition_out)
+            *content_disposition_out = get("content-disposition");
+        if (accept_ranges_out) *accept_ranges_out = !get("accept-ranges").empty();
         validator = http_parity::select_validator(
             std::wstring_view(get("etag")),
             std::wstring_view(get("last-modified"))).value;
@@ -6556,7 +6789,10 @@ bool probe_segment_source(const App* app, const Row& row, long long& total,
                            std::wstring& validator, int* status_out,
                            std::wstring* validator_out,
                            std::wstring* last_modified_out,
-                           std::wstring* content_type_out) {
+                           std::wstring* content_type_out,
+                           std::wstring* content_disposition_out,
+                           std::wstring* final_url_out,
+                           bool* accept_ranges_out) {
     // An eligibility GET is a network request, not a harmless header check.
     // Reuse the same per-hop route attestation, full DNS validation, literal
     // dial and original-name TLS/Host as redirect-target reprobes. No
@@ -6564,7 +6800,8 @@ bool probe_segment_source(const App* app, const Row& row, long long& total,
     return pinned_transfer_probe(app, row, row.url, total, validator,
                                  status_out, validator_out, true,
                                  last_modified_out, 0, 1, nullptr, nullptr,
-                                 content_type_out);
+                                 content_type_out, content_disposition_out,
+                                 final_url_out, accept_ranges_out);
 }
 
 // Structured form of the eligibility probe. A failed probe says nothing about
@@ -6576,6 +6813,10 @@ struct SourceProbeResult {
     long long total = 0;
     std::wstring validator;
     std::wstring last_modified;
+    std::wstring content_type;
+    std::wstring content_disposition;
+    std::wstring final_url;
+    bool accept_ranges = false;
 };
 
 SourceProbeResult probe_segment_source_result(const App* app, const Row& row) {
@@ -6583,7 +6824,9 @@ SourceProbeResult probe_segment_source_result(const App* app, const Row& row) {
     std::wstring validator, last_modified;
     result.ok = probe_segment_source(app, row, result.total, validator,
                                      &result.http_status, &validator,
-                                     &last_modified);
+                                     &last_modified, &result.content_type,
+                                     &result.content_disposition,
+                                     &result.final_url, &result.accept_ranges);
     result.validator = std::move(validator);
     result.last_modified = std::move(last_modified);
     result.transport_error = !result.ok && result.http_status == 0;
@@ -12696,19 +12939,469 @@ bool accept_refresh_offer(App* app, const Row& capture) {
     return true;
 }
 
-// UI-thread discovery of matching rows added after the wait began.  Exact
-// matches auto-accept; others ask.  A No keeps the row as a normal download,
-// releases its reservation and the wait continues.
+// --- Smart refresh offers (classification, adoption, restart) --------------
+
+bool active_refresh_wait(App* app, refresh_wait::Wait& out) {
+    if (!app) return false;
+    std::lock_guard<std::mutex> lock(app->refresh_wait_mutex);
+    if (!app->refresh_wait.active) return false;
+    out = app->refresh_wait;
+    return true;
+}
+
+// Prompts are real message boxes; the --ui-test harness answers them from
+// MYDM_UI_TEST_REFRESH_ANSWER ("yes" for Yes, anything else is No; errors are
+// acknowledged) so the whole wait can be driven without blocking a test.
+int refresh_message(App* app, const std::wstring& text,
+                    const std::wstring& title, UINT flags) {
+    if (app && app->ui_test_mode) {
+        const std::wstring answer = env(L"MYDM_UI_TEST_REFRESH_ANSWER");
+        if ((flags & MB_YESNO) == MB_YESNO)
+            return answer == L"yes" ? IDYES : IDNO;
+        return IDOK;
+    }
+    return MessageBoxW(app ? app->window : nullptr, text.c_str(),
+                       title.c_str(), flags);
+}
+
+std::wstring refresh_size_text(long long size) {
+    return size > 0 ? format_size_py(size) : std::wstring(L"unknown");
+}
+
+bool refresh_prompt_name(App* app, const RefreshProbeResult& result) {
+    const std::wstring text =
+        L"Different file name\n\n"
+        L"The server sent a different file name.\nCurrent: " +
+        (result.job_name.empty() ? std::wstring(L"(unknown)")
+                                : result.job_name) +
+        L"\nServer: " + result.server_name +
+        L"\n\nRename the download to the server's name?";
+    return refresh_message(app, text, L"Refresh address",
+                           MB_YESNO | MB_ICONQUESTION) == IDYES;
+}
+
+bool refresh_prompt_restart(App* app, const RefreshProbeResult& result) {
+    std::wstring text = L"Different file size\n\n";
+    if (result.capture_size != result.job_size) {
+        text += L"This link's file is " + refresh_size_text(result.capture_size) +
+            L"; your download is " + refresh_size_text(result.job_size) +
+            L" (" + refresh_size_text(result.job_done) + L" downloaded).";
+    } else {
+        text += L"This link's file is " + refresh_size_text(result.capture_size) +
+            L", the same size as your download, but MyDM could not verify "
+            L"that your existing bytes match.";
+    }
+    text += L"\n\nMyDM cannot reuse your progress. The download will start "
+            L"from scratch and your existing partial file will be deleted."
+            L"\n\nStart over with this link?";
+    return refresh_message(app, text, L"Refresh address",
+                           MB_YESNO | MB_ICONWARNING) == IDYES;
+}
+
+void refresh_show_error(App* app, const RefreshProbeResult& result) {
+    std::wstring reason;
+    switch (result.decision.reason) {
+    case refresh_offer::ErrorReason::extension_differs:
+        reason = L"The file type changed. Expected " +
+            (result.job_extension.empty() ? std::wstring(L"unknown")
+                                          : result.job_extension) +
+            L", found " + (result.capture_extension.empty()
+                               ? std::wstring(L"unknown")
+                               : result.capture_extension) + L".";
+        break;
+    case refresh_offer::ErrorReason::media_class_differs:
+        reason = L"The link is a different kind of file than the download";
+        if (!result.job_extension.empty() || !result.capture_extension.empty())
+            reason += L" (expected " +
+                (result.job_extension.empty() ? std::wstring(L"unknown")
+                                              : result.job_extension) +
+                L", found " + (result.capture_extension.empty()
+                                   ? std::wstring(L"unknown")
+                                   : result.capture_extension) + L")";
+        reason += L".";
+        break;
+    case refresh_offer::ErrorReason::html_response:
+        reason = L"The link returned a web page instead of a file.";
+        break;
+    case refresh_offer::ErrorReason::too_small:
+        reason = L"The file is too small to be this download (found " +
+            refresh_size_text(result.capture_size) + L", expected about " +
+            refresh_size_text(result.job_size) + L").";
+        break;
+    case refresh_offer::ErrorReason::kind_differs:
+        reason = L"The link is a stream instead of a file (or the reverse).";
+        break;
+    case refresh_offer::ErrorReason::size_unknown:
+        reason = L"The size of the new link could not be determined.";
+        break;
+    case refresh_offer::ErrorReason::probe_failed:
+    default:
+        reason = L"The link could not be reached.";
+        break;
+    }
+    refresh_message(app, L"This link isn't the same file\n\n" + reason,
+                    L"Refresh address", MB_OK | MB_ICONERROR);
+}
+
+// Journal of a restart swap: written before the replacement is created and
+// cleared after the old job and partial are gone.  A crash is recovered at the
+// next startup (refresh_swap::recover decides drop vs finish).
+void write_refresh_swap(Store& db, long long old_id, long long new_id,
+                        int phase) {
+    db.set_setting(refresh_swap::kOldKey, std::to_wstring(old_id));
+    db.set_setting(refresh_swap::kNewKey, std::to_wstring(new_id));
+    db.set_setting(refresh_swap::kPhaseKey, std::to_wstring(phase));
+}
+void clear_refresh_swap(Store& db) {
+    db.set_setting(refresh_swap::kOldKey, L"");
+    db.set_setting(refresh_swap::kNewKey, L"");
+    db.set_setting(refresh_swap::kPhaseKey, L"");
+}
+// Returns true when no journal remains.  Deletes the old partial BEFORE the old
+// row (the row is the only place its identity is stored), then starts the
+// committed replacement.
+bool finish_refresh_swap(App* app, Store& db, bool start_new) {
+    const long long old_id = number(db.setting(refresh_swap::kOldKey));
+    const long long new_id = number(db.setting(refresh_swap::kNewKey));
+    if (old_id <= 0 && new_id <= 0) return true;
+    Row old_row = old_id > 0 ? db.find(old_id) : Row{};
+    Row new_row = new_id > 0 ? db.find(new_id) : Row{};
+    const refresh_swap::Recovery decision = refresh_swap::recover(
+        old_row.id == old_id, new_row.id == new_id);
+    if (decision == refresh_swap::Recovery::none ||
+        decision == refresh_swap::Recovery::drop) {
+        clear_refresh_swap(db);
+        return true;
+    }
+    if (old_row.id == old_id) {
+        std::wstring partial = s8_operable_partial(app, db, old_row);
+        if (!partial.empty() &&
+            GetFileAttributesW(partial.c_str()) != INVALID_FILE_ATTRIBUTES &&
+            !DeleteFileW(partial.c_str()))
+            return false;  // keep the journal; retry later/at startup
+        if (!db.remove(old_id)) return false;
+    }
+    if (start_new && new_row.id == new_id && new_row.status != L"completed")
+        db.request_start(new_id);
+    clear_refresh_swap(db);
+    return true;
+}
+
+std::wstring extension_kept_name(const std::wstring& server,
+                                 const std::wstring& current) {
+    std::wstring clean = safe_download_name(server);
+    const size_t old_dot = current.find_last_of(L'.');
+    if (old_dot == std::wstring::npos) return clean;
+    const std::wstring wanted = current.substr(old_dot);
+    const size_t dot = clean.find_last_of(L'.');
+    std::wstring stem = dot == std::wstring::npos ? clean : clean.substr(0, dot);
+    if (stem.empty()) stem = L"download";
+    return stem + wanted;
+}
+
+// Clear the per-job refresh gate and the per-host memory that could make the
+// next resume distrust an adopted link (validator instability, no-range flag).
+void forget_refresh_memory(App* app, Store& db, long long id,
+                           const std::wstring& url) {
+    app->forget_refresh(id);
+    const std::wstring host = url_host(url);
+    if (host.empty()) return;
+    app->forget_host_memory(host);
+    auto facts = db.host_profile_for(host);
+    if (facts.range_supported != host_profile::Tri::unknown) {
+        facts.range_supported = host_profile::Tri::unknown;
+        if (facts.updated_ms <= 0)
+            facts.updated_ms =
+                static_cast<long long>(epoch_seconds() * 1000.0);
+        db.save_host_profile(host, facts);
+    }
+}
+
+// Adopt the capture's link/evidence into the waiting job.  Progress identity
+// (done/size/validator/segments/partial_path) is untouched; only an approved
+// rename changes filename/path.
+bool adopt_refresh_capture(App* app, const Row& capture,
+                           const RefreshProbeResult& result, bool rename) {
+    refresh_wait::Wait wait;
+    if (!active_refresh_wait(app, wait)) return false;
+    Store db(app->native_path);
+    if (!db.valid()) return false;
+    Row task = db.find(wait.task_id);
+    if (task.id != wait.task_id) return false;
+    std::wstring name = task.filename;
+    std::wstring path = task.path;
+    if (rename) {
+        const std::wstring folder =
+            task.path.substr(0, task.path.find_last_of(L'\\'));
+        std::wstring wanted = extension_kept_name(
+            result.server_name.empty() ? capture.filename : result.server_name,
+            task.filename);
+        const std::wstring base = folder + L"\\" + wanted;
+        // The capture row is retired by this adoption, so its own reservation
+        // of the server's name must not force a numbered rename.
+        if (folded(base) == folded(task.path) ||
+            db.id_for_path(base) == capture.id) {
+            path = base;
+            name = wanted;
+        } else {
+            path = unique_output(db, folder, wanted);
+            if (path.empty()) {
+                MessageBoxW(app->window,
+                    L"The new name cannot be used. Keeping the current name.",
+                    L"Refresh address", MB_ICONWARNING);
+                rename = false;
+                name = task.filename;
+                path = task.path;
+            } else {
+                name = path.substr(path.find_last_of(L'\\') + 1);
+            }
+        }
+    }
+    const std::wstring source = !capture.source_url.empty()
+        ? capture.source_url : task.source_url;
+    if (!db.adopt_refreshed_capture(task.id, capture.id, capture.url,
+                                    capture.headers,
+                                    db.capture_id_of(capture.id),
+                                    source, rename, name, path)) {
+        MessageBoxW(app->window,
+            L"The new address could not be saved. The existing download was "
+            L"left unchanged.", L"Refresh address", MB_ICONERROR);
+        return false;
+    }
+    forget_refresh_memory(app, db, task.id, capture.url);
+    stop_refresh_wait(app, false);
+    app->queue_running = true;
+    advance_queue(app);
+    app->refresh();
+    SetWindowTextW(app->status,
+                   L"New address accepted. Resuming the download.");
+    return true;
+}
+
+// Replace the waiting job with a new job made from the capture (explicit Yes).
+bool restart_refresh_capture(App* app, const Row& capture,
+                             const RefreshProbeResult& result) {
+    refresh_wait::Wait wait;
+    if (!active_refresh_wait(app, wait)) return false;
+    Store db(app->native_path);
+    if (!db.valid()) return false;
+    Row old = db.find(wait.task_id);
+    if (old.id != wait.task_id) return false;
+    const std::wstring folder =
+        old.path.substr(0, old.path.find_last_of(L'\\'));
+    // Destination and temp volumes must hold the NEW file before anything is
+    // changed (5% headroom is inside s8_disk_space_for).
+    if (!s8_disk_space_for(app, old,
+            static_cast<unsigned long long>(std::max(0LL, result.capture_size)))) {
+        MessageBoxW(app->window,
+            L"Not enough free disk space for the new file. Nothing was changed.",
+            L"Refresh address", MB_ICONERROR);
+        return false;
+    }
+    Row replacement;
+    replacement.url = capture.url;
+    replacement.headers = capture.headers;
+    replacement.filename = old.filename;
+    replacement.path = old.path;
+    replacement.size = result.capture_size;
+    replacement.threads = old.threads;
+    replacement.queue = old.queue;
+    replacement.speed_limit = old.speed_limit;
+    replacement.description = old.description;
+    replacement.category = old.category;
+    replacement.source_url = !capture.source_url.empty()
+        ? capture.source_url : old.source_url;
+    replacement.origin = L"captured";
+    replacement.created_at = static_cast<long long>(epoch_seconds());
+    write_refresh_swap(db, old.id, 0, 0);
+    const long long new_id = db.swap_in_replacement(
+        old.id, replacement, capture.id, db.capture_id_of(capture.id),
+        capture.source_url);
+    if (!new_id) {
+        clear_refresh_swap(db);
+        MessageBoxW(app->window,
+            L"The replacement could not be created. The existing download "
+            L"was left unchanged.", L"Refresh address", MB_ICONERROR);
+        return false;
+    }
+    write_refresh_swap(db, old.id, new_id, 1);
+    if (!finish_refresh_swap(app, db, true)) {
+        MessageBoxW(app->window,
+            L"The replacement was created, but the old partial file could "
+            L"not be deleted. It will be retried when MyDM restarts.",
+            L"Refresh address", MB_ICONERROR);
+        stop_refresh_wait(app, false);
+        app->refresh();
+        return true;
+    }
+    // Part 4.2: the restart is committed; the name is a separate decision and
+    // defaults to keeping the old name.
+    if (!result.server_name.empty() &&
+        folded(result.server_name) != folded(old.filename) &&
+        refresh_prompt_name(app, result)) {
+        Row fresh = db.find(new_id);
+        const std::wstring folder =
+            old.path.substr(0, old.path.find_last_of(L'\\'));
+        const std::wstring wanted =
+            extension_kept_name(result.server_name, old.filename);
+        const std::wstring new_path = unique_output(db, folder, wanted);
+        bool renamed = !new_path.empty() &&
+            db.set_job_info(new_id, fresh.description, fresh.source_url,
+                            fresh.category, fresh.created_at, L"",
+                            new_path.substr(new_path.find_last_of(L'\\') + 1),
+                            new_path, L"", L"");
+        if (!renamed)
+            MessageBoxW(app->window,
+                L"The new name could not be used. Keeping the old name.",
+                L"Refresh address", MB_ICONWARNING);
+    }
+    forget_refresh_memory(app, db, old.id, capture.url);
+    stop_refresh_wait(app, false);
+    app->queue_running = true;
+    advance_queue(app);
+    app->refresh();
+    SetWindowTextW(app->status,
+                   L"Restarted the download with the new link.");
+    return true;
+}
+
+// One bounded probe per capture, off the UI thread: normal gated transfer path
+// using the capture's OWN evidence, then classification.  Sampling proves the
+// saved bytes only when the size/class/extension already agree and the names
+// differ.
+void start_refresh_probe(App* app, long long capture_id) {
+    if (!app) return;
+    {
+        std::lock_guard<std::mutex> lock(app->refresh_probe_mutex);
+        if (app->refresh_probing.count(capture_id) ||
+            app->refresh_probe_results.count(capture_id))
+            return;
+        app->refresh_probing.insert(capture_id);
+    }
+    HWND window = app->window;
+    std::thread([app, capture_id, window] {
+        struct Done {
+            App* app;
+            long long id;
+            ~Done() {
+                std::lock_guard<std::mutex> lock(app->refresh_probe_mutex);
+                app->refresh_probing.erase(id);
+            }
+        } done{app, capture_id};
+        RefreshProbeResult result;
+        result.capture_id = capture_id;
+        Store db(app->native_path);
+        if (!db.valid()) return;
+        refresh_wait::Wait wait;
+        if (!active_refresh_wait(app, wait)) return;
+        Row capture = db.find(capture_id);
+        Row task = db.find(wait.task_id);
+        if (capture.id != capture_id || task.id != wait.task_id) return;
+
+        SourceProbeResult probe = probe_segment_source_result(app, capture);
+        refresh_offer::JobFacts job;
+        job.filename = utf8(task.filename);
+        job.size = task.size;
+        job.done = task.done;
+        refresh_offer::CaptureFacts facts;
+        facts.probe_ok = probe.ok;
+        facts.size = probe.ok ? probe.total : -1;
+        facts.content_type = utf8(probe.content_type);
+        facts.identity_equal = link_parity::same_resource_candidate(
+            utf8(task.url), utf8(capture.url));
+        {
+            link_parity::FilenameInput names;
+            names.original_url = utf8(capture.url);
+            names.final_url = utf8(probe.final_url);
+            names.content_type = utf8(probe.content_type);
+            names.content_disposition = utf8(probe.content_disposition);
+            facts.filename = utf8(safe_download_name(wide(
+                link_parity::resolve_download_filename(
+                    names, utf8(capture.description)))));
+        }
+        result.server_name = wide(facts.filename);
+        result.job_name = task.filename;
+        result.wait_task = wait.task_id;
+        result.capture_size = facts.size;
+        result.job_size = task.size;
+        result.job_done = task.done;
+        result.content_type = probe.content_type;
+        result.job_extension = wide(refresh_offer::extension_of(job.filename));
+        result.capture_extension = wide(refresh_offer::extension_of(facts.filename));
+
+        const bool may_sample = probe.ok && job.size > 0 &&
+            facts.size == job.size && !facts.identity_equal &&
+            refresh_offer::lower(job.filename) !=
+                refresh_offer::lower(facts.filename);
+        if (may_sample && task.done == 0) {
+            // Nothing saved to conflict: the equal-size capture is safe.
+            facts.bytes_verified = true;
+        } else if (may_sample) {
+            Row sample = capture;
+            sample.size = task.size;
+            std::wstring partial = s8_operable_partial(app, db, task);
+            auto parts = db.segments(task.id);
+            if (!partial.empty()) {
+                const SampleVerdict verdict =
+                    verify_saved_bytes(app, sample, partial, parts);
+                facts.bytes_verified = verdict == SampleVerdict::verified;
+            }
+        }
+        result.decision = refresh_offer::classify(job, facts);
+        {
+            std::lock_guard<std::mutex> lock(app->refresh_probe_mutex);
+            app->refresh_probe_results[capture_id] = result;
+        }
+        if (window) PostMessageW(window, WM_UPDATED, 0, 0);
+    }).detach();
+}
+
+// Returns false when the wait ended, true to keep scanning.
+bool handle_refresh_probe_result(App* app, const RefreshProbeResult& result) {
+    refresh_wait::Wait wait;
+    if (!active_refresh_wait(app, wait)) return false;
+    // A probe that finished for an older wait is never applied to this one.
+    if (result.wait_task != wait.task_id) return true;
+    Store db(app->native_path);
+    if (!db.valid()) return false;
+    Row capture = db.find(result.capture_id);
+    if (capture.id != result.capture_id ||
+        app->refresh_rejected.count(capture.id))
+        return true;
+    bool accepted = false;
+    switch (result.decision.kind) {
+    case refresh_offer::Kind::same_resource:
+        accepted = adopt_refresh_capture(app, capture, result, false);
+        break;
+    case refresh_offer::Kind::name_differs:
+        accepted = adopt_refresh_capture(
+            app, capture, result, refresh_prompt_name(app, result));
+        break;
+    case refresh_offer::Kind::size_differs:
+        if (refresh_prompt_restart(app, result))
+            accepted = restart_refresh_capture(app, capture, result);
+        break;
+    case refresh_offer::Kind::error:
+        refresh_show_error(app, result);
+        break;
+    }
+    if (accepted) return false;
+    // Never match this capture again; its normal File Info/start flow handles
+    // it as a separate download while the wait keeps running.
+    app->refresh_rejected.insert(capture.id);
+    return true;
+}
+
+// UI-thread discovery of captures added after the wait began.  Each candidate
+// is probed once off-thread and then classified; only same_resource is adopted
+// silently.  Every other outcome keeps the wait alive (unless the user
+// approved a restart) and releases the capture to the normal flow.
 void scan_refresh_candidates(App* app) {
     if (!app || app->refresh_wait_scanning) return;
     app->refresh_wait_scanning = true;
     for (;;) {
         refresh_wait::Wait wait;
-        {
-            std::lock_guard<std::mutex> lock(app->refresh_wait_mutex);
-            wait = app->refresh_wait;
-        }
-        if (!wait.active) break;
+        if (!active_refresh_wait(app, wait)) break;
         Store db(app->native_path);
         if (!db.valid()) break;
         // The token is released when the target disappears or finishes by
@@ -12745,23 +13438,25 @@ void scan_refresh_candidates(App* app) {
             break;
         }
         if (!found) break;
-        const refresh_wait::Match kind = refresh_wait::match(wait, offer);
-        bool accept = refresh_wait::auto_accept(wait, offer) ||
-                      (kind != refresh_wait::Match::reject &&
-                       confirm_refresh_capture(
-                           app, wait, candidate.filename, offer.file_size,
-                           kind == refresh_wait::Match::different_page));
-        if (accept) {
-            accept_refresh_offer(app, candidate);
+        RefreshProbeResult probe;
+        bool ready = false, need_probe = false;
+        {
+            std::lock_guard<std::mutex> lock(app->refresh_probe_mutex);
+            auto it = app->refresh_probe_results.find(candidate.id);
+            if (it != app->refresh_probe_results.end()) {
+                probe = it->second;
+                app->refresh_probe_results.erase(it);
+                ready = true;
+            } else if (!app->refresh_probing.count(candidate.id)) {
+                need_probe = true;
+            }
+        }
+        if (!ready) {
+            // Keep the capture reserved while its one bounded probe runs.
+            if (need_probe) start_refresh_probe(app, candidate.id);
             break;
         }
-        app->refresh_rejected.insert(candidate.id);
-        // No keeps waiting: park the row instead of starting it as an
-        // ordinary download, so a mismatched capture (for example a video's
-        // poster thumbnail) can never override the job being refreshed.
-        db.update(candidate.id, "paused", candidate.done, candidate.size);
-        advance_queue(app);
-        app->refresh();
+        if (!handle_refresh_probe_result(app, probe)) break;
     }
     app->refresh_wait_scanning = false;
 }
@@ -12778,6 +13473,10 @@ void stop_refresh_wait(App* app, bool report) {
     if (was_active && app->refresh_wait_window &&
         IsWindow(app->refresh_wait_window))
         DestroyWindow(app->refresh_wait_window);
+    {
+        std::lock_guard<std::mutex> lock(app->refresh_probe_mutex);
+        app->refresh_probe_results.clear();
+    }
     // Reserved rows must not be stranded when the wait ends for any reason.
     advance_queue(app);
     app->refresh();
@@ -16036,6 +16735,7 @@ std::wstring row_source_page(const Row& row) {
 // already active; shows the notice and optionally raises its window.
 bool refresh_wait_busy(App* app, HWND hwnd) {
     if (!app) return false;
+    (void)hwnd;
     long long task = 0;
     {
         std::lock_guard<std::mutex> lock(app->refresh_wait_mutex);
@@ -16049,8 +16749,10 @@ bool refresh_wait_busy(App* app, HWND hwnd) {
     std::wstring text = L"MyDM is already waiting for a new link for " +
         name + L".\n\nFinish or cancel that first.\n\n"
         L"Bring the waiting window to the front?";
-    if (MessageBoxW(hwnd, text.c_str(), L"Waiting for new data",
-                    MB_YESNO | MB_ICONINFORMATION) == IDYES &&
+    SetWindowTextW(app->status,
+                   (L"Already waiting for a new link: " + name).c_str());
+    if (refresh_message(app, text, L"Waiting for new data",
+                        MB_YESNO | MB_ICONINFORMATION) == IDYES &&
         app->refresh_wait_window && IsWindow(app->refresh_wait_window)) {
         ShowWindow(app->refresh_wait_window, SW_RESTORE);
         SetForegroundWindow(app->refresh_wait_window);
@@ -16075,6 +16777,10 @@ void request_refresh_address(App* app, HWND hwnd, Row row, bool prompt_source) {
     if (!native.valid()) return;
     if (source.empty()) {
         if (!prompt_source) return;
+        if (app->ui_test_mode) {
+            source = env(L"MYDM_UI_TEST_REFRESH_SOURCE");
+            if (!valid_url(source)) return;
+        } else {
         std::wstring page;
         if (!prompt_number(hwnd, L"", page,
                 L"Enter the web page where this download was captured:",
@@ -16095,6 +16801,7 @@ void request_refresh_address(App* app, HWND hwnd, Row row, bool prompt_source) {
         native.set_job_info(row.id, row.description, source,
                             row.category, row.created_at, L"",
                             L"", L"", L"", row.prompt_kind);
+        }
     }
     std::wstring page = wide(refresh_wait::page_key(utf8(source)));
     if (page.empty()) {
@@ -16115,7 +16822,8 @@ void request_refresh_address(App* app, HWND hwnd, Row row, bool prompt_source) {
         L"MyDM will open the page where this download was captured.\n"
         L"Start the download again in your browser. MyDM will wait for "
         L"the extension to send a new address or session data.";
-    if (MessageBoxW(hwnd, question.c_str(), row.filename.c_str(),
+    if (!app->ui_test_mode &&
+        MessageBoxW(hwnd, question.c_str(), row.filename.c_str(),
                     MB_OKCANCEL | MB_ICONINFORMATION) != IDOK)
         return;
     if (row.status == L"queued")
@@ -16145,8 +16853,10 @@ void request_refresh_address(App* app, HWND hwnd, Row row, bool prompt_source) {
                     L"MyDM", MB_OK | MB_ICONERROR);
         return;
     }
-    HINSTANCE opened = ShellExecuteW(hwnd, L"open", source.c_str(),
-                                    nullptr, nullptr, SW_SHOWNORMAL);
+    HINSTANCE opened = app->ui_test_mode
+        ? reinterpret_cast<HINSTANCE>(33)
+        : ShellExecuteW(hwnd, L"open", source.c_str(),
+                        nullptr, nullptr, SW_SHOWNORMAL);
     if (reinterpret_cast<INT_PTR>(opened) <= 32) {
         stop_refresh_wait(app, false);
         {
@@ -17178,6 +17888,24 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
             scan_refresh_candidates(app);
             prompt_for_awaiting_rows(app);
             advance_queue(app);
+            // --ui-test hook: select one row by id so tests can drive the
+            // row commands without synthesising mouse input.
+            if (app->ui_test_mode) {
+                const std::wstring wanted = env(L"MYDM_UI_TEST_SELECT_ID");
+                const long long id = wanted.empty() ? 0 : number(wanted);
+                if (id) {
+                    for (size_t i = 0; i < app->shown.size(); ++i) {
+                        if (app->shown[i].id != id) continue;
+                        ListView_SetItemState(app->list, -1, 0, LVIS_SELECTED);
+                        ListView_SetItemState(
+                            app->list, int(i),
+                            LVIS_SELECTED | LVIS_FOCUSED,
+                            LVIS_SELECTED | LVIS_FOCUSED);
+                        app->selection_changed();
+                        break;
+                    }
+                }
+            }
             return 0;
         case WM_COMMAND:
             if (LOWORD(wparam) == ID_TRAY_RESTORE) {
@@ -19388,7 +20116,12 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t*, int show) {
     // persisted keys (and stale mailbox secrets) before the queue runs.
     {
         Store store(app.native_path);
-        if (store.valid()) clear_refresh_wait_settings(store);
+        if (store.valid()) {
+            clear_refresh_wait_settings(store);
+            // Finish a restart swap interrupted by a crash (drop the journal
+            // when the replacement was never committed).
+            finish_refresh_swap(&app, store, true);
+        }
     }
     advance_queue(&app);
     MSG message;
