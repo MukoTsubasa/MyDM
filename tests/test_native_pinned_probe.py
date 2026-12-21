@@ -748,7 +748,13 @@ class NativePinnedProbeTests(unittest.TestCase):
             if fields["outcome"] == "tls_handshake_failed":
                 self.assertEqual(fields["failed_stage"],
                                  "acquire_credentials")
-            self.assertEqual(entries, [])
+                self.assertEqual(entries, [])
+            else:
+                # Newer Schannel completed the handshake and sent the
+                # request before the read failed; that is still not a
+                # silent retry without ALPN.
+                self.assertTrue(entries, fields)
+                self.assertTrue(entries[0]["request_received"], entries[0])
 
     # ---------- refusals / cancellation / timeouts ----------
 
