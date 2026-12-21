@@ -6530,6 +6530,26 @@ std::vector<std::pair<std::wstring, std::wstring>> parse_replay_headers(
     return out;
 }
 
+// Overlay the durable origin leg's captured replay headers and dedicated
+// cookies onto a local row copy. The row itself stores final-leg evidence;
+// origin evidence lives in per-job settings and is never persisted onto it.
+void apply_origin_leg_headers(Row& row, const std::wstring& stored,
+                              const std::wstring& cookies) {
+    if (stored.empty() && cookies.empty()) return;
+    row.headers = stored;
+    if (!cookies.empty() && cookies.size() <= 8192 &&
+        cookies.find_first_of(L"\r\n") == std::wstring::npos &&
+        cookies.find(L'\0') == std::wstring::npos)
+        row.headers += L"Cookie: " + cookies + L"\r\n";
+}
+
+void replay_origin_leg_evidence(Store& db, Row& row) {
+    apply_origin_leg_headers(
+        row,
+        db.setting(capture_parity::origin_headers_key(row.id).c_str()),
+        db.setting(capture_parity::origin_cookies_key(row.id).c_str()));
+}
+
 // Captured request identity a probe may replay on same-origin hops only:
 // stored headers (Referer/Cookie included) filtered through the transfer's
 // own drop rules plus the matching site-login Basic value. Callers decide the
@@ -7105,11 +7125,20 @@ SegmentResult transfer_segment(App* app, Row row, Segment part,
             trace->record_checkpoint(GetTickCount64() - checkpoint_start);
         return ok;
     };
+    // The attempt's request identity can be local-only: durable origin-leg
+    // replay headers (never persisted on the row) or the signed-link URL
+    // override. reload_state refreshes mutable transfer state from the store,
+    // so keep that attempt context instead of restoring the persisted final
+    // leg over it.
+    const std::wstring attempt_url = row.url;
+    const std::wstring attempt_headers = row.headers;
     // Reload on each attempt. A stale attempt must never checkpoint after
     // leaving the barrier, even when pause or retry races a reset.
     auto reload_state = [&]() {
         Row fresh = db.find(row.id);
         if (fresh.id != row.id) return false;
+        fresh.url = attempt_url;
+        fresh.headers = attempt_headers;
         row = std::move(fresh);
         for (const Segment& seg : db.segments(row.id))
             if (seg.index == part.index) { part = seg; return true; }
@@ -8351,6 +8380,9 @@ bool try_segmented(App* app, Row row, Store& db, std::atomic<bool>& stop,
             app->note_refresh(row.id, committed.done);
             trace_io::mid_run_refreshes.fetch_add(1);
             Row fresh = committed;
+            // A durable origin leg's replay headers/cookies are local-only;
+            // re-apply them before the refresh probe and the next attempt.
+            replay_origin_leg_evidence(db, fresh);
             if (refresh_expired_link(app, fresh, db, stop))
                 return try_segmented(app, fresh, db, stop, refresh_depth + 1);
         }
@@ -9331,13 +9363,7 @@ void run_download_once(App* app, long long id, std::atomic<bool>& stop,
             db.setting(capture_parity::origin_headers_key(id).c_str());
         const std::wstring cookies =
             db.setting(capture_parity::origin_cookies_key(id).c_str());
-        if (!stored.empty() || !cookies.empty()) {
-            row.headers = stored;
-            if (!cookies.empty() && cookies.size() <= 8192 &&
-                cookies.find_first_of(L"\r\n") == std::wstring::npos &&
-                cookies.find(L'\0') == std::wstring::npos)
-                row.headers += L"Cookie: " + cookies + L"\r\n";
-        }
+        apply_origin_leg_headers(row, stored, cookies);
     }
     {
         std::wstring url_path = row.url.substr(0, row.url.find_first_of(L"?#"));
