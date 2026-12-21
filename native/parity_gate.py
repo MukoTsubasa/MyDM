@@ -217,6 +217,9 @@ def build_report(root):
          f"{list(PLANNER_APIS)}; the live executor is main.cpp's own "
          "MediaPlan/parse_media_playlist/parse_dash_plan."),
         (refs(main, MAIN, r"media_parity::", 4)
+         + refs(main, MAIN,
+                r"media_parity::(?:AssemblyPlan|build_assembly_plan|"
+                r"LiveSession|plan_manifest|ManifestPlan)", 3)
          + refs(media_h, MEDIA_H, r"ManifestPlan plan_manifest|inline .*plan_manifest|"
               r"inline .*assembly_order|inline .*parse_hls\b", 3)
          + [f"tests present: test_native_media_parity.py={media_tests}"]),

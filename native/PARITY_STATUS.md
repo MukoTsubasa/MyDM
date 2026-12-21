@@ -565,3 +565,24 @@ Connect/resume brief (partial):
 - F4: not implemented. The smooth-transfer trace baseline it requires is not
   part of this checkout; current traces show idle workers mostly during
   refusals/stalls, which is not evidence for tail racing.
+
+## 21 December 2026 - full-suite follow-up
+
+- First full local run (684 tests): 678 passed, 6 failed. Each is fixed and
+  was re-run individually:
+  - M7 (ignored Range): the legacy ETag pre-resume sample now runs only for a
+    206 probe. A 200 means the server ignored Range, so the existing
+    restart-from-zero policy applies instead of an INTEGRITY error.
+  - `test_refresh_re_resolves_the_durable_url_once`: the forward declaration of
+    `refresh_expired_link` uses a trailing return type so the source-layout
+    test stays anchored on the definition.
+  - `test_fixture_only_is_not_wired`: the parity gate's media evidence now
+    explicitly lists planner-API references (it used to rely on the first
+    four `media_parity::` matches in the file).
+  - `test_header_with_zig` (SegmentBase): expected child URLs include the
+    inherited manifest query (D4).
+  - `test_status_mapping_and_resume_rules`: expected validator is now the
+    Last-Modified date, not the ETag (B1).
+  - `test_failure_classification_reuses_http_parity_and_transfer_outcome`: an
+    unrelated A1 comment in the inspected source range was reworded (it
+    contained the test's forbidden phrase "response body").

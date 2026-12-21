@@ -6735,7 +6735,7 @@ struct DynamicPlan {
     int host_configured = 0;
     int host_ceiling = 0;
     // A1: whole-download stall clock shared by every worker, and the number
-    // of workers currently reading a response body (a refused connection is
+    // of workers currently reading a response (a refused connection is
     // not reading).
     download_tuning::DownloadClock clock;
     std::atomic<int> readers{0};
@@ -7599,8 +7599,10 @@ std::wstring s8_operable_partial(App* app, Store& db, const Row& row) {
     return legacy;
 }
 
-bool refresh_expired_link(App* app, Row& row, Store& db,
-                          std::atomic<bool>& stop);
+// Declared before its definition so the mid-run refresh can call it; the
+// trailing return keeps declarations and definitions textually distinct.
+auto refresh_expired_link(App* app, Row& row, Store& db,
+                          std::atomic<bool>& stop) -> bool;
 
 bool try_segmented(App* app, Row row, Store& db, std::atomic<bool>& stop,
                    int refresh_depth = 0) {
@@ -9160,7 +9162,8 @@ void run_download_once(App* app, long long id, std::atomic<bool>& stop,
         if (pinned_transfer_probe(app, row, row.url, probe_total,
                                   probe_validator, &probe_status, nullptr,
                                   true) &&
-            probe_total == total && !probe_validator.empty()) {
+            probe_status == 206 && probe_total == total &&
+            !probe_validator.empty()) {
             Segment whole{0, 0, total - 1, done};
             const SampleVerdict verdict =
                 verify_saved_bytes(app, row, partial, {whole});

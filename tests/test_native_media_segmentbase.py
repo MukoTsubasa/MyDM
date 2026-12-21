@@ -154,7 +154,7 @@ int main() {
         "https://cdn.example/x/master.m3u8?token=old");
     assert(inherited.segments.size() == 1);
     assert(inherited.segments[0].media.url ==
-           "https://cdn.example/x/video/rep/shared.mp4");
+           "https://cdn.example/x/video/rep/shared.mp4?token=old");
     assert(range_header(*inherited.segments[0].init) == "bytes=0-99");
     assert(range_header(inherited.segments[0].media) == "bytes=110-119");
 
@@ -168,9 +168,9 @@ int main() {
         "</Representation></AdaptationSet></Period></MPD>",
         "https://cdn.example/x/master.m3u8?token=old");
     assert(defaulted.segments[0].media.url ==
-           "https://cdn.example/x/movie.mp4" &&
+           "https://cdn.example/x/movie.mp4?token=old" &&
            defaulted.segments[0].init->url ==
-               "https://cdn.example/x/movie.mp4");
+               "https://cdn.example/x/movie.mp4?token=old");
     assert(range_header(defaulted.segments[0].media) == "bytes=20-24");
 
     // ---- No Initialization element: no init fetch, media after index ----

@@ -362,7 +362,7 @@ void status_and_resume_rules() {
     assert(p.url == "https://cdn.example.com/movie.mp4?tok=1");
     assert(p.path == "C:\\Users\\Test\\Downloads\\movie.mp4");
     assert(p.size == 1000000 && p.done == 0);
-    assert(p.validator == "\"strong123\"");  // strong ETag beats the date
+    assert(p.validator == "Wed, 21 Oct 2015 07:28:00 GMT");  // date is the identity
     assert(p.identity_key == "capture:cap-1");
     assert(p.queue == "Night" && p.has_queue_position &&
            p.queue_position == 3);
