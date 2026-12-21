@@ -251,9 +251,10 @@ class PinnedHopFetchTests(unittest.TestCase):
         zig, openssl = shutil.which("zig"), _find_openssl()
         if not zig or not openssl:
             raise unittest.SkipTest("zig and openssl required")
+        isolated = pathlib.Path(tempfile.gettempdir()) / "opencode"
         cls.temp = tempfile.TemporaryDirectory(
             prefix="mydm-ap-hop-fetch-",
-            dir=pathlib.Path(tempfile.gettempdir()) / "opencode")
+            dir=isolated if isolated.is_dir() else None)
         path = pathlib.Path(cls.temp.name)
         source, cls.exe = path / "hop_fetch.cpp", path / "hop_fetch.exe"
         source.write_text(HARNESS, encoding="utf-8")

@@ -425,6 +425,13 @@ class NativePinningExperimentTests(unittest.TestCase):
         # refuses to send after a failed set, so no connection happens.
         fields, entries = result["fields"], result["entries"]
         self.assertEqual(fields["disable_redirects_ok"], "1")
+        if fields["resolution_hostname_applied"] != "0":
+            # Newer WinHTTP builds accept this option. The recorded premise
+            # (Windows 10 22H2 rejects it with 12009) is then unavailable, but
+            # the experiment still must never send a request after a failed
+            # option set.
+            self.skipTest("this WinHTTP build accepts RESOLUTION_HOSTNAME; "
+                          "the Windows 10 rejection premise does not hold")
         self.assertEqual(fields["resolution_hostname_applied"], "0")
         self.assertEqual(fields["error_code"], "12009")
         self.assertEqual(fields["error_name"], "INVALID_OPTION")

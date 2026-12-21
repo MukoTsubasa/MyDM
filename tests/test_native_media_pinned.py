@@ -76,7 +76,8 @@ class MediaOrigin(BaseHTTPRequestHandler):
                      "set MYDM_NATIVE_TEST_EXE to a disposable Windows preview")
 class NativeMediaPinnedTests(unittest.TestCase):
     def setUp(self):
-        self.temp = tempfile.TemporaryDirectory(prefix="mydm-ap-media-", dir=TEMP)
+        self.temp = tempfile.TemporaryDirectory(
+            prefix="mydm-ap-media-", dir=TEMP if TEMP.is_dir() else None)
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
         self.env = os.environ.copy()

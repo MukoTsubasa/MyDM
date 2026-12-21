@@ -7675,7 +7675,10 @@ bool try_segmented(App* app, Row row, Store& db, std::atomic<bool>& stop) {
                                 // tail above the floor is worth taking.
                                 if (download_tuning::split_worthwhile(
                                         remaining, per_worker_rate, true) &&
-                                    remaining > best) {
+                                    remaining >= best) {
+                                    // Ties go to the later segment: its tail
+                                    // is the end of the file and is the most
+                                    // useful span for an idle worker.
                                     best = remaining;
                                     donor = int(i);
                                 }

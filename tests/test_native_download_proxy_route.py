@@ -256,9 +256,10 @@ class NativeDownloadProxyRouteTests(unittest.TestCase):
         zig = shutil.which("zig")
         if not zig:
             self.skipTest("zig not installed")
+        isolated = pathlib.Path(tempfile.gettempdir()) / "opencode"
         with tempfile.TemporaryDirectory(
             prefix="mydm-ap-proxy-route-",
-            dir=pathlib.Path(tempfile.gettempdir()) / "opencode",
+            dir=isolated if isolated.is_dir() else None,
         ) as tmp:
             source = pathlib.Path(tmp) / "route.cpp"
             exe = pathlib.Path(tmp) / "route.exe"

@@ -375,9 +375,10 @@ class RefreshNativeSelfTest(unittest.TestCase):
             env = dict(os.environ)
             env.update(LOCALAPPDATA=temp, APPDATA=temp, USERPROFILE=temp,
                        TEMP=temp, TMP=temp)
-            proc = subprocess.run([str(EXE), "--self-test"], env=env,
-                                  capture_output=True, text=True,
-                                  timeout=300)
+            proc = subprocess.run(
+                [str(EXE), "--self-test",
+                 str(pathlib.Path(temp) / "self.sqlite3")],
+                env=env, capture_output=True, text=True, timeout=300)
             self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
 
 
