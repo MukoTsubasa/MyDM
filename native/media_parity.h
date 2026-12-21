@@ -361,6 +361,14 @@ inline std::string resolve_url(const std::string& base, const std::string& refer
             authority_end == input.npos ? "/" : input.substr(authority_end)};
     };
     auto [origin, base_path] = parse(base);
+    const std::string base_origin = origin;
+    // The manifest query may carry a session token that child URLs need.
+    std::string base_query;
+    if (size_t q = base_path.find('?'); q != base_path.npos) {
+        const size_t hash = base_path.find('#', q);
+        base_query = base_path.substr(
+            q, hash == base_path.npos ? base_path.npos : hash - q);
+    }
     std::string rel = trim(reference);
     if (rel.empty()) return base;
     check_url_bytes(rel);
@@ -406,6 +414,11 @@ inline std::string resolve_url(const std::string& base, const std::string& refer
         result += components[i];
     }
     if (trailing && !components.empty()) result += '/';
+    // D4: inherit the manifest query only for a same-origin child that has no
+    // query of its own.
+    if (query.empty() && !base_query.empty() &&
+        lower(origin) == lower(base_origin))
+        query = base_query;
     return result + query;
 }
 
@@ -487,6 +500,11 @@ inline std::string range_header(const Resource& resource) {
     if (!resource.range.present) return "";
     return "bytes=" + std::to_string(resource.range.offset) + "-" +
            std::to_string(add(resource.range.offset, resource.range.length) - 1);
+}
+// D3: a resource requested from its start needs no Range header (some CDNs
+// reject any Range on segments); a non-zero offset still does.
+inline bool range_needed(const Resource& resource) {
+    return resource.range.present && resource.range.offset != 0;
 }
 // Callers must reject status 200 or an absent/mismatched Content-Range for a
 // range request; never concatenate an entire resource in place of a slice.

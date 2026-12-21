@@ -39,8 +39,10 @@ static auto no_fetch = [](const std::string&) -> std::pair<std::string, std::str
     return {};
 };
 static bool ends(const std::string& s, const std::string& suffix) {
-    return s.size() >= suffix.size() &&
-           s.substr(s.size() - suffix.size()) == suffix;
+    // A manifest query may be inherited by a child URL; compare the path.
+    const std::string path = s.substr(0, s.find('?'));
+    return path.size() >= suffix.size() &&
+           path.substr(path.size() - suffix.size()) == suffix;
 }
 
 int main() {

@@ -31,6 +31,21 @@ int main() {
     assert(resolve_url(base, "?token=new") ==
            "https://cdn.example/x/master.m3u8?token=new");
     assert(resolve_url(base, "//other.example/a") == "https://other.example/a");
+    // A child with no query of its own inherits the manifest query only while
+    // it stays on the manifest origin; its own query or another origin wins.
+    assert(resolve_url(base, "seg.ts") ==
+           "https://cdn.example/x/seg.ts?token=old");
+    assert(resolve_url(base, "seg.ts?own=1") ==
+           "https://cdn.example/x/seg.ts?own=1");
+    assert(resolve_url(base, "https://other.example/seg.ts") ==
+           "https://other.example/seg.ts");
+    assert(resolve_url(base, "//other.example/seg.ts") ==
+           "https://other.example/seg.ts");
+    // A segment requested from its start needs no Range header (some CDNs
+    // reject any Range on segments); a non-zero offset still does.
+    assert(!range_needed(Resource{"https://cdn.example/s.ts", {0, 5, true}}));
+    assert(range_needed(Resource{"https://cdn.example/s.ts", {5, 5, true}}));
+    assert(!range_needed(Resource{"https://cdn.example/s.ts", {0, 0, false}}));
     rejects([&]{ resolve_url(base, "file:///bad"); }, "scheme");
     rejects([&]{ resolve_url(base, "https://evil.example@cdn.example/a"); }, "authority");
     rejects([&]{ resolve_url(base, std::string("x\0.ts", 5)); }, "control");
@@ -64,7 +79,8 @@ int main() {
         "clear.m4s\r\n", base);
     assert(!live.master && !live.end_list && live.media_sequence == 87);
     assert(live.segments.size() == 3);
-    assert(live.segments[0].key.uri == "https://cdn.example/x/keys/a&b");
+    assert(live.segments[0].key.uri ==
+           "https://cdn.example/x/keys/a&b?token=old");
     assert(live.segments[0].sequence == 87 && iv_for(live.segments[0])[15] == 2);
     assert(live.segments[1].sequence == 88);
     assert(live.segments[1].media.range.offset == 14);
@@ -77,7 +93,7 @@ int main() {
     assert(order.size() == 5 && order[0].initialization &&
            !order[1].initialization && !order[2].initialization &&
            order[3].initialization && !order[4].initialization);
-    assert(order[3].resource.url == "https://cdn.example/x/init2.mp4");
+    assert(order[3].resource.url == "https://cdn.example/x/init2.mp4?token=old");
     assert(iv_for(order[0])[15] == 2);
     assert(valid_range_response(live.segments[1].media, 206, "bytes 14-16/50", 3));
     assert(!valid_range_response(live.segments[1].media, 200, "", 3));
@@ -87,7 +103,8 @@ int main() {
     auto planned = plan_manifest(
         "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=11\nvariant.m3u8\n", base,
         [&](const std::string& requested) {
-            assert(requested == "https://cdn.example/x/variant.m3u8");
+            assert(requested ==
+                   "https://cdn.example/x/variant.m3u8?token=old");
             return std::pair<std::string, std::string>{
                 "#EXTM3U\n#EXTINF:2,\npart.ts\n",
                 "https://redirect.example/final/list.m3u8"};
@@ -176,7 +193,8 @@ int main() {
         "<Representation id=\"v\" bandwidth=\"1\"><SegmentList>"
         "<SegmentURL media=\"one.m4s\"/></SegmentList></Representation>"
         "</AdaptationSet></Period></MPD>", base);
-    assert(inherited.segments[0].init->url == "https://cdn.example/x/init.mp4");
+    assert(inherited.segments[0].init->url ==
+           "https://cdn.example/x/init.mp4?token=old");
     auto duration = parse_dash(
         "<MPD mediaPresentationDuration=\"PT2.1S\"><Period><AdaptationSet>"
         "<Representation id=\"v\" bandwidth=\"12\"><SegmentTemplate "

@@ -8248,6 +8248,52 @@ bool fetch_text_app(App* app, const Row& row, const std::wstring& url,
     return true;
 }
 
+// D3: fetch one media assembly item. A segment requested from its start is
+// fetched without a Range header (some CDNs reject any Range on segments); a
+// refused Range is retried once from the start and the wanted slice is cut
+// locally. A body shorter than the wanted slice is never used.
+bool fetch_media_item(App* app, const Row& row,
+                      const media_parity::AssemblyItem& item,
+                      std::vector<char>& data, std::atomic<bool>& stop) {
+    const media_parity::ByteRange range = item.resource.range;
+    const std::wstring url = wide(item.resource.url);
+    auto from_start = [&](std::size_t needed) -> bool {
+        std::vector<char> whole;
+        // A little slack so a chunk crossing the wanted end is not lost to
+        // the callback cap; only the wanted prefix is kept.
+        const std::size_t slack = 64 * 1024;
+        const std::size_t cap =
+            needed > std::numeric_limits<std::size_t>::max() - slack
+                ? needed : needed + slack;
+        if (!fetch_bytes_app(app, row, url, L"", whole, stop, cap))
+            return false;
+        if (whole.size() < needed) return false;
+        data.assign(whole.begin(),
+                    whole.begin() + static_cast<std::ptrdiff_t>(needed));
+        return true;
+    };
+    if (!range.present)
+        return fetch_bytes_app(app, row, url, L"", data, stop);
+    if (range.offset > std::numeric_limits<std::size_t>::max() ||
+        range.length > std::numeric_limits<std::size_t>::max())
+        return false;
+    const std::size_t offset = static_cast<std::size_t>(range.offset);
+    const std::size_t length = static_cast<std::size_t>(range.length);
+    if (offset > std::numeric_limits<std::size_t>::max() - length)
+        return false;
+    const std::size_t needed = offset + length;
+    if (!media_parity::range_needed(item.resource) && from_start(length))
+        return true;
+    if (fetch_bytes_app(app, row, url,
+                        wide(media_parity::range_header(item.resource)),
+                        data, stop))
+        return true;
+    if (!from_start(needed)) return false;
+    data.erase(data.begin(), data.begin() + static_cast<std::ptrdiff_t>(offset));
+    data.resize(length);
+    return true;
+}
+
 std::string hls_attr(const std::string& line, const std::string& key) {
     size_t pos = line.find(key + "=");
     if (pos == std::string::npos) return "";
@@ -8642,10 +8688,7 @@ std::string run_media_job(App* app, const Row& row, Store& db,
                               size_t index) -> bool {
         for (int attempt = 0; attempt < 3 && !stop; ++attempt) {
             std::vector<char> data;
-            std::wstring range_header =
-                wide(media_parity::range_header(item.resource));
-            if (!fetch_bytes_app(app, row, wide(item.resource.url),
-                                 range_header, data, stop)) {
+            if (!fetch_media_item(app, row, item, data, stop)) {
                 Sleep(200);
                 continue;
             }
@@ -8770,10 +8813,7 @@ std::string run_media_job(App* app, const Row& row, Store& db,
             bool done_seg = false;
             for (int attempt = 0; attempt < 3 && !stop && !done_seg; ++attempt) {
                 std::vector<char> data;
-                std::wstring range_header =
-                    wide(media_parity::range_header(item.resource));
-                if (!fetch_bytes_app(app, row, wide(item.resource.url),
-                                     range_header, data, stop)) {
+                if (!fetch_media_item(app, row, item, data, stop)) {
                     Sleep(200);
                     continue;
                 }
@@ -11153,13 +11193,26 @@ std::wstring resolve_url(const std::wstring& base, const std::wstring& rel) {
     parsed.dwUrlPathLength = DWORD(-1);
     parsed.dwExtraInfoLength = DWORD(-1);
     if (!WinHttpCrackUrl(base.c_str(), DWORD(base.size()), 0, &parsed)) return rel;
+    std::wstring base_query;
+    if (parsed.dwExtraInfoLength > 0) {
+        std::wstring extra(parsed.lpszExtraInfo, parsed.dwExtraInfoLength);
+        if (!extra.empty() && extra.front() == L'?')
+            base_query = extra.substr(0, extra.find(L'#'));
+    }
     std::wstring scheme = base.substr(0, base.find(L':'));
     std::wstring host(parsed.lpszHostName, parsed.dwHostNameLength);
     std::wstring authority = host;
     bool default_port = (scheme == L"http" && parsed.nPort == 80) ||
                         (scheme == L"https" && parsed.nPort == 443);
     if (!default_port) authority += L":" + std::to_wstring(parsed.nPort);
-    if (rel.starts_with(L"/")) return scheme + L"://" + authority + rel;
+    if (rel.starts_with(L"/")) {
+        std::wstring out = scheme + L"://" + authority + rel;
+        // D4: same-origin child with no query of its own inherits the
+        // manifest query.
+        if (!base_query.empty() && rel.find(L'?') == std::wstring::npos)
+            out += base_query;
+        return out;
+    }
     std::wstring path = parsed.dwUrlPathLength
         ? std::wstring(parsed.lpszUrlPath, parsed.dwUrlPathLength) : L"/";
     size_t slash = path.find_last_of(L'/');
@@ -11182,6 +11235,8 @@ std::wstring resolve_url(const std::wstring& base, const std::wstring& rel) {
         if (i) result += L"/";
         result += parts[i];
     }
+    if (!base_query.empty() && result.find(L'?') == std::wstring::npos)
+        result += base_query;
     return result;
 }
 

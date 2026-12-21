@@ -1229,6 +1229,10 @@ inline FetchResult fetch_download(const DownloadFetchRequest& request) {
                 target_path.erase(fragment);
             if (target_path.empty()) target_path = "/";
             std::map<std::string, std::string> outgoing;
+            // D5: the pinned raw-request writer emits Host first and then
+            // these headers in std::map (case-sensitive) order, so a captured
+            // name keeps its case but relative order is alphabetical. On the
+            // WinHTTP branch the app does not control wire order/case at all.
             for (const auto& [name, value] : headers) {
                 std::wstring key = detail::ascii_lower(name);
                 if (key == L"accept-encoding") continue; // always identity

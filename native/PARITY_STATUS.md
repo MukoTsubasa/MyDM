@@ -522,3 +522,30 @@ Connect/resume brief (partial):
 - Tests: gate table (progress required, interval, backwards clock) in
   `tests/test_native_download_tuning.py`; the signed-CDN stalled-refusal case
   now proves the mid-run refresh counter (M14).
+
+## 21 December 2026 - stream resilience: query inheritance, segment Range, header order (Phase D)
+
+- D4: `media_parity::resolve_url` (and the legacy wide helper in main.cpp)
+  inherit the manifest query only for a child that stays on the manifest
+  origin and has no query of its own. An absolute child, another origin, or
+  the child's own query keeps its URL unchanged.
+- D3: one `fetch_media_item` helper serves every assembly item. A segment
+  requested from its start is fetched without a Range header (some CDNs
+  reject any Range on segments); a refused Range is retried once from the
+  start and the wanted slice is cut locally; a body shorter than the slice is
+  never used.
+- D5: verified the pinned raw-request writer already emits Host first and
+  keeps each captured header name's case (`pinned_probe::build_request`);
+  the rest of the order is the map's alphabetical order. The WinHTTP branch's
+  wire order/case is not app-controlled and is documented at the request
+  build. No behaviour change was needed.
+- Tests: `tests/test_native_media_parity.py` covers query inheritance and the
+  range-needed rule; `tests/test_native_media_execution.py` keeps its key
+  identity checks path-based now that a manifest token can be inherited;
+  media live/live-session suites pass against the rebuilt exe.
+- Deferred (reported, not silently dropped): D1 (persisting playlist text and
+  AES-128 key bytes for single-use/expiring stream links, owner-only key ACL,
+  popup indicator) and D2 (raising the extension playlist cap toward 1 MiB via
+  chunked or gzip+base64 frames with an explicit length/hash). Both need a new
+  extension<->native transfer protocol and durable key storage; the current
+  128 KiB single-frame cap and 256 KiB host frame limit are unchanged.
