@@ -3490,6 +3490,7 @@ constexpr int ID_URL = 101, ID_ADD = 102, ID_LIST = 103, ID_RESUME = 104,
 constexpr UINT WM_UPDATE_OFFER = WM_APP + 30;
 constexpr UINT WM_UPDATE_STAGE_DONE = WM_APP + 31;
 constexpr UINT WM_REFRESH_DONE = WM_APP + 32;
+constexpr UINT WM_REFRESH_RECEIPT_DONE = WM_APP + 33;
 // Keep the filter identity separate from the displayed label (queue and
 // project counts change, and a category may have the same name as a root).
 struct SidebarFilter {
@@ -3996,6 +3997,12 @@ struct RefreshProbeResult {
     std::wstring capture_extension;
 };
 
+struct App;
+
+bool open_progress_window_for_job(App* app, Store& native, const Row& row,
+                                  bool activate, bool minimized = false);
+void present_progress_window(App* app, long long task_id);
+
 struct App {
     HWND window = nullptr, list = nullptr, input = nullptr, add = nullptr,
           resume = nullptr, pause = nullptr, tree = nullptr, details = nullptr,
@@ -4049,6 +4056,8 @@ struct App {
     std::vector<HWND> done_windows;
     HWND grabber_window = nullptr;
     HWND refresh_wait_window = nullptr;
+    HWND refresh_received_window = nullptr;
+    bool refresh_offer_active = false;
     // Interactive Refresh Address wait (S4, Python RefreshWait): one active
     // wait at a time.  The mutex guards it because the capture host pipe
     // thread consults it; the same state is mirrored into native_settings
@@ -4066,6 +4075,9 @@ struct App {
     // Stage-L: per-task progress windows, drop target, site logins (DPAPI),
     // toolbar customization and update-check state.
     std::map<long long, ui_dialogs2::ProgressWindow> progress_windows;
+    // Jobs whose progress window auto-open is held back until the user
+    // dismisses the "New link received" receipt.
+    std::unordered_set<long long> deferred_progress;
     // Taskbar progress for each open progress window. The window's own
     // taskbar button carries the bar, so it disappears with the window.
     ITaskbarList3* taskbar = nullptr;
@@ -4823,14 +4835,29 @@ struct App {
                 bool running = is_running(row.id) ||
                     row.status == L"downloading" || row.status == L"probing";
                 auto existing = progress_windows.find(row.id);
+                if (deferred_progress.count(row.id)) {
+                    // The download continues in the background while the
+                    // "New link received" receipt is open; its progress window
+                    // opens once the user dismisses the receipt.
+                    if (existing != progress_windows.end() &&
+                        existing->second.hwnd &&
+                        IsWindow(existing->second.hwnd)) {
+                        ShowWindow(existing->second.hwnd, SW_HIDE);
+                        existing->second.visible = false;
+                    }
+                    continue;
+                }
                 if (row.status == L"error") {
                     // Python refresh loop: close the progress window if one is
                     // open, then announce the failure exactly once per attempt
                     // even when no window exists (progress_view=none, a closed
                     // window, or an error before the first running tick). The
                     // error_shown marker (cleared on retry/start) dedupes the
-                    // popup across every refresh tick.
-                    if (existing != progress_windows.end()) {
+                    // popup across every refresh tick. A live worker may still
+                    // be running the initial refresh/retry, so only close the
+                    // window once that worker has finished and the error
+                    // prompt can actually be presented.
+                    if (existing != progress_windows.end() && !is_running(row.id)) {
                         set_taskbar_progress(existing->second.hwnd, 0, false, true);
                         ui_dialogs2::close_progress_window(existing->second);
                         progress_windows.erase(existing);
@@ -4847,40 +4874,8 @@ struct App {
                 }
                 if (existing == progress_windows.end()) {
                     if (!auto_open || !running) continue;
-                    ui_dialogs2::ProgressSnapshot snap;
-                    snap.url = utf8(row.url);
-                    snap.filename = utf8(row.filename);
-                    snap.status = utf8(row.status);
-                    snap.size = row.size;
-                    snap.downloaded = row.done;
-                    snap.progress = row.size > 0
-                        ? double(std::min(row.done, row.size)) / double(row.size)
-                        : 0.0;
-                    snap.threads = row.threads > 0 ? row.threads : 1;
-                    snap.ranges = !native.segments(row.id).empty();
-                    // Emplace BEFORE showing: the progress proc captures
-                    // &ProgressWindow as GWLP_USERDATA, and std::map node
-                    // references are stable across later insertions.
-                    auto [inserted, ok] = progress_windows.try_emplace(row.id);
-                    ui_dialogs2::ProgressDialogInput input;
-                    input.task_id = std::to_string(row.id);
-                    input.initial = snap;
-                    input.callback_context = this;
-                    input.toggle_pause_callback = &progress_toggle_pause;
-                    input.cancel_callback = &progress_cancel;
-                    input.info_callback = &progress_info_box;
-                    if (ui_dialogs2::show_progress_dialog(
-                            window, inserted->second, input)) {
-                        set_taskbar_progress(inserted->second.hwnd,
-                                             snap.progress * 100.0,
-                                             row.status == L"paused", false);
-                        if (minimized && inserted->second.hwnd) {
-                            ShowWindow(inserted->second.hwnd, SW_HIDE);
-                            inserted->second.visible = false;
-                        }
-                    } else {
-                        progress_windows.erase(inserted);
-                    }
+                    open_progress_window_for_job(this, native, row, false,
+                                                 minimized);
                     continue;
                 }
                 ui_dialogs2::ProgressSnapshot snap;
@@ -10151,6 +10146,103 @@ void progress_cancel(void* ctx, const std::string& task_id) {
     app->post_updated(true);
 }
 
+ui_dialogs2::ProgressSnapshot progress_snapshot_for_row(
+        App* app, Store& native, const Row& row) {
+    ui_dialogs2::ProgressSnapshot snap;
+    snap.url = utf8(row.url);
+    snap.filename = utf8(row.filename);
+    snap.status = utf8(row.status);
+    snap.size = row.size;
+    snap.downloaded = row.done;
+    snap.progress = row.size > 0
+        ? double(std::min(row.done, row.size)) / double(row.size)
+        : 0.0;
+    long long rate = app && app->samples.count(row.id)
+        ? app->samples[row.id].rate : 0;
+    snap.speed = double(rate);
+    snap.eta = rate > 0 && row.size > row.done
+        ? double(row.size - row.done) / double(rate) : 0.0;
+    snap.threads = row.threads > 0 ? row.threads : 1;
+    for (const Segment& seg : native.segments(row.id)) {
+        ui_dialogs2::ProgressSegmentInfo info;
+        info.index = seg.index;
+        info.start = seg.start;
+        info.current = seg.current;
+        info.status = seg.current > seg.end ? "done"
+            : (seg.current > seg.start ? "active" : "pending");
+        snap.segments.push_back(std::move(info));
+    }
+    snap.ranges = !snap.segments.empty();
+    return snap;
+}
+
+bool open_progress_window_for_job(App* app, Store& native, const Row& row,
+                                  bool activate, bool minimized) {
+    if (!app || !app->window || row.legacy || !row.id) return false;
+    ui_dialogs2::ProgressSnapshot snap =
+        progress_snapshot_for_row(app, native, row);
+    auto existing = app->progress_windows.find(row.id);
+    if (existing != app->progress_windows.end() &&
+        (!existing->second.hwnd || !IsWindow(existing->second.hwnd))) {
+        app->progress_windows.erase(existing);
+        existing = app->progress_windows.end();
+    }
+    if (existing != app->progress_windows.end()) {
+        ui_dialogs2::refresh_progress_window(existing->second, snap);
+        app->set_taskbar_progress(existing->second.hwnd,
+                                  snap.progress * 100.0,
+                                  row.status == L"paused", false);
+        if (activate) {
+            existing->second.visible = true;
+            if (IsIconic(existing->second.hwnd))
+                ShowWindow(existing->second.hwnd, SW_RESTORE);
+            ShowWindow(existing->second.hwnd, SW_SHOW);
+            ui_dialogs::detail::activate_owned_window(existing->second.hwnd);
+        }
+        return true;
+    }
+    // Emplace BEFORE showing: the progress proc captures &ProgressWindow as
+    // GWLP_USERDATA, and std::map node references are stable across later
+    // insertions.
+    auto [inserted, ok] = app->progress_windows.try_emplace(row.id);
+    ui_dialogs2::ProgressDialogInput input;
+    input.task_id = std::to_string(row.id);
+    input.initial = snap;
+    input.callback_context = app;
+    input.toggle_pause_callback = &progress_toggle_pause;
+    input.cancel_callback = &progress_cancel;
+    input.info_callback = &progress_info_box;
+    if (!ui_dialogs2::show_progress_dialog(app->window, inserted->second,
+                                           input)) {
+        app->progress_windows.erase(inserted);
+        return false;
+    }
+    app->set_taskbar_progress(inserted->second.hwnd, snap.progress * 100.0,
+                              row.status == L"paused", false);
+    if (minimized) {
+        ShowWindow(inserted->second.hwnd, SW_HIDE);
+        inserted->second.visible = false;
+    } else if (activate) {
+        inserted->second.visible = true;
+        if (IsIconic(inserted->second.hwnd))
+            ShowWindow(inserted->second.hwnd, SW_RESTORE);
+        ShowWindow(inserted->second.hwnd, SW_SHOW);
+        ui_dialogs::detail::activate_owned_window(inserted->second.hwnd);
+    }
+    return true;
+}
+
+void present_progress_window(App* app, long long task_id) {
+    if (!app || !app->window || !task_id || app->shutdown) return;
+    app->deferred_progress.erase(task_id);
+    Store native(app->native_path);
+    if (!native.valid()) return;
+    Row row = native.find(task_id);
+    if (row.id != task_id || row.legacy) return;
+    if (native.setting("progress_view") == L"none") return;
+    open_progress_window_for_job(app, native, row, true, false);
+}
+
 // Whether an enabled schedule currently allows the queue to run. Mirrors
 // DownloadEngine._schedule_wants_running; a queue without an enabled schedule
 // is governed only by its manual running flag.
@@ -12787,10 +12879,18 @@ LRESULT CALLBACK refresh_waiting_proc(HWND hwnd, UINT msg, WPARAM wparam,
     }
     if (!state) return DefWindowProcW(hwnd, msg, wparam, lparam);
     if ((msg == WM_COMMAND && LOWORD(wparam) == 902) || msg == WM_CLOSE) {
+        if (state->app && state->app->refresh_offer_active) {
+            SetForegroundWindow(hwnd);
+            return 0;
+        }
         stop_refresh_wait(state->app, true);
         return 0;
     }
     if (msg == WM_TIMER && wparam == 1) {
+        if (state->app && state->app->refresh_offer_active) {
+            SetTimer(hwnd, 1, 1000, nullptr);
+            return 0;
+        }
         if (refresh_wait::timeout_expired(state->started, GetTickCount64()))
             stop_refresh_wait(state->app, true);
         else
@@ -12847,6 +12947,131 @@ void show_refresh_waiting_window(App* app, const std::wstring& filename) {
     ShowWindow(window, SW_SHOW);
     SetForegroundWindow(window);
 }
+
+// --- New-link receipt window ------------------------------------------------
+// Shown after an exact refresh capture replaces the waiting window.  The job
+// resumes in the background; dismissing the receipt opens its progress window.
+struct RefreshReceivedState {
+    App* app = nullptr;
+    long long task_id = 0;
+    std::wstring filename;
+    bool post_progress = true;
+};
+
+LRESULT CALLBACK refresh_received_proc(HWND hwnd, UINT msg, WPARAM wparam,
+                                       LPARAM lparam) {
+    auto* state = reinterpret_cast<RefreshReceivedState*>(
+        GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    if (msg == WM_NCCREATE) {
+        state = static_cast<RefreshReceivedState*>(
+            reinterpret_cast<CREATESTRUCTW*>(lparam)->lpCreateParams);
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA,
+                          reinterpret_cast<LONG_PTR>(state));
+        return DefWindowProcW(hwnd, msg, wparam, lparam);
+    }
+    if (state && (msg == WM_ERASEBKGND || msg == WM_CTLCOLOREDIT ||
+                  msg == WM_CTLCOLORLISTBOX || msg == WM_CTLCOLORSTATIC ||
+                  msg == WM_CTLCOLORBTN))
+        return theme_popup_message(state->app, hwnd, msg, wparam, lparam);
+    if (msg == WM_CREATE) {
+        auto add_static = [&](const wchar_t* text, int y, HFONT font) {
+            HWND control = CreateWindowW(L"STATIC", text,
+                WS_CHILD | WS_VISIBLE, 16, y, 328, 20, hwnd, nullptr,
+                nullptr, nullptr);
+            SendMessageW(control, WM_SETFONT,
+                         reinterpret_cast<WPARAM>(font), TRUE);
+            return control;
+        };
+        add_static(L"New link received for:", 14, ui_font());
+        HWND name = CreateWindowW(L"STATIC", L"", WS_CHILD | WS_VISIBLE,
+                                  16, 38, 328, 20, hwnd,
+                                  reinterpret_cast<HMENU>(911), nullptr,
+                                  nullptr);
+        SendMessageW(name, WM_SETFONT,
+                     reinterpret_cast<WPARAM>(ui_font(true)), TRUE);
+        add_static(L"The download is continuing in the background.", 60,
+                   ui_font());
+        CreateWindowW(L"BUTTON", L"OK",
+                      WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON,
+                      125, 86, 110, 26, hwnd,
+                      reinterpret_cast<HMENU>(912), nullptr, nullptr);
+        return 0;
+    }
+    if (!state) return DefWindowProcW(hwnd, msg, wparam, lparam);
+    if ((msg == WM_COMMAND && (LOWORD(wparam) == 912 ||
+                               LOWORD(wparam) == IDOK)) ||
+        msg == WM_CLOSE) {
+        DestroyWindow(hwnd);
+        return 0;
+    }
+    if (msg == WM_DESTROY) {
+        App* app = state->app;
+        const long long task_id = state->task_id;
+        const bool post_progress = state->post_progress;
+        if (app && app->refresh_received_window == hwnd) {
+            app->refresh_received_window = nullptr;
+            if (post_progress && app->window && !app->shutdown) {
+                PostMessageW(app->window, WM_REFRESH_RECEIPT_DONE,
+                             static_cast<WPARAM>(task_id), 0);
+            }
+        }
+        delete state;
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+        return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wparam, lparam);
+}
+
+bool show_refresh_received_window(App* app, long long task_id,
+                                  const std::wstring& filename) {
+    if (!app || !app->window) return false;
+    if (app->refresh_received_window && IsWindow(app->refresh_received_window)) {
+        DestroyWindow(app->refresh_received_window);
+        app->refresh_received_window = nullptr;
+    }
+    static bool registered = [] {
+        WNDCLASSW klass{};
+        klass.lpfnWndProc = refresh_received_proc;
+        klass.hInstance = GetModuleHandleW(nullptr);
+        klass.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+        klass.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_WINDOW + 1);
+        klass.lpszClassName = L"MyDMNativeRefreshReceived";
+        return RegisterClassW(&klass) != 0;
+    }();
+    if (!registered) return false;
+    auto* state = new RefreshReceivedState{app, task_id, filename, true};
+    const int width = px_for(app->window, 360), height = px_for(app->window, 134);
+    int x = 0, y = 0;
+    ui_dialogs::detail::centered_position(app->window, width, height, x, y);
+    HWND window = CreateWindowExW(
+        WS_EX_TOPMOST | WS_EX_APPWINDOW, L"MyDMNativeRefreshReceived",
+        L"New link received", WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU,
+        x, y, width, height, nullptr, nullptr, GetModuleHandleW(nullptr),
+        state);
+    if (!window) {
+        delete state;
+        return false;
+    }
+    app->refresh_received_window = window;
+    dialog_layout::fit(window, app->window, 360, 124, 96);
+    if (HWND name = GetDlgItem(window, 911))
+        SetWindowTextW(name, filename.c_str());
+    theme_popup(window, app->dark_theme);
+    ShowWindow(window, SW_SHOW);
+    SetForegroundWindow(window);
+    return true;
+}
+
+// Forwards for the smart refresh handlers that use the File Info overlay.
+enum class RefreshOfferPromptAnswer { none, accepted, declined };
+struct AwaitingPromptOutcome {
+    bool dialog_shown = false;
+    bool auto_started = false;
+    RefreshOfferPromptAnswer answer = RefreshOfferPromptAnswer::none;
+};
+AwaitingPromptOutcome prompt_awaiting_file_info_row(
+    App* app, Store& store, const Row& row,
+    const RefreshProbeResult* offer);
 
 // --- Interactive Refresh Address claim (S4, Python RefreshWait) ------------
 // The wait is UI-only and in memory.  The capture host inserts captures
@@ -13009,22 +13234,25 @@ bool active_refresh_wait(App* app, refresh_wait::Wait& out) {
 // MYDM_UI_TEST_REFRESH_ANSWER ("yes" for Yes, anything else is No; errors are
 // acknowledged) so the whole wait can be driven without blocking a test.
 int refresh_message(App* app, const std::wstring& text,
-                    const std::wstring& title, UINT flags) {
+                    const std::wstring& title, UINT flags,
+                    HWND owner = nullptr) {
     if (app && app->ui_test_mode) {
         const std::wstring answer = env(L"MYDM_UI_TEST_REFRESH_ANSWER");
         if ((flags & MB_YESNO) == MB_YESNO)
             return answer == L"yes" ? IDYES : IDNO;
         return IDOK;
     }
-    return MessageBoxW(app ? app->window : nullptr, text.c_str(),
-                       title.c_str(), flags);
+    const UINT box_flags = flags | (owner ? MB_SYSTEMMODAL : 0);
+    return MessageBoxW(owner ? owner : (app ? app->window : nullptr),
+                       text.c_str(), title.c_str(), box_flags);
 }
 
 std::wstring refresh_size_text(long long size) {
     return size > 0 ? format_size_py(size) : std::wstring(L"unknown");
 }
 
-bool refresh_prompt_name(App* app, const RefreshProbeResult& result) {
+bool refresh_prompt_name(App* app, const RefreshProbeResult& result,
+                         HWND owner = nullptr) {
     const std::wstring text =
         L"Different file name\n\n"
         L"The server sent a different file name.\nCurrent: " +
@@ -13033,14 +13261,15 @@ bool refresh_prompt_name(App* app, const RefreshProbeResult& result) {
         L"\nServer: " + result.server_name +
         L"\n\nRename the download to the server's name?";
     return refresh_message(app, text, L"Refresh address",
-                           MB_YESNO | MB_ICONQUESTION) == IDYES;
+                           MB_YESNO | MB_ICONQUESTION, owner) == IDYES;
 }
 
 // A capture that is probably the replacement but is not an exact match (for
 // example the browser numbered the duplicate name).  Per the feature spec:
 // Yes continues the download with the new address under the name it already
 // had; No keeps waiting and lets the capture become its own download.
-bool refresh_prompt_new_link(App* app, const RefreshProbeResult& result) {
+bool refresh_prompt_new_link(App* app, const RefreshProbeResult& result,
+                             HWND owner = nullptr) {
     std::wstring text =
         L"Is this the new link for your download?\n\n"
         L"Download: " +
@@ -13054,10 +13283,11 @@ bool refresh_prompt_new_link(App* app, const RefreshProbeResult& result) {
         L"Yes continues the download with this link and keeps the current "
         L"name. No keeps waiting and opens the new file as its own download.";
     return refresh_message(app, text, L"Refresh address",
-                           MB_YESNO | MB_ICONQUESTION) == IDYES;
+                           MB_YESNO | MB_ICONQUESTION, owner) == IDYES;
 }
 
-bool refresh_prompt_restart(App* app, const RefreshProbeResult& result) {
+bool refresh_prompt_restart(App* app, const RefreshProbeResult& result,
+                            HWND owner = nullptr) {
     std::wstring text = L"Different file size\n\n";
     if (result.capture_size != result.job_size) {
         text += L"This link's file is " + refresh_size_text(result.capture_size) +
@@ -13072,7 +13302,7 @@ bool refresh_prompt_restart(App* app, const RefreshProbeResult& result) {
             L"from scratch and your existing partial file will be deleted."
             L"\n\nStart over with this link?";
     return refresh_message(app, text, L"Refresh address",
-                           MB_YESNO | MB_ICONWARNING) == IDYES;
+                           MB_YESNO | MB_ICONWARNING, owner) == IDYES;
 }
 
 void refresh_show_error(App* app, const RefreshProbeResult& result) {
@@ -13261,7 +13491,8 @@ bool adopt_refresh_capture(App* app, const Row& capture,
 
 // Replace the waiting job with a new job made from the capture (explicit Yes).
 bool restart_refresh_capture(App* app, const Row& capture,
-                             const RefreshProbeResult& result) {
+                             const RefreshProbeResult& result,
+                             long long* accepted_id = nullptr) {
     refresh_wait::Wait wait;
     if (!active_refresh_wait(app, wait)) return false;
     Store db(app->native_path);
@@ -13306,6 +13537,7 @@ bool restart_refresh_capture(App* app, const Row& capture,
         return false;
     }
     write_refresh_swap(db, old.id, new_id, 1);
+    if (accepted_id) *accepted_id = new_id;
     if (!finish_refresh_swap(app, db, true)) {
         MessageBoxW(app->window,
             L"The replacement was created, but the old partial file could "
@@ -13476,17 +13708,49 @@ bool handle_refresh_probe_result(App* app, const RefreshProbeResult& result) {
         return true;
     bool accepted = false;
     switch (result.decision.kind) {
-    case refresh_offer::Kind::same_resource:
+    case refresh_offer::Kind::same_resource: {
+        // Hold the automatic progress window until the receipt is dismissed;
+        // the download worker still starts immediately in the background.
+        app->deferred_progress.insert(result.wait_task);
         accepted = adopt_refresh_capture(app, capture, result, false);
+        if (accepted) {
+            const std::wstring received = result.server_name.empty()
+                ? capture.filename : result.server_name;
+            if (!show_refresh_received_window(app, result.wait_task, received))
+                present_progress_window(app, result.wait_task);
+        } else {
+            app->deferred_progress.erase(result.wait_task);
+        }
         break;
+    }
     case refresh_offer::Kind::name_differs:
-        if (refresh_prompt_new_link(app, result))
+    case refresh_offer::Kind::size_differs: {
+        if (capture.status == L"awaiting" &&
+            capture.prompt_kind == L"file_info") {
+            // Show the captured file's File Info dialog underneath the
+            // new-link prompt. The prompt disables File Info until answered.
+            app->refresh_offer_active = true;
+            AwaitingPromptOutcome outcome =
+                prompt_awaiting_file_info_row(app, db, capture, &result);
+            app->refresh_offer_active = false;
+            if (outcome.answer == RefreshOfferPromptAnswer::declined) return true;
+            if (outcome.answer != RefreshOfferPromptAnswer::accepted) break;
+        } else if (result.decision.kind == refresh_offer::Kind::name_differs) {
+            if (!refresh_prompt_new_link(app, result)) break;
+        } else {
+            if (!refresh_prompt_restart(app, result)) break;
+        }
+        if (result.decision.kind == refresh_offer::Kind::name_differs) {
             accepted = adopt_refresh_capture(app, capture, result, false);
+            if (accepted) present_progress_window(app, result.wait_task);
+        } else {
+            long long replacement_id = 0;
+            accepted = restart_refresh_capture(app, capture, result,
+                                               &replacement_id);
+            if (accepted) present_progress_window(app, replacement_id);
+        }
         break;
-    case refresh_offer::Kind::size_differs:
-        if (refresh_prompt_restart(app, result))
-            accepted = restart_refresh_capture(app, capture, result);
-        break;
+    }
     case refresh_offer::Kind::error:
         refresh_show_error(app, result);
         break;
@@ -14999,6 +15263,287 @@ std::string prompt_folder_for_category(
     return utf8(target.empty() ? base : target);
 }
 
+AwaitingPromptOutcome prompt_awaiting_file_info_row(
+        App* app, Store& store, const Row& row,
+        const RefreshProbeResult* offer) {
+    AwaitingPromptOutcome outcome;
+    auto model = load_prompt_settings(store);
+    std::wstring dest_dir =
+        row.path.substr(0, row.path.find_last_of(L'\\'));
+    if (dest_dir.empty()) dest_dir = app->folder;
+    if (auto remembered = capture_prompt_service::remembered_folder_for(
+            model, utf8(row.category));
+        remembered && !remembered->empty()) {
+        std::wstring remembered_wide = wide(*remembered);
+        DWORD attributes = GetFileAttributesW(remembered_wide.c_str());
+        if (attributes != INVALID_FILE_ATTRIBUTES &&
+            (attributes & FILE_ATTRIBUTE_DIRECTORY))
+            dest_dir = remembered_wide;
+    }
+    ui_parity::CaptureForPrompt prompt;
+    prompt.url = utf8(row.url);
+    prompt.filename = utf8(row.filename);
+    prompt.source_url = utf8(!row.source_url.empty()
+        ? row.source_url : referer_from_headers(row.headers));
+    prompt.referer = utf8(referer_from_headers(row.headers));
+    prompt.description = utf8(row.description);
+    prompt.tab_title = utf8(row.description);
+    prompt.category = utf8(row.category);
+    prompt.queue = utf8(row.queue.empty() ? L"Default" : row.queue);
+    prompt.has_file_size = row.size > 0;
+    prompt.file_size = row.size;
+    prompt.has_dedicated_cookies =
+        folded(row.headers).find(L"cookie:") != std::wstring::npos;
+    ui_parity::CapturePromptDecision decision =
+        ui_parity::decide_capture_prompt(
+            prompt,
+            capture_prompt_service::to_ui_parity_settings(
+                model, utf8(app->folder), true),
+            ui_parity::CaptureChannel::file_info,
+            utf8(dest_dir), utf8(category_folder(store, row)));
+    if (decision.action == ui_parity::CapturePromptAction::auto_reject) {
+        // Never loop on a row the prompt cannot handle: park it paused
+        // with the prompt cleared (still visible in the list).
+        store.set_job_info(row.id, row.description, row.source_url,
+                           row.category, row.created_at, L"paused",
+                           L"", L"", L"", L"");
+        return outcome;
+    }
+    if (!decision.prompt_required()) {
+        // show_file_info was turned off after the placeholder was
+        // committed: Python bypass auto-starts this one download.
+        if (store.set_job_info(row.id, row.description, row.source_url,
+                               row.category, row.created_at, L"queued",
+                               L"", L"", L"", L"") &&
+            store.request_start(row.id))
+            outcome.auto_started = true;
+        return outcome;
+    }
+    std::vector<std::string> category_choices = {
+        "General", "Video", "Music", "Compressed", "Programs",
+        "Documents", "Images"};
+    if (std::find_if(category_choices.begin(), category_choices.end(),
+                     [&](const std::string& value) {
+                         return value == utf8(row.category);
+                     }) == category_choices.end())
+        category_choices.push_back(utf8(row.category));
+    std::vector<std::string> queue_choices;
+    for (const auto& info : store.queues())
+        queue_choices.push_back(utf8(info.name));
+    auto request_opt = capture_prompt_service::make_prompt_request(
+        row.id, decision, category_choices, queue_choices);
+    if (!request_opt) return outcome;
+    if (!app->prompt_queue.post(
+            *request_opt, static_cast<long long>(epoch_seconds())))
+        return outcome;
+    auto drained = app->prompt_queue.drain_one();
+    if (!drained) return outcome;
+    app->prompting_file_info = true;
+    app->prompting_ids.insert(row.id);
+    // The size is probed on a worker, never on the UI thread: the dialog
+    // polls the service's result slot while it runs (Python does the
+    // same with a thread + after(), app/main.py:464-499).
+    std::shared_ptr<capture_prompt_service::ProbeResultSlot> probe_slot;
+    if (drained->decision.fields.probe_size_on_prompt) {
+        probe_slot =
+            std::make_shared<capture_prompt_service::ProbeResultSlot>();
+        ui_parity::PromptFields probe_fields = drained->decision.fields;
+        std::wstring probe_url = row.url;
+        // Size probe identity (Python FileInfoDialog._probe_size): the
+        // job's captured Referer/Cookie plus the matching site login,
+        // replayed same-origin only by probe_size_authenticated. Values
+        // are copied so the detached worker never touches App or Row;
+        // run_probe_callback invokes its callback synchronously in this
+        // worker, so the by-reference captures below stay valid for the
+        // whole call.
+        ProbeReplay probe_replay =
+            probe_replay_headers(app, row.url, row.headers);
+        std::wstring probe_agent = app->user_agent;
+        std::wstring probe_proxy_url = app->proxy_url;
+        std::wstring probe_proxy_bypass = app->proxy_bypass;
+        bool probe_trusted_manual = row.origin == L"manual";
+        std::thread([probe_slot, probe_fields, probe_url, probe_replay,
+                     probe_agent, probe_proxy_url, probe_proxy_bypass,
+                     probe_trusted_manual] {
+            capture_prompt_service::run_probe_callback(
+                [&](const ui_parity::PromptFields&) {
+                    capture_prompt_service::ProbeFacts facts;
+                    long long probed = probe_size_authenticated(
+                        probe_url, probe_replay, probe_agent,
+                        probe_proxy_url, probe_proxy_bypass,
+                        probe_trusted_manual);
+                    if (probed > 0) {
+                        facts.completed = true;
+                        facts.size_bytes = probed;
+                        facts.size_display =
+                            ui_dialogs::format_size_display(probed);
+                    }
+                    return facts;
+                },
+                probe_fields, probe_slot);
+        }).detach();
+    }
+    ui_dialogs::FileInfoDialogInput dialog_input =
+        ui_dialogs::make_file_info_dialog_input(
+            drained->decision, category_choices, queue_choices);
+    dialog_input.show_queue_panel = model.show_queue_panel;
+    dialog_input.poll_probed_size = [probe_slot](std::int64_t& bytes) {
+        if (!probe_slot || !probe_slot->ready()) return false;
+        bytes = probe_slot->get().size_bytes;
+        return true;
+    };
+    dialog_input.folder_for_category =
+        [app, model](const std::string& cat) {
+            return prompt_folder_for_category(app, model, cat);
+        };
+    dialog_input.prompt_for_string =
+        [](HWND parent, std::wstring& out) {
+            return prompt_number(parent, L"", out, L"Category name:",
+                                 L"New category");
+        };
+    if (dialog_input.fields.size_known &&
+        dialog_input.fields.supplied_file_size > 0)
+        dialog_input.size_display = ui_dialogs::format_size_display(
+            dialog_input.fields.supplied_file_size);
+    if (offer) {
+        dialog_input.prompt_over_self =
+            [app, offer, row, &outcome](HWND owner) {
+                const bool yes =
+                    offer->decision.kind == refresh_offer::Kind::name_differs
+                    ? refresh_prompt_new_link(app, *offer, owner)
+                    : refresh_prompt_restart(app, *offer, owner);
+                if (yes) {
+                    outcome.answer = RefreshOfferPromptAnswer::accepted;
+                    return true;
+                }
+                outcome.answer = RefreshOfferPromptAnswer::declined;
+                reject_refresh_row(app, row);
+                return false;
+            };
+    }
+    ui_dialogs::FileInfoDialogResult dialog_result =
+        ui_dialogs::show_file_info_dialog(app->window, dialog_input);
+    outcome.dialog_shown = true;
+    if (dialog_result.overlay_handled) {
+        app->prompt_queue.abandon(drained->sequence);
+        app->prompting_file_info = false;
+        app->prompting_ids.erase(row.id);
+        return outcome;
+    }
+    if (probe_slot && probe_slot->ready()) {
+        auto facts = probe_slot->get();
+        if (facts.size_bytes > 0) {
+            // Keep the probed size on the decision even though the
+            // current Store API cannot persist it (see report).
+            drained->decision.fields.size_known = true;
+            drained->decision.fields.supplied_file_size =
+                facts.size_bytes;
+        }
+    }
+    ui_parity::CapturePromptChoice choice = dialog_result.choice;
+    bool applied_start = false;
+    if (choice == ui_parity::CapturePromptChoice::start ||
+        choice == ui_parity::CapturePromptChoice::later) {
+        auto preview = ui_dialogs::file_info_acceptance(
+            drained->decision, dialog_result);
+        std::wstring want_dir = wide(preview.dest_dir);
+        if (want_dir.empty()) want_dir = dest_dir;
+        std::wstring want_name =
+            safe_download_name(wide(preview.final_filename));
+        if (want_name.empty()) want_name = row.filename;
+        std::wstring candidate = want_dir + L"\\" + want_name;
+        std::vector<std::string> extra_taken = {
+            utf8(row.path), utf8(row.path + L".part"),
+            utf8(candidate + L".part")};
+        std::wstring output;
+        if (!resolve_manual_add_output(app->window, store, want_dir,
+                                       want_name, row.url, output,
+                                       row.id, extra_taken)) {
+            choice = ui_parity::CapturePromptChoice::cancel;
+        } else {
+            dialog_result.edited.dest_path = utf8(output);
+            dialog_result.edited.filename = utf8(output.substr(
+                output.find_last_of(L"\\/") + 1));
+        }
+    }
+    auto completed = app->prompt_queue.complete(
+        drained->sequence, choice, dialog_result.edited,
+        dialog_result.remember_checked);
+    app->prompting_file_info = false;
+    app->prompting_ids.erase(row.id);
+    if (completed) {
+        auto resolve_final_path =
+            [&](const ui_parity::CaptureAcceptance& acceptance) {
+                std::wstring fn = safe_download_name(
+                    wide(acceptance.final_filename));
+                if (fn.empty()) fn = row.filename;
+                std::wstring dir = wide(acceptance.dest_dir);
+                if (dir.empty()) dir = dest_dir;
+                std::wstring candidate = dir + L"\\" + fn;
+                if (candidate == row.path ||
+                    (GetFileAttributesW(candidate.c_str()) ==
+                         INVALID_FILE_ATTRIBUTES &&
+                     GetFileAttributesW(
+                         (candidate + L".part").c_str()) ==
+                         INVALID_FILE_ATTRIBUTES &&
+                     !store.path_in_use(candidate)))
+                    return std::pair<std::wstring, std::wstring>{fn, candidate};
+                std::wstring unique = unique_output(store, dir, fn);
+                if (!unique.empty())
+                    return std::pair<std::wstring, std::wstring>{
+                        unique.substr(unique.find_last_of(L'\\') + 1),
+                        unique};
+                return std::pair<std::wstring, std::wstring>{fn, candidate};
+            };
+        capture_prompt_service::PromptOutcomeCallbacks callbacks;
+        callbacks.on_start =
+            [&](long long id,
+                const ui_parity::CaptureAcceptance& acceptance) {
+                auto [fn, path] = resolve_final_path(acceptance);
+                bool ok = store.set_job_info(
+                    id, wide(acceptance.description),
+                    wide(acceptance.source_url_to_store),
+                    wide(acceptance.category), 0, L"queued", fn, path,
+                    wide(acceptance.queue), L"");
+                // Stored headers (incl. dedicated cookies) are kept:
+                // the dialog never edits them into a credential field.
+                if (ok) ok = store.request_start(id);
+                return ok;
+            };
+        callbacks.on_later =
+            [&](long long id,
+                const ui_parity::CaptureAcceptance& acceptance) {
+                auto [fn, path] = resolve_final_path(acceptance);
+                return store.set_job_info(
+                    id, wide(acceptance.description),
+                    wide(acceptance.source_url_to_store),
+                    wide(acceptance.category), 0, L"paused", fn, path,
+                    wide(acceptance.queue), L"");
+            };
+        callbacks.on_cancel = [&](long long id) {
+            return store.remove(id);
+        };
+        callbacks.on_remember_category_path =
+            [&](const std::string& category,
+                const std::string& folder) {
+                auto fresh = load_prompt_settings(store);
+                if (!capture_prompt_service::store_remembered_path(
+                        fresh, category, folder))
+                    return false;
+                return save_prompt_settings(store, fresh);
+            };
+        auto applied = capture_prompt_service::apply_prompt_outcome(
+            *completed, callbacks);
+        applied_start = choice ==
+                        ui_parity::CapturePromptChoice::start &&
+                    applied.callback_ok;
+    }
+    app->refresh();
+    if (applied_start) app->queue_running = true;
+    advance_queue(app);
+    return outcome;
+}
+
 void prompt_for_awaiting_rows(App* app) {
     if (!app || app->prompting_file_info || !app->window) return;
     Store store(app->native_path);
@@ -15011,259 +15556,10 @@ void prompt_for_awaiting_rows(App* app) {
         // A refresh capture waits for its Yes/No claim, never a File Info
         // dialog that would start it as a separate download.
         if (refresh_wait_reserves(app, row.id, row)) continue;
-        auto model = load_prompt_settings(store);
-        std::wstring dest_dir =
-            row.path.substr(0, row.path.find_last_of(L'\\'));
-        if (dest_dir.empty()) dest_dir = app->folder;
-        if (auto remembered = capture_prompt_service::remembered_folder_for(
-                model, utf8(row.category));
-            remembered && !remembered->empty()) {
-            std::wstring remembered_wide = wide(*remembered);
-            DWORD attributes = GetFileAttributesW(remembered_wide.c_str());
-            if (attributes != INVALID_FILE_ATTRIBUTES &&
-                (attributes & FILE_ATTRIBUTE_DIRECTORY))
-                dest_dir = remembered_wide;
-        }
-        ui_parity::CaptureForPrompt prompt;
-        prompt.url = utf8(row.url);
-        prompt.filename = utf8(row.filename);
-        prompt.source_url = utf8(!row.source_url.empty()
-            ? row.source_url : referer_from_headers(row.headers));
-        prompt.referer = utf8(referer_from_headers(row.headers));
-        prompt.description = utf8(row.description);
-        prompt.tab_title = utf8(row.description);
-        prompt.category = utf8(row.category);
-        prompt.queue = utf8(row.queue.empty() ? L"Default" : row.queue);
-        prompt.has_file_size = row.size > 0;
-        prompt.file_size = row.size;
-        prompt.has_dedicated_cookies =
-            folded(row.headers).find(L"cookie:") != std::wstring::npos;
-        ui_parity::CapturePromptDecision decision =
-            ui_parity::decide_capture_prompt(
-                prompt,
-                capture_prompt_service::to_ui_parity_settings(
-                    model, utf8(app->folder), true),
-                ui_parity::CaptureChannel::file_info,
-                utf8(dest_dir), utf8(category_folder(store, row)));
-        if (decision.action ==
-            ui_parity::CapturePromptAction::auto_reject) {
-            // Never loop on a row the prompt cannot handle: park it paused
-            // with the prompt cleared (still visible in the list).
-            store.set_job_info(row.id, row.description, row.source_url,
-                               row.category, row.created_at, L"paused",
-                               L"", L"", L"", L"");
-            continue;
-        }
-        if (!decision.prompt_required()) {
-            // show_file_info was turned off after the placeholder was
-            // committed: Python bypass auto-starts this one download.
-            if (store.set_job_info(row.id, row.description, row.source_url,
-                                   row.category, row.created_at, L"queued",
-                                   L"", L"", L"", L"") &&
-                store.request_start(row.id))
-                started_any = true;
-            continue;
-        }
-        std::vector<std::string> category_choices = {
-            "General", "Video", "Music", "Compressed", "Programs",
-            "Documents", "Images"};
-        if (std::find_if(category_choices.begin(), category_choices.end(),
-                         [&](const std::string& value) {
-                             return value == utf8(row.category);
-                         }) == category_choices.end())
-            category_choices.push_back(utf8(row.category));
-        std::vector<std::string> queue_choices;
-        for (const auto& info : store.queues())
-            queue_choices.push_back(utf8(info.name));
-        auto request_opt = capture_prompt_service::make_prompt_request(
-            row.id, decision, category_choices, queue_choices);
-        if (!request_opt) continue;
-        if (!app->prompt_queue.post(
-                *request_opt, static_cast<long long>(epoch_seconds())))
-            continue;
-        auto drained = app->prompt_queue.drain_one();
-        if (!drained) continue;
-        app->prompting_file_info = true;
-        app->prompting_ids.insert(row.id);
-        // The size is probed on a worker, never on the UI thread: the dialog
-        // polls the service's result slot while it runs (Python does the
-        // same with a thread + after(), app/main.py:464-499).
-        std::shared_ptr<capture_prompt_service::ProbeResultSlot> probe_slot;
-        if (drained->decision.fields.probe_size_on_prompt) {
-            probe_slot =
-                std::make_shared<capture_prompt_service::ProbeResultSlot>();
-            ui_parity::PromptFields probe_fields = drained->decision.fields;
-            std::wstring probe_url = row.url;
-            // Size probe identity (Python FileInfoDialog._probe_size): the
-            // job's captured Referer/Cookie plus the matching site login,
-            // replayed same-origin only by probe_size_authenticated. Values
-            // are copied so the detached worker never touches App or Row;
-            // run_probe_callback invokes its callback synchronously in this
-            // worker, so the by-reference captures below stay valid for the
-            // whole call.
-            ProbeReplay probe_replay =
-                probe_replay_headers(app, row.url, row.headers);
-            std::wstring probe_agent = app->user_agent;
-            std::wstring probe_proxy_url = app->proxy_url;
-            std::wstring probe_proxy_bypass = app->proxy_bypass;
-            bool probe_trusted_manual = row.origin == L"manual";
-            std::thread([probe_slot, probe_fields, probe_url, probe_replay,
-                         probe_agent, probe_proxy_url, probe_proxy_bypass,
-                         probe_trusted_manual] {
-                capture_prompt_service::run_probe_callback(
-                    [&](const ui_parity::PromptFields&) {
-                        capture_prompt_service::ProbeFacts facts;
-                        long long probed = probe_size_authenticated(
-                            probe_url, probe_replay, probe_agent,
-                            probe_proxy_url, probe_proxy_bypass,
-                            probe_trusted_manual);
-                        if (probed > 0) {
-                            facts.completed = true;
-                            facts.size_bytes = probed;
-                            facts.size_display =
-                                ui_dialogs::format_size_display(probed);
-                        }
-                        return facts;
-                    },
-                    probe_fields, probe_slot);
-            }).detach();
-        }
-        ui_dialogs::FileInfoDialogInput dialog_input =
-            ui_dialogs::make_file_info_dialog_input(
-                drained->decision, category_choices, queue_choices);
-        dialog_input.show_queue_panel = model.show_queue_panel;
-        dialog_input.poll_probed_size = [probe_slot](std::int64_t& bytes) {
-            if (!probe_slot || !probe_slot->ready()) return false;
-            bytes = probe_slot->get().size_bytes;
-            return true;
-        };
-        dialog_input.folder_for_category =
-            [app, model](const std::string& cat) {
-                return prompt_folder_for_category(app, model, cat);
-            };
-        dialog_input.prompt_for_string =
-            [](HWND parent, std::wstring& out) {
-                return prompt_number(parent, L"", out, L"Category name:",
-                                     L"New category");
-            };
-        if (dialog_input.fields.size_known &&
-            dialog_input.fields.supplied_file_size > 0)
-            dialog_input.size_display = ui_dialogs::format_size_display(
-                dialog_input.fields.supplied_file_size);
-        ui_dialogs::FileInfoDialogResult dialog_result =
-            ui_dialogs::show_file_info_dialog(app->window, dialog_input);
-        if (probe_slot && probe_slot->ready()) {
-            auto facts = probe_slot->get();
-            if (facts.size_bytes > 0) {
-                // Keep the probed size on the decision even though the
-                // current Store API cannot persist it (see report).
-                drained->decision.fields.size_known = true;
-                drained->decision.fields.supplied_file_size =
-                    facts.size_bytes;
-            }
-        }
-        ui_parity::CapturePromptChoice choice = dialog_result.choice;
-        bool applied_start = false;
-        if (choice == ui_parity::CapturePromptChoice::start ||
-            choice == ui_parity::CapturePromptChoice::later) {
-            auto preview = ui_dialogs::file_info_acceptance(
-                drained->decision, dialog_result);
-            std::wstring want_dir = wide(preview.dest_dir);
-            if (want_dir.empty()) want_dir = dest_dir;
-            std::wstring want_name =
-                safe_download_name(wide(preview.final_filename));
-            if (want_name.empty()) want_name = row.filename;
-            std::wstring candidate = want_dir + L"\\" + want_name;
-            std::vector<std::string> extra_taken = {
-                utf8(row.path), utf8(row.path + L".part"),
-                utf8(candidate + L".part")};
-            std::wstring output;
-            if (!resolve_manual_add_output(app->window, store, want_dir,
-                                           want_name, row.url, output,
-                                           row.id, extra_taken)) {
-                choice = ui_parity::CapturePromptChoice::cancel;
-            } else {
-                dialog_result.edited.dest_path = utf8(output);
-                dialog_result.edited.filename = utf8(output.substr(
-                    output.find_last_of(L"\\/") + 1));
-            }
-        }
-        auto completed = app->prompt_queue.complete(
-            drained->sequence, choice, dialog_result.edited,
-            dialog_result.remember_checked);
-        app->prompting_file_info = false;
-        app->prompting_ids.erase(row.id);
-        if (completed) {
-            auto resolve_final_path =
-                [&](const ui_parity::CaptureAcceptance& acceptance) {
-                    std::wstring fn = safe_download_name(
-                        wide(acceptance.final_filename));
-                    if (fn.empty()) fn = row.filename;
-                    std::wstring dir = wide(acceptance.dest_dir);
-                    if (dir.empty()) dir = dest_dir;
-                    std::wstring candidate = dir + L"\\" + fn;
-                    if (candidate == row.path ||
-                        (GetFileAttributesW(candidate.c_str()) ==
-                             INVALID_FILE_ATTRIBUTES &&
-                         GetFileAttributesW(
-                             (candidate + L".part").c_str()) ==
-                             INVALID_FILE_ATTRIBUTES &&
-                         !store.path_in_use(candidate)))
-                        return std::pair<std::wstring, std::wstring>{fn, candidate};
-                    std::wstring unique = unique_output(store, dir, fn);
-                    if (!unique.empty())
-                        return std::pair<std::wstring, std::wstring>{
-                            unique.substr(unique.find_last_of(L'\\') + 1),
-                            unique};
-                    return std::pair<std::wstring, std::wstring>{fn, candidate};
-                };
-            capture_prompt_service::PromptOutcomeCallbacks callbacks;
-            callbacks.on_start =
-                [&](long long id,
-                    const ui_parity::CaptureAcceptance& acceptance) {
-                    auto [fn, path] = resolve_final_path(acceptance);
-                    bool ok = store.set_job_info(
-                        id, wide(acceptance.description),
-                        wide(acceptance.source_url_to_store),
-                        wide(acceptance.category), 0, L"queued", fn, path,
-                        wide(acceptance.queue), L"");
-                    // Stored headers (incl. dedicated cookies) are kept:
-                    // the dialog never edits them into a credential field.
-                    if (ok) ok = store.request_start(id);
-                    return ok;
-                };
-            callbacks.on_later =
-                [&](long long id,
-                    const ui_parity::CaptureAcceptance& acceptance) {
-                    auto [fn, path] = resolve_final_path(acceptance);
-                    return store.set_job_info(
-                        id, wide(acceptance.description),
-                        wide(acceptance.source_url_to_store),
-                        wide(acceptance.category), 0, L"paused", fn, path,
-                        wide(acceptance.queue), L"");
-                };
-            callbacks.on_cancel = [&](long long id) {
-                return store.remove(id);
-            };
-            callbacks.on_remember_category_path =
-                [&](const std::string& category,
-                    const std::string& folder) {
-                    auto fresh = load_prompt_settings(store);
-                    if (!capture_prompt_service::store_remembered_path(
-                            fresh, category, folder))
-                        return false;
-                    return save_prompt_settings(store, fresh);
-                };
-            auto applied = capture_prompt_service::apply_prompt_outcome(
-                *completed, callbacks);
-            applied_start = choice ==
-                            ui_parity::CapturePromptChoice::start &&
-                        applied.callback_ok;
-        }
-        app->refresh();
-        if (applied_start) app->queue_running = true;
-        advance_queue(app);
-        return;  // one dialog per poll
+        AwaitingPromptOutcome outcome =
+            prompt_awaiting_file_info_row(app, store, row, nullptr);
+        if (outcome.dialog_shown) return;  // one dialog per poll
+        if (outcome.auto_started) started_any = true;
     }
     if (started_any) {
         app->refresh();
@@ -17992,6 +18288,9 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
         case WM_REFRESH_DONE:
             stop_refresh_wait(app, false);
             return 0;
+        case WM_REFRESH_RECEIPT_DONE:
+            present_progress_window(app, static_cast<long long>(wparam));
+            return 0;
         case WM_UPDATED:
             app->reap();
             finish_download_removals(app);
@@ -17999,7 +18298,7 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
             // Discover matching new rows before the File Info prompt or the
             // queue runs, so a refresh capture is claimed by its wait and
             // never opens as an unrelated download first.
-            scan_refresh_candidates(app);
+            if (!app->prompting_file_info) scan_refresh_candidates(app);
             prompt_for_awaiting_rows(app);
             advance_queue(app);
             // Present pending error prompts only now that refresh() and the

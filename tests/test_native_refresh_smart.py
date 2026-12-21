@@ -41,7 +41,10 @@ class _Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         server = self.server
         path = urlparse(self.path).path
-        if path == "/page.html":
+        if path == "/page.html" or path == "/slowpage.html":
+            if path == "/slowpage.html":
+                server.slow_page_hits += 1
+                time.sleep(1.2)
             body = b"<html><body>watch</body></html>"
             self.send_response(200)
             self.send_header("Content-Type", "text/html")
@@ -69,6 +72,8 @@ class _Handler(BaseHTTPRequestHandler):
             name = "movie.mp4"
             if path.startswith("/mirror"):
                 server.mirror_hits += 1
+                if server.mirror_delay:
+                    time.sleep(server.mirror_delay)
                 data = server.mirror_body
                 mime = server.mirror_mime
                 name = server.mirror_name
@@ -152,6 +157,11 @@ class User32:
             wintypes.HDC, ctypes.c_void_p, ctypes.c_void_p, wintypes.LPARAM)
         self.lib.GetMonitorInfoW.argtypes = (wintypes.HANDLE, ctypes.c_void_p)
         self.lib.GetMonitorInfoW.restype = wintypes.BOOL
+        self.lib.IsWindowVisible.argtypes = (wintypes.HWND,)
+        self.lib.IsWindowVisible.restype = wintypes.BOOL
+        self.lib.IsWindowEnabled.argtypes = (wintypes.HWND,)
+        self.lib.IsWindowEnabled.restype = wintypes.BOOL
+        self.lib.EnumWindows.argtypes = (ctypes.c_void_p, wintypes.LPARAM)
 
     def second_monitor_work_area(self):
         areas = []
@@ -171,12 +181,23 @@ class User32:
         return areas[0] if areas else wintypes.RECT(0, 0, 1024, 768)
 
     def find_main(self, pid):
-        handle = self.lib.FindWindowW("MyDMNativePreview", None)
-        if not handle:
-            return None
-        owner = wintypes.DWORD()
-        self.lib.GetWindowThreadProcessId(handle, ctypes.byref(owner))
-        return handle if owner.value == pid else None
+        found = []
+
+        @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+        def each(hwnd, _):
+            owner = wintypes.DWORD()
+            self.lib.GetWindowThreadProcessId(hwnd, ctypes.byref(owner))
+            if owner.value != pid:
+                return True
+            name = ctypes.create_unicode_buffer(128)
+            self.lib.GetClassNameW(hwnd, name, 128)
+            if name.value == "MyDMNativePreview":
+                found.append(hwnd)
+                return False
+            return True
+
+        self.lib.EnumWindows(each, 0)
+        return found[0] if found else None
 
     def text(self, hwnd):
         buffer = ctypes.create_unicode_buffer(1024)
@@ -231,6 +252,8 @@ class SmartRefreshTests(unittest.TestCase):
         self.server.mirror_mime = "video/mp4"
         self.server.mirror_name = "mirror.mp4"
         self.server.mirror_hits = 0
+        self.server.mirror_delay = 0.0
+        self.server.slow_page_hits = 0
         self.server.mirror_ranges = []
         self.server.mirror_cookies = []
         self.server.forbidden_hits = 0
@@ -306,6 +329,7 @@ class SmartRefreshTests(unittest.TestCase):
                 time.sleep(.05)
         self.assertTrue(window, "main window did not appear")
         self.window = window
+        self.pid = proc.pid
         listing = None
         deadline = time.monotonic() + 10
         while not listing and time.monotonic() < deadline:
@@ -336,25 +360,46 @@ class SmartRefreshTests(unittest.TestCase):
         self.user32.lib.PostMessageW(window, WM_COMMAND, ID_REFRESH_ADDRESS, 0)
         deadline = time.monotonic() + 10
         while time.monotonic() < deadline:
-            waiting = self.user32.lib.FindWindowW("MyDMNativeRefreshWaiting", None)
+            waiting = self.visible("MyDMNativeRefreshWaiting")
             if waiting:
                 return waiting
             time.sleep(.05)
         self.fail("waiting window did not appear")
 
     def insert_capture(self, url, filename, size, capture_id="cap-smart-1",
-                       page=None):
+                       page=None, status="queued", prompt_kind=""):
         page_url = page or self.page_url()
         with closing(sqlite3.connect(self.db)) as conn:
             capture = conn.execute(
                 "INSERT INTO native_jobs(url,filename,path,status,source_url,"
-                "origin,size,headers,capture_id) "
-                "VALUES(?,?,?,'queued',?,'captured',?,?,?)",
+                "origin,size,headers,capture_id,prompt_kind) "
+                "VALUES(?,?,?,?,?,'captured',?,?,?,?)",
                 (url, filename, str(self.downloads / ("capture-" + filename)),
-                 page_url, size, f"Referer: {page_url}\r\n",
-                 capture_id)).lastrowid
+                 status, page_url, size, f"Referer: {page_url}\r\n",
+                 capture_id, prompt_kind)).lastrowid
             conn.commit()
         return capture
+
+    def visible(self, class_name):
+        found = []
+
+        @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+        def each(hwnd, _):
+            owner = wintypes.DWORD()
+            self.user32.lib.GetWindowThreadProcessId(hwnd,
+                                                     ctypes.byref(owner))
+            if owner.value != self.pid:
+                return True
+            name = ctypes.create_unicode_buffer(128)
+            self.user32.lib.GetClassNameW(hwnd, name, 128)
+            if name.value == class_name and \
+                    self.user32.lib.IsWindowVisible(hwnd):
+                found.append(hwnd)
+                return False
+            return True
+
+        self.user32.lib.EnumWindows(each, 0)
+        return found[0] if found else None
 
     def wake(self, window):
         self.user32.lib.PostMessageW(window, WM_UPDATED, 0, 0)
@@ -421,8 +466,8 @@ class SmartRefreshTests(unittest.TestCase):
         self.assertEqual(self.setting("capture_final_url_1"), "")
         self.assertEqual(self.setting("capture_origin_headers_2"), "")
         self.assertNotIn("old=1", " ".join(self.server.mirror_cookies))
-        self.assertFalse(self.user32.lib.FindWindowW(
-            "MyDMNativeRefreshWaiting", None), "wait window stayed open")
+        self.assertFalse(self.visible("MyDMNativeRefreshWaiting"),
+                         "wait window stayed open")
         self.close_app(proc, window)
 
     def test_same_size_mirror_different_name_no_keeps_waiting(self):
@@ -439,8 +484,8 @@ class SmartRefreshTests(unittest.TestCase):
                       message="capture was not released")
         self.assertTrue(self.job(job_id)["url"].endswith("movie.mp4"),
                         "waiting job must stay untouched")
-        self.assertTrue(self.user32.lib.FindWindowW(
-            "MyDMNativeRefreshWaiting", None), "wait must continue")
+        self.assertTrue(self.visible("MyDMNativeRefreshWaiting"),
+                        "wait must continue")
         self.close_app(proc, window)
 
     def test_numbered_capture_claims_waiting_job(self):
@@ -524,9 +569,129 @@ class SmartRefreshTests(unittest.TestCase):
         proc, window = self.launch(answer="yes", select_id=job_id)
         self.user32.lib.PostMessageW(window, WM_COMMAND, 104, 0)  # Resume
         self.wait_for(
-            lambda: self.user32.lib.FindWindowW(
-                "MyDMNativeRefreshWaiting", None),
+            lambda: self.visible("MyDMNativeRefreshWaiting"),
             message="resume error did not open the waiting window")
+        self.close_app(proc, window)
+
+    def test_resume_refresh_keeps_progress_until_waiting_prompt(self):
+        job_id, _, _ = self.prepare_job(done=0)
+        slow_page = (f"http://127.0.0.1:{self.server.server_port}"
+                     "/slowpage.html")
+        with closing(sqlite3.connect(self.db)) as conn:
+            conn.execute(
+                "UPDATE native_jobs SET status='error',url=?,source_url=?,"
+                "error_code='NEEDS_REFRESH',error_message='HTTP 403' "
+                "WHERE id=?",
+                (f"http://127.0.0.1:{self.server.server_port}/forbidden.mp4",
+                 slow_page, job_id))
+            conn.commit()
+        proc, window = self.launch(answer="yes", select_id=job_id)
+        self.user32.lib.PostMessageW(window, WM_COMMAND, 104, 0)  # Resume
+        self.wait_for(
+            lambda: self.visible("MyDMNativeProgressDialog"),
+            message="progress window did not open on resume")
+        self.wait_for(
+            lambda: self.server.slow_page_hits >= 1,
+            message="slow refresh page was not requested")
+        time.sleep(0.4)
+        self.assertTrue(
+            self.visible("MyDMNativeProgressDialog"),
+            "progress window closed during the initial refresh attempt")
+        self.wait_for(
+            lambda: self.visible("MyDMNativeRefreshWaiting"),
+            message="refresh prompt did not appear after refresh failed")
+        self.wait_for(
+            lambda: not self.visible("MyDMNativeProgressDialog"),
+            message="progress window stayed open after refresh prompt appeared")
+        self.close_app(proc, window)
+
+    def test_exact_capture_shows_receipt_then_progress_on_dismiss(self):
+        job_id, _, _ = self.prepare_job(done=0)
+        self.server.mirror_name = "movie.mp4"
+        self.server.mirror_delay = 1.0
+        proc, window = self.launch(answer="yes", select_id=job_id)
+        self.start_wait(window)
+        self.insert_capture(
+            f"http://127.0.0.1:{self.server.server_port}/mirror/movie.mp4",
+            "movie.mp4", len(BODY), capture_id="cap-receipt")
+        self.wake(window)
+        self.wait_for(
+            lambda: "mirror" in self.job(job_id)["url"],
+            message="window did not close with a new link")
+        receipt = self.wait_for(
+            lambda: self.visible("MyDMNativeRefreshReceived"),
+            message="new link received receipt did not appear")
+        self.assertFalse(self.visible("MyDMNativeRefreshWaiting"),
+                         "waiting window stayed open")
+        self.assertFalse(self.visible("MyDMNativeProgressDialog"),
+                         "progress window opened before receipt dismissal")
+        hits = self.server.mirror_hits
+        self.wait_for(
+            lambda: self.server.mirror_hits > hits, timeout=15,
+            message="download did not continue while receipt was open")
+        self.assertTrue(self.visible("MyDMNativeRefreshReceived"),
+                        "receipt closed before user dismissed it")
+        self.user32.lib.PostMessageW(receipt, WM_COMMAND, 912, 0)
+        self.wait_for(
+            lambda: not self.visible("MyDMNativeRefreshReceived"),
+            message="new link received receipt did not close")
+        self.wait_for(
+            lambda: self.visible("MyDMNativeProgressDialog"),
+            message="progress window did not open after receipt dismissal")
+        self.wait_for(lambda: self.job(job_id)["status"] == "completed",
+                      message="download did not complete")
+        self.close_app(proc, window)
+
+    def test_details_different_awaiting_capture_yes_starts_download(self):
+        job_id, _, _ = self.prepare_job(done=0)
+        self.server.mirror_delay = 0.5
+        proc, window = self.launch(answer="yes", select_id=job_id)
+        self.start_wait(window)
+        capture = self.insert_capture(
+            f"http://127.0.0.1:{self.server.server_port}/mirror/movie.mp4",
+            "mirror.mp4", len(BODY), capture_id="cap-fi-yes",
+            status="awaiting", prompt_kind="file_info")
+        self.wake(window)
+        self.wait_for(
+            lambda: "mirror" in self.job(job_id)["url"],
+            message="details-different awaiting capture was not adopted")
+        self.wait_for(
+            lambda: self.job(capture) is None,
+            message="File Info capture row was not retired")
+        self.wait_for(
+            lambda: self.visible("MyDMNativeProgressDialog"),
+            message="progress window did not come into view after Yes")
+        self.assertFalse(self.visible("MyDMNativeFileInfoDialog"),
+                         "File Info stayed open after Yes")
+        self.close_app(proc, window)
+
+    def test_details_different_awaiting_capture_no_keeps_file_info(self):
+        job_id, _, _ = self.prepare_job(done=0)
+        proc, window = self.launch(answer="no", select_id=job_id)
+        self.start_wait(window)
+        capture = self.insert_capture(
+            f"http://127.0.0.1:{self.server.server_port}/mirror/movie.mp4",
+            "mirror.mp4", len(BODY), capture_id="cap-fi-no",
+            status="awaiting", prompt_kind="file_info")
+        self.wake(window)
+        file_info = self.wait_for(
+            lambda: self.visible("MyDMNativeFileInfoDialog"),
+            message="File Info did not appear beneath the new-link prompt")
+        self.assertTrue(
+            self.user32.lib.IsWindowEnabled(file_info),
+            "File Info stayed disabled after No")
+        self.assertTrue(
+            self.visible("MyDMNativeRefreshWaiting"),
+            "waiting window closed after No")
+        self.assertTrue(self.job(job_id)["url"].endswith("movie.mp4"),
+                        "waiting job must stay untouched")
+        self.user32.lib.PostMessageW(file_info, WM_COMMAND, 4209, 0)
+        self.wait_for(
+            lambda: self.job(capture)["status"] != "awaiting",
+            message="declined capture was not handled as a new job")
+        self.assertTrue(
+            self.visible("MyDMNativeRefreshWaiting"),
+            "wait must continue while the new job runs")
         self.close_app(proc, window)
 
     def test_different_size_restart_yes_replaces_job(self):
@@ -568,8 +733,8 @@ class SmartRefreshTests(unittest.TestCase):
                       message="capture was not released")
         self.assertTrue(self.job(job_id)["url"].endswith("movie.mp4"),
                         "waiting job must stay untouched")
-        self.assertTrue(self.user32.lib.FindWindowW(
-            "MyDMNativeRefreshWaiting", None), "wait must continue")
+        self.assertTrue(self.visible("MyDMNativeRefreshWaiting"),
+                        "wait must continue")
         # A later update must not adopt the same capture into the waiting job.
         self.wake(window)
         time.sleep(1.0)
@@ -589,8 +754,8 @@ class SmartRefreshTests(unittest.TestCase):
         self.wake(window)
         self.wait_for(lambda: self.job(job_id)["url"].endswith("movie.mp4"),
                       message="job URL must stay untouched")
-        self.assertTrue(self.user32.lib.FindWindowW(
-            "MyDMNativeRefreshWaiting", None), "wait must continue")
+        self.assertTrue(self.visible("MyDMNativeRefreshWaiting"),
+                        "wait must continue")
         # The rejected capture is released to the normal flow exactly once.
         self.wait_for(lambda: self.job(capture) is not None,
                       message="capture row disappeared")
@@ -606,8 +771,8 @@ class SmartRefreshTests(unittest.TestCase):
         self.wake(window)
         self.wait_for(lambda: self.job(job_id)["url"].endswith("movie.mp4"),
                       message="job must stay untouched")
-        self.assertTrue(self.user32.lib.FindWindowW(
-            "MyDMNativeRefreshWaiting", None), "wait must continue")
+        self.assertTrue(self.visible("MyDMNativeRefreshWaiting"),
+                        "wait must continue")
         self.close_app(proc, window)
 
     def test_refused_capture_is_an_ordinary_error(self):
@@ -622,8 +787,8 @@ class SmartRefreshTests(unittest.TestCase):
                       message="capture was not probed")
         self.wait_for(lambda: self.job(job_id)["url"].endswith("movie.mp4"),
                       message="job must stay untouched")
-        self.assertTrue(self.user32.lib.FindWindowW(
-            "MyDMNativeRefreshWaiting", None), "wait must continue")
+        self.assertTrue(self.visible("MyDMNativeRefreshWaiting"),
+                        "wait must continue")
         self.close_app(proc, window)
 
     def test_second_wait_is_refused(self):
@@ -632,7 +797,7 @@ class SmartRefreshTests(unittest.TestCase):
         first = self.start_wait(window)
         self.user32.lib.PostMessageW(window, WM_COMMAND, ID_REFRESH_ADDRESS, 0)
         time.sleep(.5)
-        second = self.user32.lib.FindWindowW("MyDMNativeRefreshWaiting", None)
+        second = self.visible("MyDMNativeRefreshWaiting")
         self.assertEqual(first, second, "a second wait window was created")
         status = self.user32.find_child(window, 108)
         self.assertIn("Already waiting for a new link",
@@ -691,8 +856,7 @@ class SmartRefreshTests(unittest.TestCase):
         waiting = self.start_wait(window)
         self.user32.lib.PostMessageW(waiting, WM_COMMAND, 902, 0)
         self.wait_for(
-            lambda: not self.user32.lib.FindWindowW(
-                "MyDMNativeRefreshWaiting", None),
+            lambda: not self.visible("MyDMNativeRefreshWaiting"),
             message="Stop waiting did not release the token")
         # The token is really gone: a new wait can start.
         self.start_wait(window)
@@ -701,8 +865,7 @@ class SmartRefreshTests(unittest.TestCase):
             conn.commit()
         self.wake(window)
         self.wait_for(
-            lambda: not self.user32.lib.FindWindowW(
-                "MyDMNativeRefreshWaiting", None),
+            lambda: not self.visible("MyDMNativeRefreshWaiting"),
             message="deleting the job did not end the wait")
         self.close_app(proc, window)
 

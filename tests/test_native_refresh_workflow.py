@@ -460,6 +460,29 @@ class RefreshWorkflowSourceTests(unittest.TestCase):
                                "LRESULT CALLBACK")
         self.assertIn("refresh_wait_reserves(app, row.id, row)", prompt)
 
+    def test_progress_window_survives_the_initial_refresh_attempt(self):
+        progress = slice_between(
+            self.text, "void refresh_progress(Store& native",
+            "bool start(long long id);")
+        self.assertIn(
+            "existing != progress_windows.end() && !is_running(row.id)",
+            progress)
+        self.assertIn("deferred_progress.count(row.id)", progress)
+
+    def test_matching_capture_uses_receipt_and_file_info_overlay(self):
+        self.assertIn("MyDMNativeRefreshReceived", self.text)
+        self.assertIn("show_refresh_received_window", self.text)
+        self.assertIn("WM_REFRESH_RECEIPT_DONE", self.text)
+        self.assertIn("present_progress_window", self.text)
+        dialogs = (NATIVE / "ui_dialogs.h").read_text(encoding="utf-8")
+        self.assertIn("prompt_over_self", dialogs)
+        overlay = slice_between(dialogs, "if (msg == kInfoOverlayMessage",
+                                "if (msg == WM_TIMER")
+        self.assertLess(overlay.index("EnableWindow(hwnd, FALSE)"),
+                        overlay.index("state->input.prompt_over_self(hwnd)"))
+        self.assertIn("overlay_handled = true", overlay)
+        self.assertIn("EnableWindow(hwnd, TRUE)", overlay)
+
     def test_one_wait_token_and_topmost_window(self):
         self.assertIn("refresh_wait_busy(app, hwnd)", self.request)
         self.assertNotIn("close any previous wait silently", self.request)

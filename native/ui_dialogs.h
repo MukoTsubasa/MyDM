@@ -180,6 +180,11 @@ struct FileInfoDialogInput {
     bool show_queue_panel = false;
     FolderForCategory folder_for_category;
     AskForString prompt_for_string;
+    // Optional one-shot prompt shown above this dialog right after it appears.
+    // Returning true means the caller handled the row externally: the dialog
+    // closes without applying a normal File Info choice. Returning false
+    // re-enables the dialog so the user can finish it normally.
+    std::function<bool(HWND)> prompt_over_self;
 };
 
 struct FileInfoDialogResult {
@@ -187,6 +192,7 @@ struct FileInfoDialogResult {
         ui_parity::CapturePromptChoice::cancel;
     ui_parity::PromptFields edited;  // sanitized on collect
     bool remember_checked = false;
+    bool overlay_handled = false;
 };
 
 // Build dialog input from a decide_capture_prompt decision. Queue
@@ -573,10 +579,12 @@ constexpr int kInfoAddCategory = 4212;
 constexpr int kInfoPathHint = 4213;
 constexpr int kInfoSize = 4214;
 constexpr UINT_PTR kInfoProbeTimer = 2;
+constexpr UINT kInfoOverlayMessage = WM_APP + 51;
 
 struct FileInfoState {
     FileInfoDialogInput input;
     FileInfoDialogResult result;
+    bool overlay_pending = false;
     HWND category = nullptr;
     HWND queue = nullptr;
     HWND save_as = nullptr;
@@ -714,6 +722,26 @@ inline LRESULT CALLBACK file_info_proc(HWND hwnd, UINT msg, WPARAM wparam,
                     28, hwnd, kInfoCancelBtn, font);
         update_file_info_path(state);
         if (state->save_as) SetFocus(state->save_as);
+        if (state->input.prompt_over_self) {
+            state->overlay_pending = true;
+            PostMessageW(hwnd, kInfoOverlayMessage, 0, 0);
+        }
+        return 0;
+    }
+    if (msg == kInfoOverlayMessage && state->overlay_pending) {
+        state->overlay_pending = false;
+        EnableWindow(hwnd, FALSE);
+        const bool close =
+            state->input.prompt_over_self &&
+            state->input.prompt_over_self(hwnd);
+        if (close) {
+            state->result.choice = ui_parity::CapturePromptChoice::cancel;
+            state->result.overlay_handled = true;
+            DestroyWindow(hwnd);
+        } else {
+            EnableWindow(hwnd, TRUE);
+            if (state->save_as) SetFocus(state->save_as);
+        }
         return 0;
     }
     if (msg == WM_TIMER && wparam == kInfoProbeTimer) {

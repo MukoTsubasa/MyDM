@@ -108,7 +108,7 @@ class AddLinkSourceTests(unittest.TestCase):
                            text.index("void open_add_link")]
         cls.submit = text[text.index("void submit_link("):
                           text.index("LRESULT CALLBACK add_link_proc")]
-        cls.file_info = text[text.index("void prompt_for_awaiting_rows"):
+        cls.file_info = text[text.index("AwaitingPromptOutcome prompt_awaiting_file_info_row"):
                              text.index("bool read_system_proxy")]
 
     def test_probe_worker_is_detached_never_joined(self):
