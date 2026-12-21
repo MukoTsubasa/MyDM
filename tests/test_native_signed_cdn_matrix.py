@@ -10,6 +10,7 @@ import pathlib
 import sqlite3
 import subprocess
 import tempfile
+import time
 import unittest
 from contextlib import closing
 
@@ -100,6 +101,22 @@ class MatrixBase(unittest.TestCase):
 
     def watch_headers(self):
         return f"Referer: {fixture.watch_url(self.server)}\r\n"
+
+    def enable_trace(self):
+        folder = self.root / "trace"
+        folder.mkdir()
+        self.env["MYDM_DOWNLOAD_TRACE"] = "1"
+        self.env["MYDM_DOWNLOAD_TRACE_DIR"] = str(folder)
+        return folder
+
+    def max_step_down(self, folder):
+        best = 0
+        for path in folder.glob("download-trace*.log"):
+            for line in path.read_text(errors="replace").splitlines():
+                for part in line.split():
+                    if part.startswith("step_down="):
+                        best = max(best, int(part.split("=", 1)[1]))
+        return best
 
 
 @unittest.skipUnless(os.name == "nt" and EXE.is_file(),
@@ -203,6 +220,68 @@ class SignedCdnMatrixTests(MatrixBase):
         result = self.resume(job)
         self.assert_completed(job, result)
         self.assertEqual(self.counters().get("drops", 0), 1)
+
+    def test_m13_connection_cap_403_is_busy_not_expiry(self):
+        # A per-connection CDN limit answered with 403 (no Retry-After) while
+        # admitted workers keep downloading: the job finishes intact, never
+        # reports expiry, and the host ceiling steps down.
+        self.start(fixture.Mode(connection_cap=2, cap_refusal_403=True,
+                                throttle_bps=2 * 1024 * 1024))
+        trace = self.enable_trace()
+        job = self.insert_job(fixture.durable_url(self.server), "cap403.mp4",
+                              headers=self.watch_headers(), threads=8)
+        result = self.resume(job)
+        self.assert_completed(job, result)
+        counts = self.counters()
+        self.assertGreater(counts.get("cdn_403_cap", 0), 0, counts)
+        row = self.job(job)
+        self.assertNotEqual(row["error_code"], "NEEDS_REFRESH", dict(row))
+        trace_text = "\n".join(p.read_text(errors="replace")
+                               for p in trace.glob("download-trace*.log"))
+        self.assertGreaterEqual(self.max_step_down(trace), 1, trace_text)
+
+    def test_m14_stalled_403_is_expired_and_refreshes(self):
+        # Every segment request is refused for a window: no worker receives
+        # data, the whole-download clock stalls, and the refusal becomes
+        # expiry (the job already has saved bytes) -> the source page is
+        # reopened and the job finishes intact.
+        self.start(fixture.Mode(refuse_segments_for=20.0, no_etag=True))
+        watch = fixture.watch_url(self.server)
+        job = self.insert_job(fixture.durable_url(self.server), "stalled403.mp4",
+                              headers=f"Referer: {watch}\r\n", size=SIX_MB,
+                              validator=fixture.LM, threads=4, done=1024 * 1024)
+        target = self.root / "downloads" / "stalled403.mp4"
+        with open(target.with_name(target.name + ".part"), "wb") as partial:
+            partial.write(self.server.body[:1024 * 1024])
+            partial.truncate(SIX_MB)
+        with closing(sqlite3.connect(self.db)) as conn:
+            step = SIX_MB // 4
+            conn.executemany(
+                "INSERT INTO native_segments(job_id,idx,start,end,current) "
+                "VALUES(?,?,?,?,?)",
+                [(job, 0, 0, step - 1, 1024 * 1024),
+                 (job, 1, step, 2 * step - 1, step),
+                 (job, 2, 2 * step, 3 * step - 1, 2 * step),
+                 (job, 3, 3 * step, SIX_MB - 1, 3 * step)])
+            conn.commit()
+        result = self.resume(job)
+        self.assert_completed(job, result)
+        counts = self.counters()
+        self.assertGreater(counts.get("cdn_403_segments", 0), 0, counts)
+        self.assertGreater(counts.get("page_hits", 0), 0, counts)
+
+    def test_m15_403_with_retry_after_waits_and_completes(self):
+        # An explicit Retry-After always means busy, never expiry, and the
+        # wait is honoured.
+        self.start(fixture.Mode(retry_after_once=2))
+        started = time.monotonic()
+        job = self.insert_job(fixture.durable_url(self.server), "retryafter.mp4",
+                              headers=self.watch_headers(), threads=4)
+        result = self.resume(job)
+        elapsed = time.monotonic() - started
+        self.assert_completed(job, result)
+        self.assertGreater(self.counters().get("cdn_403_retry_after", 0), 0)
+        self.assertGreaterEqual(elapsed, 2.0)
 
     def test_m10_token_expiry_recovers_via_durable_link(self):
         self.start(fixture.Mode(token_ttl=2, throttle_bps=128 * 1024))

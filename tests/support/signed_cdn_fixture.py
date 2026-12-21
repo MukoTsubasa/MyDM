@@ -36,12 +36,18 @@ class Mode:
     require_ua_origin: bool = False    # M4: CDN checks UA + Origin
     multi_hop: bool = False            # M5: durable -> A -> B -> signed
     no_validators: bool = False        # M6: no ETag/Last-Modified
+    no_etag: bool = False             # send Last-Modified only
     ignore_range: bool = False         # M7: always 200, no Accept-Ranges
     connection_cap: int = 0            # M8: 0 = unlimited
     drop_after: int = 0                # M9: close once after N body bytes
     token_ttl: int = 3600              # M10: signed-token lifetime
     throttle_bps: int = 0             # M10: body bytes/second
     static_page: bool = True          # M11: link present in static HTML
+    cap_refusal_403: bool = False      # M13: over the cap answer 403, no Retry-After
+    refuse_segments_for: float = 0.0   # M14: 403 every non-zero-range request
+                                      #      for this many seconds
+    retry_after_once: int = 0          # M15: first non-zero-range request gets
+                                      #      403 + Retry-After seconds
 
 
 def acctoken(expires, nonce=0):
@@ -78,7 +84,10 @@ class _Handler(BaseHTTPRequestHandler):
     def _validators(self):
         if self.server.mode.no_validators:
             return {}
-        return {"ETag": ETAG, "Last-Modified": LM}
+        out = {"ETag": ETAG, "Last-Modified": LM}
+        if self.server.mode.no_etag:
+            out.pop("ETag")
+        return out
 
     def _serve_body(self, data, start, end):
         server = self.server
@@ -185,9 +194,43 @@ class _Handler(BaseHTTPRequestHandler):
                     server.peak = max(server.peak, server.active)
             try:
                 if over:
-                    self._count("cdn_429")
-                    self._send(429, b"", {"Retry-After": "1"})
+                    if mode.cap_refusal_403:
+                        # M13: a per-connection CDN limit answered with a
+                        # plain 403, no Retry-After.
+                        self._count("cdn_403_cap")
+                        self._send(403)
+                    else:
+                        self._count("cdn_429")
+                        self._send(429, b"", {"Retry-After": "1"})
                     return
+                if mode.refuse_segments_for:
+                    match0 = re.match(r"bytes=(\d+)-",
+                                      self.headers.get("Range") or "")
+                    if match0 and int(match0.group(1)) > 0:
+                        # M14: every segment request is refused for a window,
+                        # so no worker can feed the stall clock.
+                        with server.lock:
+                            if server.segment_refuse_until == 0:
+                                server.segment_refuse_until = (
+                                    time.time() + mode.refuse_segments_for)
+                            refuse = time.time() < server.segment_refuse_until
+                        if refuse:
+                            self._count("cdn_403_segments")
+                            self._send(403)
+                            return
+                if mode.retry_after_once:
+                    match0 = re.match(r"bytes=(\d+)-",
+                                      self.headers.get("Range") or "")
+                    if match0 and int(match0.group(1)) > 0:
+                        with server.lock:
+                            retry = not server.retry_after_done
+                            server.retry_after_done = True
+                        if retry:
+                            # M15: busy answer with an explicit wait.
+                            self._count("cdn_403_retry_after")
+                            self._send(403, b"", {
+                                "Retry-After": str(mode.retry_after_once)})
+                            return
                 if self.headers.get("Cookie"):
                     self._count("cdn_cookie_seen")
                 if mode.require_ua_origin:
@@ -286,6 +329,9 @@ def make_server(body=None, mode=None):
     server.token_serial = 0
     server.drop_done = False
     server.expiry_closed = False
+    server.refuse_403_done = False
+    server.retry_after_done = False
+    server.segment_refuse_until = 0.0
     server.active = 0
     server.peak = 0
     threading.Thread(target=server.serve_forever, daemon=True).start()

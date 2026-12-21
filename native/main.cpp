@@ -3880,6 +3880,9 @@ struct App {
             return text;
         }
         if (phase.kind == 3) return L"Refreshing link\u2026";
+        if (phase.kind == 4)
+            return L"Waiting (server busy) - retrying in " +
+                   std::to_wstring(phase.attempt) + L" s";
         return L"";
     }
     ui_dialogs2::DropTargetWindow drop_window;
@@ -6707,6 +6710,11 @@ struct DynamicPlan {
     // override, and the effective value after it).
     int host_configured = 0;
     int host_ceiling = 0;
+    // A1: whole-download stall clock shared by every worker, and the number
+    // of workers currently reading a response body (a refused connection is
+    // not reading).
+    download_tuning::DownloadClock clock;
+    std::atomic<int> readers{0};
 };
 
 SegmentResult transfer_segment(App* app, Row row, Segment part,
@@ -6900,6 +6908,9 @@ SegmentResult transfer_segment(App* app, Row row, Segment part,
         unsigned long long own_written = 0;
         retry_after.clear();
         attempt_reset_aborted = false;
+        // Set when this attempt starts reading a body; feeds the shared
+        // readers count (another worker reading means a refusal is pressure).
+        bool reading_this_attempt = false;
         AttemptOutcome outcome = [&]() -> AttemptOutcome {
             download_redirect::SegmentTransferRequest req{};
             req.url = row.url;
@@ -7038,6 +7049,15 @@ SegmentResult transfer_segment(App* app, Row row, Segment part,
                         // Received includes buffered bytes: UI/speed,
                         // split-rate and reconnect decisions use it.
                         received_counter += static_cast<long long>(size);
+                        // A1: keep the whole-download stall clock on the
+                        // received-bytes path (a cheap relaxed store).
+                        if (plan) {
+                            if (!reading_this_attempt) {
+                                reading_this_attempt = true;
+                                plan->readers.fetch_add(1);
+                            }
+                            plan->clock.on_data(GetTickCount64());
+                        }
                         if (trace) {
                             trace->worker_bytes[slot].fetch_add(
                                 static_cast<long long>(size));
@@ -7149,6 +7169,8 @@ SegmentResult transfer_segment(App* app, Row row, Segment part,
             if (trace)
                 trace->record_status(out.fetch.http_status, out.fetch.win32_error);
             retry_after = out.retry_after;
+            download_tuning::RefusalAction refusal_action =
+                download_tuning::RefusalAction::none;
             if (out.outcome != download_redirect::CallerOutcome::done &&
                 out.outcome != download_redirect::CallerOutcome::paused) {
                 // Peer progress since this attempt began proves the server is
@@ -7159,19 +7181,63 @@ SegmentResult transfer_segment(App* app, Row row, Segment part,
                                                peer_epoch->load(), own_written);
                 FailureInfo info = classify_transfer_failure(out, peer_progress);
                 if (!info.empty()) {
+                    const int status = out.fetch.http_status;
+                    // A1/A2: decide expiry vs busy from context, not status
+                    // alone. A browser-captured job counts as "ever had data":
+                    // its link may expire while it waits in the queue.
+                    download_tuning::RefusalInput refusal;
+                    refusal.status = status;
+                    refusal.has_retry_after = !out.retry_after.empty();
+                    refusal.stalled = plan &&
+                        plan->clock.stalled(GetTickCount64());
+                    refusal.another_worker_reading = plan &&
+                        plan->readers.load(std::memory_order_relaxed) >
+                            (reading_this_attempt ? 1 : 0);
+                    refusal.ever_received_data_or_captured =
+                        row.origin == L"captured" || row.done > 0 ||
+                        (plan && plan->clock.has_data());
+                    refusal.login_challenge =
+                        download_tuning::login_challenge_scheme(
+                            out.fetch.auth_challenge);
+                    refusal_action =
+                        download_tuning::classify_refusal(refusal);
                     int active_connections = 0;
                     {
                         std::lock_guard<std::mutex> lock(plan->mutex);
                         for (const DynamicSlot& state : plan->slots)
                             if (state.owner >= 0) ++active_connections;
                     }
+                    // A4: a wait_busy refusal is connection pressure; an
+                    // expired one is not. Transport errors keep their
+                    // existing counting.
+                    const bool busy_class =
+                        refusal_action == download_tuning::RefusalAction::wait_busy ||
+                        info.code == L"SERVER_BUSY";
                     const bool expiry_class =
-                        info.code == L"NEEDS_REFRESH" ||
-                        info.code == L"AUTH_REQUIRED";
+                        refusal_action == download_tuning::RefusalAction::expired ||
+                        (!busy_class && (info.code == L"NEEDS_REFRESH" ||
+                                         info.code == L"AUTH_REQUIRED"));
                     app->note_host_pressure(
-                        row.url, out.fetch.http_status, out.fetch.win32_error,
-                        info.code == L"SERVER_BUSY", expiry_class,
-                        active_connections, plan->host_configured);
+                        row.url, status, out.fetch.win32_error,
+                        busy_class, expiry_class, active_connections,
+                        plan->host_configured);
+                    if (refusal_action ==
+                            download_tuning::RefusalAction::wait_busy &&
+                        http_parity::classify_http(status, false) ==
+                            http_parity::HttpDisposition::needs_refresh) {
+                        // 403/410-family answered while the job is moving:
+                        // report it as busy so this part retries.
+                        info.code = L"SERVER_BUSY";
+                        info.reason = L"HTTP " + std::to_wstring(status) +
+                                      L" (server busy)";
+                    } else if (refusal_action ==
+                               download_tuning::RefusalAction::invalid_response) {
+                        // No byte ever arrived and this is not a captured
+                        // job: refreshing the page cannot help.
+                        info.code = L"HTTP_FATAL";
+                        info.reason = L"HTTP " + std::to_wstring(status) +
+                                      L" (refused before any data)";
+                    }
                     attempt_failure = std::move(info);
                 }
             }
@@ -7188,6 +7254,18 @@ SegmentResult transfer_segment(App* app, Row row, Segment part,
                     return AttemptOutcome::retry;
                 case download_redirect::CallerOutcome::error:
                 default:
+                    if (refusal_action ==
+                        download_tuning::RefusalAction::wait_busy) {
+                        // A busy refusal keeps this part alive. While the
+                        // whole job is stalled the 5-minute no-data budget is
+                        // the bound; while peers are moving it is not
+                        // consumed at all.
+                        const unsigned long long quiet = plan
+                            ? plan->clock.quiet_for_ms(GetTickCount64()) : 0;
+                        if (download_tuning::busy_budget_exhausted(quiet))
+                            return AttemptOutcome::fatal;
+                        return AttemptOutcome::retry;
+                    }
                     // Python's _download_segment retries a 403/410 refusal
                     // classified "busy" (backoff, MAX_ATTEMPTS). The fetch
                     // layer cannot see peer progress, so it reports error;
@@ -7199,6 +7277,10 @@ SegmentResult transfer_segment(App* app, Row row, Segment part,
                     return AttemptOutcome::fatal;
             }
         }();
+        if (reading_this_attempt) {
+            reading_this_attempt = false;
+            if (plan) plan->readers.fetch_sub(1);
+        }
 
         if (plan) {
             std::lock_guard<std::mutex> lock(plan->mutex);
@@ -7244,9 +7326,14 @@ SegmentResult transfer_segment(App* app, Row row, Segment part,
         bool any_progress = part.current > attempt_start ||
                             received_counter.load() > received_before;
         if (part.current > attempt_start) busy_attempts = 0;
-        if (part.current > attempt_start || any_progress)
+        // While the job as a whole is receiving data elsewhere, a refused or
+        // failed part must not consume its retry budget.
+        const bool job_progressing =
+            plan && !plan->clock.stalled(GetTickCount64());
+        if (part.current > attempt_start || any_progress) {
             attempts_without_progress = 0;
-        else if (++attempts_without_progress >= 12) {
+        } else if (!job_progressing &&
+                   ++attempts_without_progress >= 12) {
             if (failure) *failure = attempt_failure;
             return SegmentResult::error;
         }
@@ -7255,16 +7342,33 @@ SegmentResult transfer_segment(App* app, Row row, Segment part,
         std::chrono::sys_seconds now =
             std::chrono::time_point_cast<std::chrono::seconds>(
                 std::chrono::system_clock::now());
-        double delay = http_parity::retry_delay(
-            std::min(attempts_without_progress, 6), unit,
-            std::wstring_view(retry_after), now);
-        // Not-yet-progressing workers must desynchronise from peers that hold
-        // the CDN's connection slots; retry_delay's jittered cap covers this,
-        // with a small floor while the job is otherwise making progress.
-        if (any_progress) delay = std::max(delay, 1.0);
-        ULONGLONG slept_until = GetTickCount64() + ULONGLONG(delay * 1000.0);
-        while (!stop && !abort && GetTickCount64() < slept_until)
+        int retry_after_seconds = 0;
+        if (!retry_after.empty())
+            retry_after_seconds = int(http_parity::retry_delay(
+                0, 0.0, std::wstring_view(retry_after), now,
+                download_tuning::kRefusalRetryAfterCapSeconds));
+        // A3: 1, 2, 4, 8 then 10 s plus <=25% jitter, honouring Retry-After.
+        const int delay_ms = download_tuning::refusal_backoff_ms(
+            attempts_without_progress, unit, retry_after_seconds);
+        ULONGLONG slept_until = GetTickCount64() + ULONGLONG(delay_ms);
+        bool wait_shown = false;
+        int shown = download_tuning::wait_seconds_remaining(
+            slept_until, GetTickCount64());
+        if (shown > 0) {
+            app->set_connect_phase(row.id, 4, shown, 0, part.current);
+            wait_shown = true;
+        }
+        while (!stop && !abort && GetTickCount64() < slept_until) {
             Sleep(50);
+            const int left = download_tuning::wait_seconds_remaining(
+                slept_until, GetTickCount64());
+            if (left != shown) {
+                shown = left;
+                if (shown > 0)
+                    app->set_connect_phase(row.id, 4, shown, 0, part.current);
+            }
+        }
+        if (wait_shown) app->set_connect_phase(row.id, 0);
     }
     if (stop) return SegmentResult::paused;
     if (failure) *failure = attempt_failure;
@@ -7635,6 +7739,9 @@ bool try_segmented(App* app, Row row, Store& db, std::atomic<bool>& stop) {
         host_ceiling = std::min(host_ceiling, learned.safe_connections);
     plan.host_configured = host_configured;
     plan.host_ceiling = host_ceiling;
+    // A1: one run start for this whole segmented attempt; every worker's
+    // received bytes feed the same clock.
+    plan.clock.start_run(GetTickCount64());
     const int allowed = int(std::min<long long>(
         host_ceiling,
         std::max<long long>(1, row.size / (256 * 1024))));

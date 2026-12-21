@@ -442,3 +442,33 @@ Connect/resume brief (partial):
 - Verified: new identity tests 6/6, signed-CDN refresh/matrix, dynamic
   segments, transfer/fetch and resume checkpoint suites all pass; zig syntax
   check has no new warnings.
+
+## 21 December 2026 - refusal context, stall clock and per-part retry (Phase A)
+
+- `download_tuning::DownloadClock` is one relaxed-atomic monotonic clock per
+  segmented run: `start_run()` at the start/resume, `on_data()` on every
+  received chunk (not on committed bytes), `quiet_for_ms()` measured from the
+  later of the run start and the last data, `stalled()` at `kStallMs`
+  (15 s). All workers of a job share it through `DynamicPlan`.
+- `download_tuning::classify_refusal` replaces status-only 403/410/401
+  decisions with context: Retry-After always means busy; a refusal while the
+  job is moving or another worker is reading means busy; only a stalled,
+  reading-free refusal becomes expiry. A refusal on a job that never had a
+  byte and is not browser-captured is `invalid_response` instead of a wasted
+  refresh. 5xx/408/413/425/429 stay busy under a 5-minute no-data budget
+  (`kBusyNoDataBudgetMs`). HLS/DASH segment 404/410 share the refusal rule.
+- Per-part retry: 1, 2, 4, 8 then 10 s (`kRefusalBackoffStepsMs`) plus up to
+  25% jitter (`kRefusalJitterPercent`), Retry-After honoured up to 5 minutes
+  (`kRefusalRetryAfterCapSeconds`). A part resets its counters as soon as it
+  receives data; while the job as a whole receives data, retries are not
+  consumed. Waits poll Stop/Pause every 50 ms and show
+  "Waiting (server busy) - retrying in N s" in the in-memory status overlay.
+- Host pressure is fed from the same decision: a busy refusal is pressure, an
+  expired one is not. 410/419/440/498 now share the 403 pressure class.
+- The initial Connecting/Send-GET loop is unchanged; this only changes
+  decisions once data has flowed or other workers are reading.
+- Tests: pure matrix/jitter/clock cases in `tests/test_native_download_tuning.py`
+  (M16); signed-CDN M13 (cap answered with 403 -> completes, no expiry, host
+  step-down), M14 (all segment requests refused until the clock stalls ->
+  expiry -> refresh), M15 (Retry-After is busy and honoured) in
+  `tests/test_native_signed_cdn_matrix.py`.

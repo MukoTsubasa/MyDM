@@ -54,11 +54,94 @@ int main() {
     // H5 pressure classification and step down/up rules.
     assert(classify_pressure(403, false, true, 0) == PressureKind::expiry_403);
     assert(classify_pressure(403, true, false, 0) == PressureKind::busy_403);
+    // A busy 410-family refusal is the same connection pressure as a 403;
+    // an expiry-class one is not pressure.
+    assert(classify_pressure(410, true, false, 0) == PressureKind::busy_403);
+    assert(classify_pressure(410, false, true, 0) == PressureKind::expiry_403);
     assert(classify_pressure(429, false, false, 0) == PressureKind::rate_limit_429);
     assert(classify_pressure(503, false, false, 0) == PressureKind::unavailable_503);
     assert(classify_pressure(509, false, false, 0) == PressureKind::overload_509);
     assert(classify_pressure(0, false, false, 12002) == PressureKind::transport);
     assert(classify_pressure(404, false, false, 0) == PressureKind::none);
+
+    // A1 whole-download stall clock: quiet is measured from the later of the
+    // run start and the last received byte.
+    {
+        DownloadClock clock;
+        assert(clock.quiet_for_ms(5000) == 0); // no run yet
+        clock.start_run(1000);
+        assert(clock.quiet_for_ms(1000) == 0);
+        assert(!clock.stalled(1000 + kStallMs - 1));
+        assert(clock.stalled(1000 + kStallMs));
+        clock.on_data(2000);
+        assert(clock.has_data());
+        assert(!clock.stalled(2000 + kStallMs - 1));
+        assert(clock.stalled(2000 + kStallMs));
+        assert(clock.quiet_for_ms(2000 + kStallMs) == kStallMs);
+        clock.start_run(9000); // a new run discards the old data stamp
+        assert(!clock.has_data());
+        assert(clock.quiet_for_ms(9000) == 0);
+    }
+
+    // A2 refusal matrix: status alone never decides expiry.
+    {
+        auto refusal = [](int status, bool retry_after, bool stalled,
+                          bool reading, bool data, bool login = true,
+                          bool media = false) {
+            return classify_refusal(RefusalInput{
+                status, retry_after, stalled, reading, data, login, media});
+        };
+        // Not stalled, or another worker reading: always busy.
+        assert(refusal(403, false, false, false, true) == RefusalAction::wait_busy);
+        assert(refusal(403, false, false, true, true) == RefusalAction::wait_busy);
+        assert(refusal(403, false, true, true, true) == RefusalAction::wait_busy);
+        // Retry-After always means busy, even when stalled and alone.
+        assert(refusal(403, true, true, false, true) == RefusalAction::wait_busy);
+        // Stalled and alone: expiry only when the job ever had data (or is
+        // a captured job, which the caller folds into `data`).
+        assert(refusal(403, false, true, false, true) == RefusalAction::expired);
+        assert(refusal(403, false, true, false, false) == RefusalAction::invalid_response);
+        assert(refusal(410, false, true, false, true) == RefusalAction::expired);
+        assert(refusal(419, false, true, false, true) == RefusalAction::expired);
+        assert(refusal(440, false, true, false, true) == RefusalAction::expired);
+        assert(refusal(498, false, true, false, true) == RefusalAction::expired);
+        // 401: a login challenge keeps AUTH_REQUIRED; any other challenge is
+        // a refusal.
+        assert(refusal(401, false, true, false, true, true) == RefusalAction::none);
+        assert(refusal(401, false, true, false, true, false) == RefusalAction::expired);
+        // HLS/DASH segment 404 counts as a refusal; a normal 404 does not.
+        assert(refusal(404, false, true, false, true, true, true) == RefusalAction::expired);
+        assert(refusal(404, false, true, false, true, true, false) == RefusalAction::none);
+        // 5xx/408/413/425/429 are busy with the no-data budget.
+        for (int status : {408, 413, 425, 429, 500, 503, 509})
+            assert(refusal(status, false, true, false, false) == RefusalAction::wait_busy);
+        assert(!busy_budget_exhausted(kBusyNoDataBudgetMs - 1));
+        assert(busy_budget_exhausted(kBusyNoDataBudgetMs));
+        assert(login_challenge_scheme(L"Basic realm=\"x\""));
+        assert(login_challenge_scheme(L" ntlm "));
+        assert(login_challenge_scheme(L"Negotiate"));
+        assert(!login_challenge_scheme(L"Bearer realm=\"x\""));
+        assert(!login_challenge_scheme(L""));
+    }
+
+    // A3 backoff: 1, 2, 4, 8, 10 s, then 10 s; <=25% jitter; Retry-After
+    // capped at five minutes.
+    assert(refusal_backoff_ms(0, 0.0) == 1000);
+    assert(refusal_backoff_ms(1, 0.0) == 2000);
+    assert(refusal_backoff_ms(2, 0.0) == 4000);
+    assert(refusal_backoff_ms(3, 0.0) == 8000);
+    assert(refusal_backoff_ms(4, 0.0) == 10000);
+    assert(refusal_backoff_ms(99, 0.0) == 10000);
+    assert(refusal_backoff_ms(0, 1.0) == 1250);
+    assert(refusal_backoff_ms(4, 1.0) == 12500);
+    assert(refusal_backoff_ms(0, -1.0) == 1000);
+    assert(refusal_backoff_ms(0, 2.0) == 1250);
+    assert(refusal_backoff_ms(0, 0.0, 2) == 2000);
+    assert(refusal_backoff_ms(0, 0.0, 1) == 1000);
+    assert(refusal_backoff_ms(0, 0.0, 9999) == 300000);
+    assert(wait_seconds_remaining(5000, 4000) == 1);
+    assert(wait_seconds_remaining(5000, 5000) == 0);
+
     {
         HostPressure host;
         // One connection can never be "too many".

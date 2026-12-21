@@ -495,6 +495,9 @@ struct FetchResult {
     http_parity::RangeDecision range_decision = http_parity::RangeDecision::protocol_error;
     std::wstring retry_after;       // raw header, for http_parity::retry_delay
     double retry_after_seconds = 0; // parsed/capped convenience (0 = absent)
+    // 401 challenge ("Basic realm=..."): decides whether a 401 is an
+    // answerable login (AUTH_REQUIRED) or a refusal (expired vs busy).
+    std::wstring auth_challenge;
     unsigned long win32_error = 0;
     std::size_t checkpoint_count = 0;
     std::size_t reset_count = 0;
@@ -1424,6 +1427,8 @@ inline FetchResult fetch_download(const DownloadFetchRequest& request) {
         };
         result.http_status = status;
         result.final_url = current_url;
+        result.auth_challenge =
+            named_header("www-authenticate", L"WWW-Authenticate");
         const std::wstring etag =
             header(WINHTTP_QUERY_ETAG);
         const std::wstring last_modified = header(WINHTTP_QUERY_LAST_MODIFIED);
@@ -1696,8 +1701,9 @@ inline FetchResult fetch_download(const DownloadFetchRequest& request) {
         const http_parity::HttpDisposition disposition =
             http_parity::classify_http(status);
         result.disposition = disposition;
-        if (disposition == http_parity::HttpDisposition::retryable ||
-            disposition == http_parity::HttpDisposition::server_busy) {
+        // Retry-After is meaningful for every non-success answer, including
+        // a 403/410 refusal (the refusal policy treats it as busy).
+        if (status != 200 && status != 206) {
             result.retry_after = named_header("retry-after", L"Retry-After");
             if (result.retry_after.empty())
                 result.retry_after = header(WINHTTP_QUERY_RETRY_AFTER);
@@ -1705,6 +1711,9 @@ inline FetchResult fetch_download(const DownloadFetchRequest& request) {
                 std::chrono::system_clock::now());
             result.retry_after_seconds = http_parity::retry_delay(
                 0, 0.0, std::wstring_view(result.retry_after), now);
+        }
+        if (disposition == http_parity::HttpDisposition::retryable ||
+            disposition == http_parity::HttpDisposition::server_busy) {
             result.sink_offset = write_offset;
             return finish(FetchOutcome::retryable, "retryable");
         }

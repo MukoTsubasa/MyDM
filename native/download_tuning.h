@@ -4,8 +4,10 @@
 // fixture tests exercise them without Windows.
 #pragma once
 #include <algorithm>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <string_view>
 
 namespace download_tuning {
 
@@ -68,6 +70,164 @@ inline int connection_ceiling(int configured, int adaptive) {
     return std::max(1, limit);
 }
 
+// ---- A1: whole-download stall clock ---------------------------------------
+// One clock per job run, shared by every worker of that job. The data path
+// only performs a relaxed atomic store of a monotonic millisecond value
+// (GetTickCount64 in the app, an injected value in tests). "Quiet" is measured
+// from the later of the run start and the last received byte, so a resume does
+// not inherit an old run's quiet time. Bytes RECEIVED (including buffered
+// ones) count, not bytes committed to disk.
+inline constexpr unsigned long long kStallMs = 15000;
+
+struct DownloadClock {
+    std::atomic<unsigned long long> run_start{0};
+    std::atomic<unsigned long long> last_data{0};
+
+    void start_run(unsigned long long now_ms) {
+        run_start.store(now_ms, std::memory_order_relaxed);
+        last_data.store(0, std::memory_order_relaxed);
+    }
+    void on_data(unsigned long long now_ms) {
+        last_data.store(now_ms, std::memory_order_relaxed);
+    }
+    bool has_data() const {
+        return last_data.load(std::memory_order_relaxed) != 0;
+    }
+    unsigned long long quiet_for_ms(unsigned long long now_ms) const {
+        const unsigned long long start =
+            run_start.load(std::memory_order_relaxed);
+        if (start == 0) return 0;
+        const unsigned long long data =
+            last_data.load(std::memory_order_relaxed);
+        const unsigned long long since = data > start ? data : start;
+        return now_ms > since ? now_ms - since : 0;
+    }
+    bool stalled(unsigned long long now_ms) const {
+        return quiet_for_ms(now_ms) >= kStallMs;
+    }
+};
+
+// ---- A2/A3: refusal policy and per-part retry ------------------------------
+// A refusal is a status that may mean "this signed link expired" OR "this
+// origin is limiting connections". Status alone cannot tell them apart, so
+// the decision uses the stall clock, whether another worker is reading, and
+// whether this job ever had data (a browser-captured job counts as having
+// had data: its link may expire while it waits in the queue).
+enum class RefusalAction {
+    none,             // not a refusal; keep the existing classification
+    wait_busy,        // connection pressure or transient busy: retry
+    expired,          // stalled refusal: hand to the NEEDS_REFRESH flow
+    invalid_response, // never any data and not captured: do not "refresh"
+};
+
+// Total no-data budget for busy/retryable answers (5xx, 408, 413, 425, 429,
+// and refusals that keep being classified busy). After it the job fails with
+// the existing busy/retryable code instead of retrying forever.
+inline constexpr unsigned long long kBusyNoDataBudgetMs = 5ull * 60ull * 1000ull;
+inline bool busy_budget_exhausted(unsigned long long quiet_ms) {
+    return quiet_ms >= kBusyNoDataBudgetMs;
+}
+
+// 401 is a refusal only when the challenge is not one a site login can
+// answer. Basic/NTLM/Negotiate keep the existing AUTH_REQUIRED behaviour.
+// The challenge is "scheme [parameters]"; only the scheme token decides.
+inline bool login_challenge_scheme(std::wstring_view scheme) {
+    while (!scheme.empty() && (scheme.front() == L' ' || scheme.front() == L'\t'))
+        scheme.remove_prefix(1);
+    const std::size_t end = scheme.find_first_of(L" \t");
+    if (end != std::wstring_view::npos) scheme = scheme.substr(0, end);
+    auto equals = [&](const wchar_t* want) {
+        std::size_t i = 0;
+        for (; want[i]; ++i) {
+            if (i >= scheme.size()) return false;
+            wchar_t c = scheme[i];
+            if (c >= L'A' && c <= L'Z') c = wchar_t(c - L'A' + L'a');
+            if (c != want[i]) return false;
+        }
+        return i == scheme.size();
+    };
+    return equals(L"basic") || equals(L"ntlm") || equals(L"negotiate");
+}
+
+inline bool retryable_status(int status) {
+    return status == 408 || status == 413 || status == 425 || status == 429 ||
+           (status >= 500 && status < 600);
+}
+
+// `media_segment` additionally treats 404 as a refusal: a vanished HLS/DASH
+// segment usually means the signed segment URL expired, not that the file is
+// gone. 5xx/408/413/425/429 are always wait_busy (the caller applies the
+// no-data budget).
+inline bool refusal_status(int status, bool login_challenge = true,
+                           bool media_segment = false) {
+    switch (status) {
+    case 403: case 410: case 419: case 440: case 498: return true;
+    case 401: return !login_challenge;
+    case 404: return media_segment;
+    default: return false;
+    }
+}
+
+struct RefusalInput {
+    int status = 0;
+    bool has_retry_after = false;
+    bool stalled = false;
+    // Any OTHER worker of this job currently has a response being read.
+    bool another_worker_reading = false;
+    // Ever received a byte in this run, or a browser-captured job.
+    bool ever_received_data_or_captured = false;
+    bool login_challenge = true; // 401 challenge is Basic/NTLM/Negotiate
+    bool media_segment = false;  // HLS/DASH segment request
+};
+
+inline RefusalAction classify_refusal(const RefusalInput& in) {
+    if (retryable_status(in.status)) return RefusalAction::wait_busy;
+    if (!refusal_status(in.status, in.login_challenge, in.media_segment))
+        return RefusalAction::none;
+    // An explicit Retry-After always means busy, never expiry.
+    if (in.has_retry_after) return RefusalAction::wait_busy;
+    // While the job is moving (or another worker is reading) this is a
+    // per-connection limit answered with a refusal, not an expired link.
+    if (!in.stalled || in.another_worker_reading)
+        return RefusalAction::wait_busy;
+    if (!in.ever_received_data_or_captured)
+        return RefusalAction::invalid_response;
+    return RefusalAction::expired;
+}
+
+// A3 per-part backoff: 1, 2, 4, 8 then 10 seconds, each plus up to 25%
+// jitter so refused parts do not return together. Retry-After (already
+// converted to seconds by the caller) is honoured, capped at five minutes.
+inline constexpr int kRefusalBackoffStepsMs[] = {1000, 2000, 4000, 8000, 10000};
+inline constexpr int kRefusalBackoffCount = 5;
+inline constexpr int kRefusalJitterPercent = 25;
+inline constexpr int kRefusalRetryAfterCapSeconds = 300;
+
+inline int refusal_backoff_ms(int attempt, double unit_sample,
+                              int retry_after_seconds = 0) {
+    const int step = attempt < 0 ? 0
+        : (attempt >= kRefusalBackoffCount ? kRefusalBackoffCount - 1 : attempt);
+    const int base = kRefusalBackoffStepsMs[step];
+    if (!(unit_sample >= 0.0)) unit_sample = 0.0; // also NaN
+    if (unit_sample > 1.0) unit_sample = 1.0;
+    const int jitter = int(double(base) *
+        (double(kRefusalJitterPercent) / 100.0) * unit_sample);
+    int delay = base + jitter;
+    if (retry_after_seconds > 0) {
+        const int capped = retry_after_seconds > kRefusalRetryAfterCapSeconds
+            ? kRefusalRetryAfterCapSeconds : retry_after_seconds;
+        delay = std::max(delay, capped * 1000);
+    }
+    return delay;
+}
+
+// Seconds still to wait, for the "retrying in N s" status overlay.
+inline int wait_seconds_remaining(unsigned long long deadline_ms,
+                                  unsigned long long now_ms) {
+    if (deadline_ms <= now_ms) return 0;
+    return int((deadline_ms - now_ms + 999ull) / 1000ull);
+}
+
 // P1: drain when the buffer is full or the time bound elapsed.
 inline bool should_drain(std::size_t pending_bytes,
                          unsigned long long ms_since_last_write) {
@@ -95,10 +255,16 @@ enum class PressureKind {
 };
 
 // Classification only; no request detail leaves this function.
+// A refusal classified `wait_busy` is connection pressure (403-family and
+// 429/503/509); a refusal classified `expired` is not. 410/419/440/498 are
+// the same pressure class as 403: the server is refusing a connection.
 inline PressureKind classify_pressure(int http_status, bool server_busy,
                                       bool expiry_class,
                                       unsigned long win32_error) {
-    if (http_status == 403)
+    const bool refusal_family = http_status == 403 || http_status == 410 ||
+                                http_status == 419 || http_status == 440 ||
+                                http_status == 498;
+    if (refusal_family)
         return (server_busy && !expiry_class) ? PressureKind::busy_403
                                              : PressureKind::expiry_403;
     if (http_status == 429) return PressureKind::rate_limit_429;

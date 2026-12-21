@@ -819,11 +819,13 @@ inline double worker_backoff(int attempt, double unit_sample) {
 
 // Retry-After supports seconds (including the Python client's decimal
 // seconds) and RFC 9110 HTTP-date. Invalid/negative fields are ignored;
-// neither a malicious header nor a huge attempt count can exceed 60 seconds.
+// neither a malicious header nor a huge attempt count can exceed the cap
+// (60 seconds by default; the refusal path asks for a larger named cap).
 template <typename Char>
 double retry_delay(int attempt, double unit_sample,
                    std::basic_string_view<Char> retry_after,
-                   std::chrono::sys_seconds now) {
+                   std::chrono::sys_seconds now,
+                   int retry_after_cap_seconds = 60) {
     double delay = worker_backoff(attempt, unit_sample);
     auto text = detail::trim(retry_after);
     if (text.empty()) return delay;
@@ -847,7 +849,9 @@ double retry_delay(int attempt, double unit_sample,
             }
         }
     }
-    if (seconds >= 0) delay = std::max(delay, std::min(60.0, seconds));
+    const double cap = double(retry_after_cap_seconds > 0
+                                  ? retry_after_cap_seconds : 60);
+    if (seconds >= 0) delay = std::max(delay, std::min(cap, seconds));
     return delay;
 }
 
