@@ -228,6 +228,39 @@ inline int wait_seconds_remaining(unsigned long long deadline_ms,
     return int((deadline_ms - now_ms + 999ull) / 1000ull);
 }
 
+// ---- C1: bounded mid-download refresh gate --------------------------------
+// A refresh is allowed when the job was never refreshed in this session, or
+// when it has received MORE bytes than at the last refresh AND the minimum
+// interval has passed. The entry is forgotten on completion/deletion; after
+// an app restart the map is empty, so one refresh is allowed again.
+inline constexpr unsigned long long kRefreshMinIntervalMs = 30000;
+
+struct RefreshGate {
+    bool used = false;
+    long long bytes = 0;
+    unsigned long long when_ms = 0;
+};
+
+inline bool refresh_allowed(const RefreshGate& gate, long long done,
+                            unsigned long long now_ms,
+                            unsigned long long min_interval_ms =
+                                kRefreshMinIntervalMs) {
+    if (!gate.used) return true;
+    if (done <= gate.bytes) return false; // real progress is required
+    if (now_ms < gate.when_ms) return false; // a backwards clock never unlocks
+    return now_ms - gate.when_ms >= min_interval_ms;
+}
+
+inline void note_refresh(RefreshGate& gate, long long done,
+                         unsigned long long now_ms) {
+    gate.used = true;
+    gate.bytes = done;
+    gate.when_ms = now_ms;
+}
+
+// A run refreshes at most this many times even when every gate check passes.
+inline constexpr int kMaxMidRunRefreshes = 8;
+
 // P1: drain when the buffer is full or the time bound elapsed.
 inline bool should_drain(std::size_t pending_bytes,
                          unsigned long long ms_since_last_write) {

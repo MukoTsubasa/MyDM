@@ -502,3 +502,23 @@ Connect/resume brief (partial):
 - Tests: pure precedence/soft-keep cases in `tests/test_native_http_parity.py`;
   `tests/test_native_resume_identity.py` adds ETag-flap-with-stable-date (no
   sampling) and date-differs-same-bytes (sampling adopts).
+
+## 21 December 2026 - gated mid-download refresh (Phase C)
+
+- `download_tuning::RefreshGate` + `App` per-job map: the first refresh in a
+  session is allowed; afterwards the job must have received MORE bytes than at
+  the last refresh AND `kRefreshMinIntervalMs` (30 s) must have passed. A
+  backwards clock never unlocks it. Entries are forgotten on completion and
+  deletion (a restart starts with an empty map). `kMaxMidRunRefreshes` (8)
+  bounds one run even when every check passes.
+- A stalled refusal now ends the worker with a refresh request instead of a
+  fatal error. `try_segmented` joins the workers, checks the gate, runs the
+  existing `refresh_expired_link` (same origin evidence, page candidates),
+  and re-enters itself so the normal resume probe validates the fresh link
+  (same total, same Last-Modified when known, same byte sampling) and the
+  transfer continues from the committed cursors. A refused gate or a failed
+  refresh keeps the existing NEEDS_REFRESH error and refresh offer; a fresh
+  link that is itself refused ends as the normal error, never a loop.
+- Tests: gate table (progress required, interval, backwards clock) in
+  `tests/test_native_download_tuning.py`; the signed-CDN stalled-refusal case
+  now proves the mid-run refresh counter (M14).

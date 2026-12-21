@@ -109,14 +109,17 @@ class MatrixBase(unittest.TestCase):
         self.env["MYDM_DOWNLOAD_TRACE_DIR"] = str(folder)
         return folder
 
-    def max_step_down(self, folder):
+    def max_trace_value(self, folder, prefix):
         best = 0
         for path in folder.glob("download-trace*.log"):
             for line in path.read_text(errors="replace").splitlines():
                 for part in line.split():
-                    if part.startswith("step_down="):
+                    if part.startswith(prefix):
                         best = max(best, int(part.split("=", 1)[1]))
         return best
+
+    def max_step_down(self, folder):
+        return self.max_trace_value(folder, "step_down=")
 
 
 @unittest.skipUnless(os.name == "nt" and EXE.is_file(),
@@ -246,6 +249,7 @@ class SignedCdnMatrixTests(MatrixBase):
         # expiry (the job already has saved bytes) -> the source page is
         # reopened and the job finishes intact.
         self.start(fixture.Mode(refuse_segments_for=20.0, no_etag=True))
+        trace = self.enable_trace()
         watch = fixture.watch_url(self.server)
         job = self.insert_job(fixture.durable_url(self.server), "stalled403.mp4",
                               headers=f"Referer: {watch}\r\n", size=SIX_MB,
@@ -269,6 +273,9 @@ class SignedCdnMatrixTests(MatrixBase):
         counts = self.counters()
         self.assertGreater(counts.get("cdn_403_segments", 0), 0, counts)
         self.assertGreater(counts.get("page_hits", 0), 0, counts)
+        # The refresh happened inside the run (gate allowed it), not only as
+        # the post-run fallback.
+        self.assertGreaterEqual(self.max_trace_value(trace, "mid_refresh="), 1)
 
     def test_m15_403_with_retry_after_waits_and_completes(self):
         # An explicit Retry-After always means busy, never expiry, and the

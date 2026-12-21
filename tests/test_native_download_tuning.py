@@ -142,6 +142,22 @@ int main() {
     assert(wait_seconds_remaining(5000, 4000) == 1);
     assert(wait_seconds_remaining(5000, 5000) == 0);
 
+    // C1 refresh gate: the first refresh is always allowed; afterwards both
+    // real progress and the minimum interval are required. A clock that goes
+    // backwards never unlocks a refresh.
+    {
+        RefreshGate gate;
+        assert(refresh_allowed(gate, 1000, 5000));
+        note_refresh(gate, 1000, 5000);
+        assert(!refresh_allowed(gate, 1000, 5000 + kRefreshMinIntervalMs));
+        assert(!refresh_allowed(gate, 999, 5000 + kRefreshMinIntervalMs));
+        assert(!refresh_allowed(gate, 1001, 5000 + kRefreshMinIntervalMs - 1));
+        assert(refresh_allowed(gate, 1001, 5000 + kRefreshMinIntervalMs));
+        note_refresh(gate, 1001, 5000 + kRefreshMinIntervalMs);
+        assert(!refresh_allowed(gate, 1002, 4000)); // clock went backwards
+        assert(refresh_allowed(gate, 1002, 5000 + 2 * kRefreshMinIntervalMs));
+    }
+
     {
         HostPressure host;
         // One connection can never be "too many".

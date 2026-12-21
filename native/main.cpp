@@ -3500,6 +3500,7 @@ HANDLE file = INVALID_HANDLE_VALUE;
 std::wstring open_path;
 std::atomic<long long> ui_posts{0};
 std::atomic<long long> host_step_downs{0}, host_step_ups{0};
+std::atomic<long long> mid_run_refreshes{0};
 
 bool enabled() {
     static const bool on = [] {
@@ -3665,6 +3666,8 @@ struct JobTrace {
                     "=" + std::to_string(statuses[i].load());
         line += " step_down=" + std::to_string(trace_io::host_step_downs.load()) +
                 " step_up=" + std::to_string(trace_io::host_step_ups.load());
+        line += " mid_refresh=" +
+                std::to_string(trace_io::mid_run_refreshes.load());
         line += " ui=" + std::to_string(ui - last_ui) + "\n";
         last_mutex = mutex;
         last_flush = flush;
@@ -3736,7 +3739,9 @@ struct JobTrace {
             " flush_p50=" + std::to_string(download_trace::percentile(flushes, 50)) +
             " flush_p95=" + std::to_string(download_trace::percentile(flushes, 95)) +
             " flush_max=" + std::to_string(download_trace::percentile(flushes, 100)) +
-            " ckpt_p95=" + std::to_string(download_trace::percentile(ckpts, 95));
+            " ckpt_p95=" + std::to_string(download_trace::percentile(ckpts, 95)) +
+            " mid_refresh=" +
+                std::to_string(trace_io::mid_run_refreshes.load());
         for (int i = 0; i < 7; ++i) {
             const auto cls = static_cast<download_trace::StatusClass>(i);
             if (cls != download_trace::StatusClass::s4xx &&
@@ -3993,6 +3998,25 @@ struct App {
             if (state.ceiling == 0) it = host_pressure.erase(it);
             else ++it;
         }
+    }
+    // C1: mid-download refresh gate, one entry per job, in memory only.
+    // Entries are dropped when the job completes or is deleted, so a restart
+    // (empty map) allows one refresh again.
+    std::mutex refresh_gate_mutex;
+    std::unordered_map<long long, download_tuning::RefreshGate> refresh_gates;
+    bool allow_refresh(long long id, long long done) {
+        std::lock_guard<std::mutex> lock(refresh_gate_mutex);
+        return download_tuning::refresh_allowed(refresh_gates[id], done,
+                                                GetTickCount64());
+    }
+    void note_refresh(long long id, long long done) {
+        std::lock_guard<std::mutex> lock(refresh_gate_mutex);
+        download_tuning::note_refresh(refresh_gates[id], done,
+                                      GetTickCount64());
+    }
+    void forget_refresh(long long id) {
+        std::lock_guard<std::mutex> lock(refresh_gate_mutex);
+        refresh_gates.erase(id);
     }
     // H7: coalesce WM_UPDATED app-wide. Terminal transitions pass force=true
     // so the final state is never dropped; the 10 s UI timer is the backstop.
@@ -6192,7 +6216,7 @@ bool segment_layout(const std::vector<Segment>& parts, long long total) {
     return next == total;
 }
 
-enum class SegmentResult { done, paused, error };
+enum class SegmentResult { done, paused, error, refresh };
 
 // Complete per-URL route: direct (pinned dialer), named proxy (separate
 // CONNECT/forward transport), or unsupported (refuse; no fallback).
@@ -6719,6 +6743,9 @@ struct DynamicPlan {
     // identity (guarded by mutex) so peers can reload instead of restarting.
     std::atomic<bool> if_range_resolved{false};
     std::wstring adopted_validator;
+    // C2: a worker saw an expiry-class refusal; the owner refreshes and
+    // continues this run instead of failing the job outright.
+    std::atomic<bool> refresh_requested{false};
 };
 
 // Defined with the resume sampling helpers below; used by transfer_segment to
@@ -6823,7 +6850,7 @@ SegmentResult transfer_segment(App* app, Row row, Segment part,
         return SegmentResult::done;
     }
 
-    enum class AttemptOutcome { done, retry, fatal, paused };
+    enum class AttemptOutcome { done, retry, fatal, paused, refresh };
     std::wstring retry_after;
     FailureInfo attempt_failure;
     bool attempt_reset_aborted = false;
@@ -7329,6 +7356,11 @@ SegmentResult transfer_segment(App* app, Row row, Segment part,
                             return AttemptOutcome::fatal;
                         return AttemptOutcome::retry;
                     }
+                    // C2: a stalled refusal is expiry -- hand it to the
+                    // owner's gated refresh instead of failing the job.
+                    if (refusal_action ==
+                        download_tuning::RefusalAction::expired)
+                        return AttemptOutcome::refresh;
                     // Python's _download_segment retries a 403/410 refusal
                     // classified "busy" (backoff, MAX_ATTEMPTS). The fetch
                     // layer cannot see peer progress, so it reports error;
@@ -7343,6 +7375,11 @@ SegmentResult transfer_segment(App* app, Row row, Segment part,
         if (reading_this_attempt) {
             reading_this_attempt = false;
             if (plan) plan->readers.fetch_sub(1);
+        }
+        if (outcome == AttemptOutcome::refresh) {
+            if (plan) plan->refresh_requested = true;
+            if (failure) *failure = attempt_failure;
+            return SegmentResult::refresh;
         }
 
         if (plan) {
@@ -7562,7 +7599,11 @@ std::wstring s8_operable_partial(App* app, Store& db, const Row& row) {
     return legacy;
 }
 
-bool try_segmented(App* app, Row row, Store& db, std::atomic<bool>& stop) {
+bool refresh_expired_link(App* app, Row& row, Store& db,
+                          std::atomic<bool>& stop);
+
+bool try_segmented(App* app, Row row, Store& db, std::atomic<bool>& stop,
+                   int refresh_depth = 0) {
     auto parts = db.segments(row.id);
     std::wstring partial = app->partial_path(row);
     // Terminal failures carry a bounded machine code + display reason, never
@@ -7993,7 +8034,8 @@ bool try_segmented(App* app, Row row, Store& db, std::atomic<bool>& stop) {
                     state.fetch_closed = true;
                     plan.cv.notify_all();
                 }
-                if (result == SegmentResult::error) {
+                if (result == SegmentResult::error ||
+                    result == SegmentResult::refresh) {
                     abort = true; // stop peers; their outcomes are recorded too
                     plan.abort = true;
                     {
@@ -8020,6 +8062,20 @@ bool try_segmented(App* app, Row row, Store& db, std::atomic<bool>& stop) {
         if (http_parity::failure_priority(std::wstring_view(candidate.code)) >
             http_parity::failure_priority(std::wstring_view(failure.code)))
             failure = candidate;
+    }
+    // C2: an expiry-class refusal mid-transfer refreshes once through the
+    // in-memory gate and continues the same run from the committed cursors.
+    // A refused gate (or a failed refresh) keeps the NEEDS_REFRESH error.
+    if (plan.refresh_requested && !stop &&
+        refresh_depth < download_tuning::kMaxMidRunRefreshes) {
+        const Row committed = db.find(row.id);
+        if (app->allow_refresh(row.id, committed.done)) {
+            app->note_refresh(row.id, committed.done);
+            trace_io::mid_run_refreshes.fetch_add(1);
+            Row fresh = committed;
+            if (refresh_expired_link(app, fresh, db, stop))
+                return try_segmented(app, fresh, db, stop, refresh_depth + 1);
+        }
     }
     if (stop || abort) {
         long long done = db.find(row.id).done;
@@ -9662,6 +9718,8 @@ void download(App* app, long long id, std::atomic<bool>& stop,
     } else if (row.status == L"completed") {
         db.reset_retry(id);
     }
+    // C1: a completed job's refresh gate is forgotten; a deleted one below.
+    if (row.status == L"completed") app->forget_refresh(id);
     app->active.fetch_sub(1);
     app->post_updated(true);
 }
@@ -12818,6 +12876,7 @@ void finish_download_removals(App* app) {
             failed = true;
         }
         app->resume_override.erase(id);
+        app->forget_refresh(id);
         it = app->pending_removals.erase(it);
     }
     if (failed || recycle_failed)
