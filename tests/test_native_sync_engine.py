@@ -723,15 +723,31 @@ class NativeSyncEngineExecutableTests(unittest.TestCase):
         self.create_pre_s6_database(sync_path, plain_path)
         self.assertEqual(self.run_exe("--recover", str(self.db)).returncode, 0)
         job_id = self.sync_job_id()
-        self.prepare_check_job(interval=3600)
-        # A captured/browser sync row must stay behind the public-host gate.
-        self.execute("UPDATE native_jobs SET origin='captured' WHERE id=?",
-                     (job_id,))
-        before = len(SyncHandler.requests)
-        result = self.run_exe("--sync-check", str(self.db), str(job_id))
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(len(SyncHandler.requests), before,
-                         "captured sync job reached a private host")
+        # A captured/browser or unknown sync row must stay behind the
+        # public-host gate even under the fixture private-host hook: no
+        # request reaches the loopback server, the old file and validators
+        # are kept, and the check backs off instead of looping or crashing.
+        for origin in ("captured", "unknown"):
+            with self.subTest(origin=origin):
+                self.prepare_check_job(interval=3600)
+                self.execute("UPDATE native_jobs SET origin=? WHERE id=?",
+                             (origin, job_id))
+                before_requests = len(SyncHandler.requests)
+                before = time.time()
+                result = self.run_exe("--sync-check", str(self.db), str(job_id))
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(len(SyncHandler.requests), before_requests,
+                                 f"{origin} sync job reached a private host")
+                status, queue, position, size, done, etag, last_modified, \
+                    next_check, last_checked = self.job(job_id)
+                self.assertEqual(status, "completed")
+                self.assertEqual((queue, position), ("Night", 0))
+                self.assertEqual((size, done), (5, 5))
+                self.assertEqual((etag, last_modified), ('"v1"', LM))
+                self.assertGreaterEqual(next_check - before, 550)
+                self.assertLessEqual(next_check - before, 700)  # 600 s backoff
+                self.assertEqual(sync_path.read_bytes(), DATA[:5])
+                self.assertEqual(list(self.downloads.glob("sync.bin.bak-*")), [])
 
     def test_changed_etag_and_size_backup_requeue(self):
         sync_path = self.downloads / "sync.bin"

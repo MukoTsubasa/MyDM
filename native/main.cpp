@@ -10281,7 +10281,8 @@ bool http_fetch_text(const std::wstring& url, const std::wstring& referer,
                      const std::map<std::string, std::string>* extra_headers,
                      std::map<std::string, std::string>* response_headers_out,
                      bool trusted_manual = false,
-                     bool drop_referer_cross_origin = false);
+                     bool drop_referer_cross_origin = false,
+                     bool untrusted_origin = false);
 
 // Best human title of a fetched page for filename resolution: the first
 // <h1> (the player pages put the item title there), else <title>. Inner
@@ -11329,13 +11330,16 @@ bool http_fetch_text(const std::wstring& url, const std::wstring& referer,
                       const std::map<std::string, std::string>* extra_headers = nullptr,
                       std::map<std::string, std::string>* response_headers_out = nullptr,
                       bool trusted_manual,
-                      bool drop_referer_cross_origin) {
+                      bool drop_referer_cross_origin,
+                      bool untrusted_origin) {
     (void)block_redirects;  // validated manual following replaces both modes
     if (proxy_configured) return false;  // proxied plan: refuse pinned path
-    // Private hosts are permitted only for the compile-time fixture hook or
-    // an explicitly manual job (never captured/browser provenance).
+    // Private hosts are permitted only for an explicitly manual job or the
+    // compile-time fixture hook. The hook never overrides browser-captured or
+    // unknown provenance (untrusted_origin): those are validated public-only.
     const bool allow_private =
-        allow_private_validation_skip() || trusted_manual;
+        trusted_manual ||
+        (allow_private_validation_skip() && !untrusted_origin);
     std::wstring current = url;
     std::wstring current_referer = referer;
     std::vector<std::string> hop_addresses;  // validated answer for `current`
@@ -11565,7 +11569,8 @@ SyncCheckResult run_sync_check(const SyncCheckSettings& settings, long long id) 
     const bool transport_ok = http_fetch_text(
         job.url, L"", L"bytes=0-0", body, &status, &content_range, nullptr,
         64 * 1024, false, &content_length, !settings.proxy_url.empty(),
-        &extra, &response_headers, job.origin == L"manual");
+        &extra, &response_headers, job.origin == L"manual", false,
+        job.origin != L"manual");
     sync_parity::HttpResponse response;
     response.transport_ok = transport_ok;
     response.status = status;

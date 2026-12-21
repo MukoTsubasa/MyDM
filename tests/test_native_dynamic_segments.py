@@ -257,7 +257,9 @@ class DynamicSegmentTests(unittest.TestCase):
     # -- tests ------------------------------------------------------------
     def test_idle_worker_steals_tail_of_slow_final_segment(self):
         size = 8 * MIB
-        server = self.origin(size, slow_from=size - 2 * MIB)
+        # The slow tail must outlive the one-split-per-second cooldown, or the
+        # single allowed split can land elsewhere and this assertion flakes.
+        server = self.origin(size, slow_from=size - 2 * MIB, slow_delay=0.02)
         target = self.root / "dynamic.bin"
         self.set_host_threads(4)
         job = self.add_job(self.url(server), target, threads=4)
