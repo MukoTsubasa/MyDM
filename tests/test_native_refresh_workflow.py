@@ -188,6 +188,12 @@ int main() {
     check(timeout_expired(0, 1000, 1000), "timeout reached");
     check(!timeout_expired(2000, 1000, 1000), "clock going backwards");
 
+    // One interactive wait at a time.
+    Wait free_wait;
+    check(can_start(free_wait), "no wait active");
+    free_wait.active = true;
+    check(!can_start(free_wait), "second wait refused");
+
     // Partial bytes survive only through the validator/length-safe path.
     auto saved = http_parity::saved_validator(std::wstring_view(L"\"etag-1\""));
     auto other = http_parity::saved_validator(std::wstring_view(L"\"etag-2\""));
@@ -400,6 +406,28 @@ class RefreshWorkflowSourceTests(unittest.TestCase):
         prompt = slice_between(self.text, "void prompt_for_awaiting_rows(App* app) {",
                                "LRESULT CALLBACK")
         self.assertIn("refresh_wait_reserves(app, row.id, row)", prompt)
+
+    def test_one_wait_token_and_topmost_window(self):
+        self.assertIn("refresh_wait_busy(app, hwnd)", self.request)
+        self.assertNotIn("close any previous wait silently", self.request)
+        self.assertIn("refresh_wait::can_start(app->refresh_wait)",
+                      self.text)
+        show = slice_between(
+            self.text, "void show_download_error(App* app, const Row& row) {",
+            "// S10b: drag-out")
+        self.assertIn("refresh_wait_busy(app, app->window)", show)
+        waiting = slice_between(
+            self.text, "void show_refresh_waiting_window(",
+            "// --- Interactive Refresh Address")
+        self.assertIn("WS_EX_TOPMOST", waiting)
+        self.assertIn("WS_EX_APPWINDOW", waiting)
+        self.assertIn("nullptr, nullptr, GetModuleHandleW", waiting)
+        # Released when the job is deleted elsewhere or finishes.
+        self.assertIn("if (refresh_wait_owns_task(app, id))", self.text)
+        self.assertIn(
+            'target.id != wait.task_id || target.status == L"completed"',
+            self.text)
+        self.assertIn("stop_refresh_wait(app, false);", self.text)
 
 
 @unittest.skipUnless(EXE.is_file(), "MYDM_NATIVE_TEST_EXE is not built")

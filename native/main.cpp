@@ -12543,16 +12543,16 @@ void show_refresh_waiting_window(App* app, const std::wstring& filename) {
     }();
     if (!registered) return;
     auto* state = new RefreshWaitingState{app};
-    RECT owner{};
-    GetWindowRect(app->window, &owner);
     const int width = px_for(app->window, 360), height = px_for(app->window, 122);
+    int x = 0, y = 0;
+    ui_dialogs::detail::centered_position(app->window, width, height, x, y);
+    // Topmost and unowned: the wait stays visible above the main GUI (and
+    // other windows) until the user stops it or closes it.
     HWND window = CreateWindowExW(
-        WS_EX_DLGMODALFRAME, L"MyDMNativeRefreshWaiting",
+        WS_EX_TOPMOST | WS_EX_APPWINDOW, L"MyDMNativeRefreshWaiting",
         L"Waiting for new data",
         WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU,
-        owner.left + ((owner.right - owner.left) - width) / 2,
-        owner.top + ((owner.bottom - owner.top) - height) / 3,
-        width, height, app->window, nullptr, GetModuleHandleW(nullptr),
+        x, y, width, height, nullptr, nullptr, GetModuleHandleW(nullptr),
         state);
     if (!window) {
         delete state;
@@ -12711,6 +12711,13 @@ void scan_refresh_candidates(App* app) {
         if (!wait.active) break;
         Store db(app->native_path);
         if (!db.valid()) break;
+        // The token is released when the target disappears or finishes by
+        // any other path (delete, completion, external control).
+        Row target = db.find(wait.task_id);
+        if (target.id != wait.task_id || target.status == L"completed") {
+            stop_refresh_wait(app, false);
+            break;
+        }
         Row candidate;
         refresh_wait::Offer offer;
         bool found = false;
@@ -16025,6 +16032,32 @@ std::wstring row_source_page(const Row& row) {
     return valid_url(referer) ? referer : L"";
 }
 
+// One interactive wait at a time (Part 1).  Returns true when a wait is
+// already active; shows the notice and optionally raises its window.
+bool refresh_wait_busy(App* app, HWND hwnd) {
+    if (!app) return false;
+    long long task = 0;
+    {
+        std::lock_guard<std::mutex> lock(app->refresh_wait_mutex);
+        if (refresh_wait::can_start(app->refresh_wait)) return false;
+        task = app->refresh_wait.task_id;
+    }
+    std::wstring name;
+    Store db(app->native_path);
+    if (db.valid()) name = db.find(task).filename;
+    if (name.empty()) name = L"another download";
+    std::wstring text = L"MyDM is already waiting for a new link for " +
+        name + L".\n\nFinish or cancel that first.\n\n"
+        L"Bring the waiting window to the front?";
+    if (MessageBoxW(hwnd, text.c_str(), L"Waiting for new data",
+                    MB_YESNO | MB_ICONINFORMATION) == IDYES &&
+        app->refresh_wait_window && IsWindow(app->refresh_wait_window)) {
+        ShowWindow(app->refresh_wait_window, SW_RESTORE);
+        SetForegroundWindow(app->refresh_wait_window);
+    }
+    return true;
+}
+
 // Shared Refresh Address command path (ID_REFRESH_ADDRESS and the error
 // popup's Yes answer).  Interactive replacement of the old silent HTML scan:
 // resolve/save the source page, confirm, pause a queued task, register ONE
@@ -16034,6 +16067,7 @@ void request_refresh_address(App* app, HWND hwnd, Row row, bool prompt_source) {
     if (!app || !hwnd || row.legacy || app->is_running(row.id)) return;
     if (row.status != L"paused" && row.status != L"error" &&
         row.status != L"canceled" && row.status != L"queued") return;
+    if (refresh_wait_busy(app, hwnd)) return;
     std::wstring source = !row.source_url.empty()
         ? row.source_url
         : referer_from_headers(row.headers);
@@ -16084,7 +16118,6 @@ void request_refresh_address(App* app, HWND hwnd, Row row, bool prompt_source) {
     if (MessageBoxW(hwnd, question.c_str(), row.filename.c_str(),
                     MB_OKCANCEL | MB_ICONINFORMATION) != IDOK)
         return;
-    stop_refresh_wait(app, false);  // close any previous wait silently
     if (row.status == L"queued")
         native.update(row.id, "paused", row.done, row.size);
     refresh_wait::Wait wait;
@@ -16141,6 +16174,9 @@ void show_download_error(App* app, const Row& row) {
         ? L"The download could not be completed." : row.error_message;
     bool resumed = app->resumed_for_error.erase(row.id) != 0;
     if (resumed) {
+        // One wait at a time: do not offer a second browser refresh while
+        // another download is waiting for its link.
+        if (refresh_wait_busy(app, app->window)) return;
         std::wstring page = row_source_page(row);
         std::wstring text = row.filename + L" failed to resume.\n\n" + detail;
         text += page.empty()
@@ -18018,6 +18054,8 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
                     for (const auto& key : history)
                         failed = !native.hide_history_entry(key) || failed;
                     for (long long id : ids) {
+                        if (refresh_wait_owns_task(app, id))
+                            stop_refresh_wait(app, false);
                         app->pending_removals.emplace(id, recycle);
                         app->pause_job(id);
                     }

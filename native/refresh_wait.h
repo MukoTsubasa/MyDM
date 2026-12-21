@@ -118,6 +118,10 @@ struct Wait {
     bool active = false;
 };
 
+// Only ONE interactive wait may exist at a time.  The UI owns the token
+// (Wait::active plus its window); this keeps the admission rule testable.
+inline bool can_start(const Wait& wait) { return !wait.active; }
+
 enum class Match { reject, different_page, uncertain, exact };
 
 inline bool same_page(const Wait& wait, const Offer& offer) {
