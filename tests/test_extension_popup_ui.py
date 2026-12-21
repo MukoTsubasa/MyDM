@@ -400,7 +400,8 @@ class ExtensionPopupUiTest(unittest.TestCase):
         self.assertNotIn("sizes.set(", content)
         # Active-file tracking keeps only the playing file's streams.
         for token in ("refreshActiveMedia", "belongsToActiveMedia", "mediaFileKey",
-                      "watchNavigation", "type: 'activeMedia'"):
+                      "mediaSourceOf", "source[src]", "watchNavigation",
+                      "type: 'activeMedia'"):
             self.assertIn(token, content)
         # Download always reveals the capture list when more than one file is
         # captured; it never toggles the list closed again.

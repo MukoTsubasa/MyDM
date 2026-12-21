@@ -1467,6 +1467,44 @@ public:
         }
         return true;
     }
+    // Redownload starts the SAME job over: segment checkpoints, resume
+    // identity and stale error/retry state are discarded and the job is
+    // queued again.  The known size/filename are kept as identity so a
+    // refreshed link can still be checked against the expected file.  The
+    // caller owns the filesystem side (partial and old target file).
+    bool restart_from_scratch(long long id) {
+        if (!db || !exec("BEGIN IMMEDIATE")) return false;
+        Row row = find(id);
+        if (row.id != id || row.status == L"downloading") {
+            exec("ROLLBACK");
+            return false;
+        }
+        sqlite3_stmt* st = nullptr;
+        bool ok = sql.sqlite3_prepare_v2(db,
+            "UPDATE native_jobs SET status='queued',done=0,validator='',"
+            "error_message='',error_code='',retry_count=0,next_retry_at=0,"
+            "resume_override=1,partial_path='',started_at=0,"
+            "last_attempt_at=0,prompt_kind='' "
+            "WHERE id=? AND status!='downloading'", -1, &st, nullptr) == SQLITE_OK;
+        if (ok) {
+            sql.sqlite3_bind_int64(st, 1, id);
+            ok = sql.sqlite3_step(st) == SQLITE_DONE &&
+                 sql.sqlite3_changes(db) == 1;
+        }
+        if (st) sql.sqlite3_finalize(st);
+        st = nullptr;
+        if (ok) ok = sql.sqlite3_prepare_v2(db,
+            "DELETE FROM native_segments WHERE job_id=?", -1, &st,
+            nullptr) == SQLITE_OK;
+        if (ok) {
+            sql.sqlite3_bind_int64(st, 1, id);
+            ok = sql.sqlite3_step(st) == SQLITE_DONE;
+        }
+        if (st) sql.sqlite3_finalize(st);
+        if (!ok) { exec("ROLLBACK"); return false; }
+        if (!exec("COMMIT")) { exec("ROLLBACK"); return false; }
+        return true;
+    }
     // Persisted one-job resume overrides for stopped queues, in queue order.
     std::vector<long long> override_ids() {
         std::vector<long long> ids;
@@ -6173,7 +6211,8 @@ bool probe_segment_source(const App* app, const Row& row, long long& total,
                            std::wstring& validator,
                            int* status_out = nullptr,
                            std::wstring* validator_out = nullptr,
-                           std::wstring* last_modified_out = nullptr);
+                           std::wstring* last_modified_out = nullptr,
+                           std::wstring* content_type_out = nullptr);
 
 // --- download_redirect wiring helpers (Tasks 2) ---------------------------
 // Stored captured headers are CRLF-delimited "Name: value" lines; the
@@ -6352,7 +6391,8 @@ bool pinned_transfer_probe(const App* app, const Row& row,
                             std::wstring* last_modified_out = nullptr,
                             long long probe_start = 0, long long probe_length = 1,
                             std::vector<char>* probe_body = nullptr,
-                            std::wstring* retry_after_out = nullptr) {
+                            std::wstring* retry_after_out = nullptr,
+                            std::wstring* content_type_out = nullptr) {
     std::wstring current = target;
     for (std::size_t hop = 0; hop <= http_parity::kMaxDownloadRedirectHops; ++hop) {
         unsigned status = 0;
@@ -6443,6 +6483,7 @@ bool pinned_transfer_probe(const App* app, const Row& row,
             return it == fields.end() ? std::wstring{} : wide(it->second);
         };
         if (retry_after_out) *retry_after_out = get("retry-after");
+        if (content_type_out) *content_type_out = get("content-type");
         validator = http_parity::select_validator(
             std::wstring_view(get("etag")),
             std::wstring_view(get("last-modified"))).value;
@@ -6487,14 +6528,16 @@ bool pinned_transfer_probe(const App* app, const Row& row,
 bool probe_segment_source(const App* app, const Row& row, long long& total,
                            std::wstring& validator, int* status_out,
                            std::wstring* validator_out,
-                           std::wstring* last_modified_out) {
+                           std::wstring* last_modified_out,
+                           std::wstring* content_type_out) {
     // An eligibility GET is a network request, not a harmless header check.
     // Reuse the same per-hop route attestation, full DNS validation, literal
     // dial and original-name TLS/Host as redirect-target reprobes. No
     // hostname-based fallback is permitted, even on a rejected 200/redirect.
     return pinned_transfer_probe(app, row, row.url, total, validator,
                                  status_out, validator_out, true,
-                                 last_modified_out);
+                                 last_modified_out, 0, 1, nullptr, nullptr,
+                                 content_type_out);
 }
 
 // Structured form of the eligibility probe. A failed probe says nothing about
@@ -9039,6 +9082,15 @@ struct RefreshPhaseGuard {
     }
 };
 
+// True while the interactive Refresh Address wait owns this job.  The wait
+// claims a browser capture or Add URL submission; the worker's silent
+// source-page scan must not race it and install its own candidate.
+bool refresh_wait_owns_task(App* app, long long id) {
+    if (!app) return false;
+    std::lock_guard<std::mutex> lock(app->refresh_wait_mutex);
+    return app->refresh_wait.active && app->refresh_wait.task_id == id;
+}
+
 bool refresh_expired_link(App* app, Row& row, Store& db, std::atomic<bool>& stop) {
     RefreshPhaseGuard refreshing(app, row.id);
     // The job's captured source page wins; the Referer header is the
@@ -9065,14 +9117,22 @@ bool refresh_expired_link(App* app, Row& row, Store& db, std::atomic<bool>& stop
     std::wstring best_url, best_validator;
     long long best_total = 0;
     bool have_best = false;
-    bool best_exact = false;
     std::tuple<int, int, int, std::string> best_score;
+    const link_parity::MediaClass expected_class =
+        link_parity::media_class_from_name(utf8(row.filename));
     int tried = 0;
     for (const auto& link : candidates) {
         if (stop || tried >= 6) break;
         std::wstring candidate = wide(link.url);
         if (!valid_url(candidate)) continue;
         if (candidate == row.url) continue;
+        // File details are part of the identity: a poster thumbnail or an
+        // HTML error page is never an "exact" replacement for the media,
+        // whatever its URL stem or byte count says.
+        link_parity::MediaClass url_class =
+            link_parity::media_class_from_name(link.url);
+        if (!link_parity::compatible_media_class(expected_class, url_class))
+            continue;
         ++tried;
         Row probe_row = row;
         probe_row.url = candidate;
@@ -9089,16 +9149,28 @@ bool refresh_expired_link(App* app, Row& row, Store& db, std::atomic<bool>& stop
             if (!cookie.empty()) probe_row.headers += L"Cookie: " + cookie + L"\r\n";
         }
         long long total = 0;
-        std::wstring validator;
-        if (!probe_segment_source(app, probe_row, total, validator)) continue;
+        std::wstring validator, content_type;
+        if (!probe_segment_source(app, probe_row, total, validator, nullptr,
+                                  nullptr, nullptr, &content_type))
+            continue;
+        const link_parity::MediaClass mime_class =
+            link_parity::media_class_from_mime(utf8(content_type));
+        if (!link_parity::compatible_media_class(expected_class, mime_class))
+            continue;
+        // A refreshed link must keep the known representation.  The old code
+        // let a fingerprint match override this, but the poster of a video
+        // shares its stem (".MP4.png" trimmed at ".mp4"), so that exception
+        // installed the thumbnail over the real partial.
+        if (row.size > 0 && total > 0 && total != row.size) continue;
         const bool exact = !expected.empty() &&
             link_parity::fingerprint(link.url) == expected;
-        const bool size_bad = row.size > 0 && total > 0 && total != row.size;
-        auto score = std::make_tuple(exact ? 0 : 1, size_bad ? 1 : 0,
-                                     link.quality, link.url);
+        // With no known size, only the same resource identity can prove the
+        // candidate is the media (never a same-looking poster or another
+        // video). A known size is the other acceptable proof.
+        if (row.size <= 0 && !exact) continue;
+        auto score = std::make_tuple(exact ? 0 : 1, 0, link.quality, link.url);
         if (!have_best || score < best_score) {
             have_best = true;
-            best_exact = exact;
             best_score = score;
             best_url = candidate;
             best_validator = validator;
@@ -9106,11 +9178,10 @@ bool refresh_expired_link(App* app, Row& row, Store& db, std::atomic<bool>& stop
         }
     }
     if (have_best && row.size > 0 && best_total > 0 &&
-        best_total != row.size && !best_exact) {
-        // No candidate reproduced the known representation and none is the
-        // same resource by fingerprint: installing an arbitrary quality
-        // would silently change the file. Fall through to the durable
-        // re-probe below instead.
+        best_total != row.size) {
+        // No candidate reproduced the known representation: installing an
+        // arbitrary quality would silently change the file. Fall through to
+        // the durable re-probe below instead.
         have_best = false;
     }
     if (!have_best) {
@@ -9119,9 +9190,13 @@ bool refresh_expired_link(App* app, Row& row, Store& db, std::atomic<bool>& stop
         // signed redirect. Probe it once; if it now answers with the same
         // total, the caller's retry re-requests it. No DB mutation here.
         long long total = 0;
-        std::wstring validator;
+        std::wstring validator, content_type;
         Row durable = row;
-        if (probe_segment_source(app, durable, total, validator) &&
+        if (probe_segment_source(app, durable, total, validator, nullptr,
+                                 nullptr, nullptr, &content_type) &&
+            link_parity::compatible_media_class(
+                expected_class,
+                link_parity::media_class_from_mime(utf8(content_type))) &&
             (!row.size || !total || total == row.size))
             return true;
         return false;
@@ -9345,8 +9420,14 @@ void run_download(App* app, long long id, std::atomic<bool>& stop) {
     Row row = db.find(id);
     if (row.status == L"error" && !app->shutdown && !stop &&
         (row.error_code == L"NEEDS_REFRESH" || row.error_code == L"AUTH_REQUIRED") &&
+        !refresh_wait_owns_task(app, id) &&
         refresh_expired_link(app, row, db, stop))
         run_download_once(app, id, stop);
+    // A redownload keeps the replaced file as a recoverable backup until the
+    // new transfer is safely published.
+    Row final_row = db.find(id);
+    if (final_row.status == L"completed")
+        DeleteFileW((final_row.path + L".redownload-old").c_str());
     app->stop_trace(id);
 }
 
@@ -12175,17 +12256,29 @@ bool refresh_wait_reserves(App* app, long long id, const Row& row) {
     if (app->refresh_rejected.count(id)) return false;
     return refresh_wait::reserve_from_auto_start(
         app->refresh_wait, id, utf8(row.source_url),
-        utf8(header_value(row.headers, L"Referer")));
+        utf8(header_value(row.headers, L"Referer")), std::string_view{},
+        utf8(row.filename), row.size > 0 ? row.size : -1);
 }
 
 bool confirm_refresh_capture(App* app, const refresh_wait::Wait& wait,
-                             const std::wstring& received) {
+                             const std::wstring& received,
+                             long long received_size = -1,
+                             bool different_page = false) {
     std::wstring expected = wait.expected_filename.empty()
         ? std::wstring(L"(unknown name)") : wide(wait.expected_filename);
+    auto size_text = [](long long size) {
+        return size > 0 ? format_size_py(size) : std::wstring(L"unknown");
+    };
     std::wstring text =
         L"Is this the new address for your expired download?\n\n"
-        L"Expected: " + expected + L"\nReceived: " +
-        (received.empty() ? std::wstring(L"(unknown name)") : received);
+        L"Expected: " + expected + L" (" + size_text(wait.expected_size) +
+        L")\nReceived: " +
+        (received.empty() ? std::wstring(L"(unknown name)") : received) +
+        L" (" + size_text(received_size) + L")";
+    if (different_page)
+        text += L"\n\nThe new capture comes from a different web page.";
+    text += L"\n\nYes starts the download with this address. "
+            L"No keeps waiting for another capture.";
     return MessageBoxW(app->window, text.c_str(), L"Waiting for new data",
                        MB_YESNO | MB_ICONQUESTION) == IDYES;
 }
@@ -12298,6 +12391,7 @@ void scan_refresh_candidates(App* app) {
             offer.file_size = row.size > 0 ? row.size : -1;
             offer.row_id = row.id;
             offer.created_at = row.created_at;
+            offer.manual = row.origin == L"manual";
             if (refresh_wait::match(wait, offer) == refresh_wait::Match::reject)
                 continue;
             candidate = row;
@@ -12305,14 +12399,22 @@ void scan_refresh_candidates(App* app) {
             break;
         }
         if (!found) break;
+        const refresh_wait::Match kind = refresh_wait::match(wait, offer);
         bool accept = refresh_wait::auto_accept(wait, offer) ||
-                      confirm_refresh_capture(app, wait, candidate.filename);
+                      (kind != refresh_wait::Match::reject &&
+                       confirm_refresh_capture(
+                           app, wait, candidate.filename, offer.file_size,
+                           kind == refresh_wait::Match::different_page));
         if (accept) {
             accept_refresh_offer(app, candidate);
             break;
         }
         app->refresh_rejected.insert(candidate.id);
-        advance_queue(app);  // a rejected row is an ordinary download again
+        // No keeps waiting: park the row instead of starting it as an
+        // ordinary download, so a mismatched capture (for example a video's
+        // poster thumbnail) can never override the job being refreshed.
+        db.update(candidate.id, "paused", candidate.done, candidate.size);
+        advance_queue(app);
         app->refresh();
     }
     app->refresh_wait_scanning = false;
@@ -13747,6 +13849,9 @@ void prompt_for_awaiting_rows(App* app) {
     for (const Row& row : awaiting) {
         if (app->prompt_queue.contains(row.id) ||
             app->prompting_ids.count(row.id)) continue;
+        // A refresh capture waits for its Yes/No claim, never a File Info
+        // dialog that would start it as a separate download.
+        if (refresh_wait_reserves(app, row.id, row)) continue;
         auto model = load_prompt_settings(store);
         std::wstring dest_dir =
             row.path.substr(0, row.path.find_last_of(L'\\'));
@@ -15695,12 +15800,18 @@ void show_download_error(App* app, const Row& row) {
     std::wstring detail = row.error_message.empty()
         ? L"The download could not be completed." : row.error_message;
     bool resumed = app->resumed_for_error.erase(row.id) != 0;
-    if (resumed && !row_source_page(row).empty()) {
-        std::wstring text = row.filename + L" failed to resume.\n\n" + detail +
-            L"\n\nRefresh its download address from the original page?";
+    if (resumed) {
+        std::wstring page = row_source_page(row);
+        std::wstring text = row.filename + L" failed to resume.\n\n" + detail;
+        text += page.empty()
+            ? L"\n\nNo original web page is saved. Refresh its download "
+              L"address in the browser anyway?"
+            : L"\n\nRefresh its download address from the original page?";
         if (MessageBoxW(app->window, text.c_str(), L"Download failed",
                         MB_YESNO | MB_ICONWARNING) == IDYES)
-            request_refresh_address(app, app->window, row, false);
+            // prompt_source=true: a job without a saved page asks for it so
+            // the browser refresh is still possible (Redownload included).
+            request_refresh_address(app, app->window, row, true);
         return;
     }
     MessageBoxW(app->window,
@@ -16685,10 +16796,11 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
             app->reap();
             finish_download_removals(app);
             app->refresh();
-            prompt_for_awaiting_rows(app);
-            // Discover matching new rows before the queue runs, so claim and
-            // reservation observe the same state.
+            // Discover matching new rows before the File Info prompt or the
+            // queue runs, so a refresh capture is claimed by its wait and
+            // never opens as an unrelated download first.
             scan_refresh_candidates(app);
+            prompt_for_awaiting_rows(app);
             advance_queue(app);
             return 0;
         case WM_COMMAND:
@@ -17228,42 +17340,51 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
                 if (!selected_row || selected_row->legacy ||
                     app->is_running(selected_row->id) ||
                     selected_row->status == L"downloading" ||
-                    selected_row->status == L"awaiting") return 0;
-                Row old = *selected_row;
+                    selected_row->status == L"awaiting" ||
+                    selected_row->status == L"queued") return 0;
+                Row row = *selected_row;
                 Store native(app->native_path);
-                if (!native.remove(old.id)) {
-                    MessageBoxW(hwnd, L"Could not remove the old entry.",
+                if (!native.valid()) return 0;
+                // Redownload is a fresh start, not a resume: a stale Refresh
+                // Address wait for this job is abandoned silently and the old
+                // partial cannot be adopted by the restarted job.
+                stop_refresh_wait(app, false);
+                std::wstring partial = s8_operable_partial(app, native, row);
+                if (!partial.empty()) DeleteFileW(partial.c_str());
+                // A completed file would collide when the new download is
+                // published. Move it aside first; a successful redownload
+                // deletes the backup, a failed one leaves it recoverable.
+                std::wstring backup = row.path + L".redownload-old";
+                if (GetFileAttributesW(row.path.c_str()) != INVALID_FILE_ATTRIBUTES) {
+                    if (!MoveFileExW(row.path.c_str(), backup.c_str(),
+                                     MOVEFILE_REPLACE_EXISTING)) {
+                        MessageBoxW(hwnd,
+                            L"The existing file is in use and cannot be replaced.",
+                            L"MyDM", MB_ICONERROR);
+                        return 0;
+                    }
+                }
+                if (!native.restart_from_scratch(row.id)) {
+                    if (GetFileAttributesW(backup.c_str()) !=
+                        INVALID_FILE_ATTRIBUTES)
+                        MoveFileExW(backup.c_str(), row.path.c_str(),
+                                    MOVEFILE_REPLACE_EXISTING);
+                    MessageBoxW(hwnd, L"Could not restart the download.",
                                 L"MyDM", MB_ICONERROR);
                     return 0;
                 }
-                Row row;
-                row.url = old.url;
-                row.headers = old.headers;
-                row.threads = old.threads;
-                row.queue = old.queue;
-                row.speed_limit = old.speed_limit;
-                row.description = old.description;
-                row.source_url = old.source_url;
-                row.category = old.category;
-                row.origin = old.origin;
-                std::wstring folder =
-                    old.path.substr(0, old.path.find_last_of(L'\\'));
-                if (folder.empty()) folder = app->folder;
-                row.path = unique_output(native, folder, old.filename);
-                if (row.path.empty()) return 0;
-                row.filename =
-                    row.path.substr(row.path.find_last_of(L'\\') + 1);
-                long long id = native.add(row);
-                if (!id) return 0;
-                // Python _redownload marks the replacement as resumed so a
-                // failure can offer to refresh its address.
-                app->resumed_for_error.insert(id);
-                app->error_shown.erase(id);
-                if (native.request_start(id)) {
+                // The old signed hint may already be expired: resolve the
+                // durable URL again through the normal refresh path.
+                clear_signed_hint(native, row.id);
+                // Same resume/refresh contract as any explicit start: a
+                // failure offers to refresh the address from its page.
+                app->resumed_for_error.insert(row.id);
+                app->error_shown.erase(row.id);
+                if (native.request_start(row.id)) {
                     bool running = false;
                     for (const auto& info : native.queues())
                         if (info.name == row.queue) running = info.running;
-                    if (!running) app->resume_override.insert(id);
+                    if (!running) app->resume_override.insert(row.id);
                     app->queue_running = true;
                 }
                 app->refresh();

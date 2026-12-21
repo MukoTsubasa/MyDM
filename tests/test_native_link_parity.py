@@ -276,6 +276,17 @@ class NativeLinkParityTests(unittest.TestCase):
         self.assertEqual(self.cpp("same", durable, fresh), "1")
         self.assertEqual(self.cpp("same", durable, other), "0")
 
+    def test_thumbnail_never_fingerprints_as_its_video(self):
+        # The extension bug that let a poster overwrite a video: trimming at
+        # the first ".mp4" made "IMG_3188.MP4.png" identical to the media.
+        video = ("https://cdn.test/storage/media/IMG_3188-mjRHftpY.MP4"
+                 "?token=abc&ex=1")
+        thumb = "https://static.cdn.test/thumbs/IMG_3188-mjRHftpY.MP4.png"
+        self.assertEqual(self.cpp("fingerprint", video), "IMG_3188-mjRHftpY")
+        self.assertNotEqual(self.cpp("fingerprint", thumb),
+                            self.cpp("fingerprint", video))
+        self.assertEqual(self.cpp("same", video, thumb), "0")
+
     def test_discovery_dedup_and_ranking(self):
         page = """
             video_url: 'https://cdn.test/default?acctoken=YWJj',

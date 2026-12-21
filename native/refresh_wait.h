@@ -118,7 +118,7 @@ struct Wait {
     bool active = false;
 };
 
-enum class Match { reject, uncertain, exact };
+enum class Match { reject, different_page, uncertain, exact };
 
 inline bool same_page(const Wait& wait, const Offer& offer) {
     if (!wait.active || wait.page_key.empty()) return false;
@@ -127,8 +127,22 @@ inline bool same_page(const Wait& wait, const Offer& offer) {
            page_key(offer.referer) == wait.page_key;
 }
 
+// A capture from ANOTHER page is still worth asking about when it plausibly
+// belongs to the same file: the same (case-folded) name or the same known
+// byte size.  Everything else is unrelated and stays a separate download.
+inline bool same_file_details(const Wait& wait, std::string_view filename,
+                              long long file_size) {
+    const std::string name = fold_name(filename);
+    const std::string expected = fold_name(wait.expected_filename);
+    if (!name.empty() && !expected.empty() && name == expected) return true;
+    return wait.expected_size > 0 && file_size == wait.expected_size;
+}
+
+inline bool same_file_family(const Wait& wait, const Offer& offer) {
+    return same_file_details(wait, offer.filename, offer.file_size);
+}
+
 inline Match match(const Wait& wait, const Offer& offer) {
-    if (!same_page(wait, offer)) return Match::reject;
     // Rows that existed before the wait began are not candidates, even when
     // their page matches: the user is waiting for NEW data.  INTEGER PRIMARY
     // KEY can reuse a deleted maximum id, so a row at or below the id
@@ -139,6 +153,16 @@ inline Match match(const Wait& wait, const Offer& offer) {
                             offer.created_at > wait.max_created_at;
         if (!reused_newer) return Match::reject;
     }
+    if (!same_page(wait, offer)) {
+        // A manual Add URL submission is explicitly initiated by the user; it
+        // has no browser page, so the file details (or an empty wait page) are
+        // what link it to the wait.
+        if (offer.manual && (same_file_family(wait, offer) ||
+                             wait.page_key.empty()))
+            return Match::uncertain;
+        if (same_file_family(wait, offer)) return Match::different_page;
+        return Match::reject;
+    }
     std::string name = fold_name(offer.filename);
     std::string expected = fold_name(wait.expected_filename);
     if (!name.empty() && !expected.empty() && name == expected &&
@@ -148,7 +172,8 @@ inline Match match(const Wait& wait, const Offer& offer) {
     return Match::uncertain;
 }
 
-// Exact replacements are accepted without a prompt; every other page match
+// Exact replacements are accepted without a prompt; every other plausible
+// match (same page with other details, or another page with the same file)
 // asks the user; unrelated captures are rejected and stay separate.
 inline bool auto_accept(const Wait& wait, const Offer& offer) {
     return match(wait, offer) == Match::exact;
@@ -160,11 +185,19 @@ inline bool auto_accept(const Wait& wait, const Offer& offer) {
 // refreshed.
 inline bool reserve_from_auto_start(const Wait& wait, long long row_id,
                                     std::string_view source_url,
-                                    std::string_view referer) {
-    if (!wait.active || wait.page_key.empty() || row_id <= wait.max_id)
-        return false;
-    return page_key(source_url) == wait.page_key ||
-           page_key(referer) == wait.page_key;
+                                    std::string_view referer,
+                                    std::string_view tab_url = {},
+                                    std::string_view filename = {},
+                                    long long file_size = -1) {
+    if (!wait.active || row_id <= wait.max_id) return false;
+    if (page_key(source_url) == wait.page_key ||
+        page_key(referer) == wait.page_key ||
+        page_key(tab_url) == wait.page_key)
+        return true;
+    // A new capture from another page whose file details match the job being
+    // refreshed may be its replacement: hold it for the user's Yes/No prompt
+    // instead of letting it start (and overwrite the job) on its own.
+    return same_file_details(wait, filename, file_size);
 }
 
 inline bool timeout_expired(unsigned long long started_ms,

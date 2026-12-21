@@ -1232,6 +1232,41 @@ test('active-file capture list keeps qualities, dedupes, ignores unrelated media
   assert.equal((await list()).length, 0, 'navigation clears the capture list');
 });
 
+test('same CDN directory keeps different files apart on one element', async () => {
+  // File-host style: every video comes from one /storage/media directory, so
+  // a file switch on the same <video> element must reset the list instead of
+  // merging two unrelated files.
+  const env = makeEnv();
+  await env.tick();
+  const list = async () => (await env.fireMessage({ type: 'captureList', tabId: 9 })).items;
+  await env.fireMessage(
+    { type: 'activeMedia', url: 'https://cdn.test/storage/media/IMG_3188.mp4?token=1', elementKey: 'v1' },
+    { tab: { id: 9 } });
+  let items = await list();
+  assert.deepEqual(Array.from(items, (i) => i.filename), ['IMG_3188.mp4']);
+  await env.fireMessage(
+    { type: 'activeMedia', url: 'https://cdn.test/storage/media/IMG_3250.mp4?token=2', elementKey: 'v1' },
+    { tab: { id: 9 } });
+  items = await list();
+  assert.deepEqual(Array.from(items, (i) => i.filename), ['IMG_3250.mp4'],
+    'a different file in the same directory starts a fresh capture list');
+});
+
+test('a re-signed address replaces the stale same-quality capture', async () => {
+  const env = makeEnv();
+  await env.tick();
+  const list = async () => (await env.fireMessage({ type: 'captureList', tabId: 11 })).items;
+  await env.fireMessage(
+    { type: 'activeMedia', url: 'https://cdn.test/storage/media/movie.mp4?token=old', elementKey: 'v1' },
+    { tab: { id: 11 } });
+  await env.fireMessage(
+    { type: 'activeMedia', url: 'https://cdn.test/storage/media/movie.mp4?token=new', elementKey: 'v1' },
+    { tab: { id: 11 } });
+  const items = await list();
+  assert.equal(items.length, 1, JSON.stringify(items));
+  assert.match(items[0].url, /token=new/, 'the fresh signed address wins');
+});
+
 test('capture-list eviction keeps seen keys for other qualities of the same URL', () => {
   const env = makeEnv();
   const list = { entries: [], seen: new Set() };

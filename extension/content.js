@@ -162,8 +162,10 @@
     return m ? m[2] + 'p' : '';
   }
 
-  // Quality variants of one file share this key; other directories/origins
-  // (background or ad players) do not.
+  // Quality variants of one file share this key; other files in the same CDN
+  // directory do not.  A file host can keep many files side by side under one
+  // /storage/media directory, so the directory alone is not an identity: keep
+  // the quality-stripped file stem as well.
   function mediaFileKey(url) {
     try {
       const u = new URL(String(url || ''), location.href);
@@ -171,11 +173,11 @@
       const QUALITY = /(?:\d{3,4}p|\d{3,4}x\d{3,4}|\d{3,4}kbps)/gi;
       const path = u.pathname.replace(/\/+$/, '');
       const slash = path.lastIndexOf('/');
-      // Directory only: quality variants (and master/variant playlists) of
-      // one file usually share it; another origin or media directory does not.
-      const dir = (slash >= 0 ? path.slice(0, slash) : '')
-        .replace(QUALITY, '').replace(/\/+/g, '/').replace(/\/+$/, '');
-      return u.origin + dir;
+      const rawDir = slash >= 0 ? path.slice(0, slash) : '';
+      const rawName = slash >= 0 ? path.slice(slash + 1) : path;
+      const dir = rawDir.replace(QUALITY, '').replace(/\/+/g, '/').replace(/\/+$/, '');
+      const stem = rawName.replace(QUALITY, '').replace(/\.[a-z0-9]{1,5}$/i, '');
+      return u.origin + dir + '|' + stem;
     } catch (e) { return ''; }
   }
 
@@ -186,6 +188,20 @@
     } catch (e) { return 0; }
   }
 
+  // A video can expose its current stream only through a <source> child (some
+  // players create <video><source src=...></video> before playback).
+  // currentSrc/src on the parent stay empty until the resource is selected.
+  function mediaSourceOf(el) {
+    if (!el) return '';
+    const direct = el.currentSrc || el.src || '';
+    if (direct) return direct;
+    try {
+      const source = el.querySelector && el.querySelector('source[src]');
+      if (source) return source.src || source.getAttribute('src') || '';
+    } catch (e) { /* ignore */ }
+    return '';
+  }
+
   // Pick the element the user is actually watching: a playing one, video
   // before audio, largest and unmuted first.  With nothing playing only a
   // single media element is unambiguous; several paused ones are not.
@@ -193,7 +209,7 @@
     let list = [];
     try { list = Array.prototype.slice.call(document.querySelectorAll('video,audio')); }
     catch (e) { /* ignore */ }
-    list = list.filter((el) => el && (el.currentSrc || el.src));
+    list = list.filter((el) => el && mediaSourceOf(el));
     if (!list.length) return null;
     const playing = list.filter((el) => !el.paused && !el.ended && el.readyState >= 2);
     const pool = playing.length ? playing : (list.length === 1 ? list : []);
@@ -231,7 +247,7 @@
 
   function refreshActiveMedia(force) {
     const el = playingMediaElement();
-    const src = el ? (el.currentSrc || el.src || '') : '';
+    const src = el ? mediaSourceOf(el) : '';
     const key = el ? mediaElementKey(el) : '';
     const fileKey = src ? mediaFileKey(src) : '';
     const prev = activeMedia;

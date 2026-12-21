@@ -873,9 +873,12 @@ inline FileInfoDialogResult show_file_info_dialog(
     int x = 0, y = 0;
     detail::centered_position(parent, width, height, x, y);
     HWND dialog = CreateWindowExW(
-        WS_EX_DLGMODALFRAME, L"MyDMNativeFileInfoDialog", L"Download File Info",
+        // File Info is an independent taskbar window like Download status:
+        // WS_EX_APPWINDOW gives it its own button and no owner means the main
+        // GUI can never keep it permanently on top (or bury it).
+        WS_EX_APPWINDOW, L"MyDMNativeFileInfoDialog", L"Download File Info",
         WS_POPUPWINDOW | WS_DLGFRAME | WS_CLIPSIBLINGS | WS_SYSMENU, x, y,
-        width, height, parent, nullptr, GetModuleHandleW(nullptr), &state);
+        width, height, nullptr, nullptr, GetModuleHandleW(nullptr), &state);
     if (!dialog) return fallback;
     dialog_layout::fit(dialog, parent, 680, client_height);
     native_theme_controls::apply(dialog,

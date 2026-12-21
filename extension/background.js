@@ -1319,8 +1319,9 @@ function mediaQuality(url) {
   return m ? m[2] + 'p' : '';
 }
 
-// A file key ignores quality tokens and the file name, so 480p/720p variants
-// of one movie compare equal while a different directory/origin does not.
+// A file key ignores quality tokens and the media extension, so 480p/720p
+// variants of one movie compare equal while two different files in the same
+// CDN directory do not.
 function mediaFileKey(url) {
   try {
     const u = new URL(String(url || ''));
@@ -1328,11 +1329,14 @@ function mediaFileKey(url) {
     const QUALITY = /(?:\d{3,4}p|\d{3,4}x\d{3,4}|\d{3,4}kbps)/gi;
     const path = u.pathname.replace(/\/+$/, '');
     const slash = path.lastIndexOf('/');
-    // Directory only: quality variants (and master/variant playlists) of one
-    // file usually share it, while another origin or media directory does not.
-    const dir = (slash >= 0 ? path.slice(0, slash) : '')
-      .replace(QUALITY, '').replace(/\/+/g, '/').replace(/\/+$/, '');
-    return u.origin + dir;
+    // Keep the quality-stripped file stem too: a CDN directory can host many
+    // unrelated files (file-host /storage/media), so directory alone would
+    // merge every video on the site into one capture list.
+    const rawDir = slash >= 0 ? path.slice(0, slash) : '';
+    const rawName = slash >= 0 ? path.slice(slash + 1) : path;
+    const dir = rawDir.replace(QUALITY, '').replace(/\/+/g, '/').replace(/\/+$/, '');
+    const stem = rawName.replace(QUALITY, '').replace(/\.[a-z0-9]{1,5}$/i, '');
+    return u.origin + dir + '|' + stem;
   } catch (e) { return ''; }
 }
 
@@ -1374,7 +1378,14 @@ function offerCapture(tabId, url, meta) {
   }
   if (!list.fileKey && (active.fileKey || fileKey)) list.fileKey = active.fileKey || fileKey;
   if (list.seen.has(dedupe)) return null;
-  list.seen.add(dedupe);
+  // A new signed address for an already listed quality replaces the old
+  // (possibly expired) one instead of piling up stale variants.  Other
+  // qualities of the same file stay in the list.
+  const family = list.fileKey || fileKey;
+  if (family) {
+    list.entries = list.entries.filter(
+      (entry) => !(entry.quality === quality && mediaFileKey(entry.url) === family));
+  }
   list.entries.push({
     url: u.href,
     quality,

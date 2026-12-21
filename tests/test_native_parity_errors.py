@@ -253,11 +253,13 @@ class SourceInvariantTests(unittest.TestCase):
         self.assertIn("app->error_shown.count(row.id)", show)
         self.assertIn("app->error_shown.insert(row.id)", show)
         self.assertIn("app->resumed_for_error.erase(row.id)", show)
-        # Ordinary error unless the job was explicitly resumed and a source
-        # page exists; Yes reuses the Refresh Address command path.
-        self.assertIn("resumed && !row_source_page(row).empty()", show)
+        # Ordinary error unless the job was explicitly resumed; Yes reuses
+        # the Refresh Address command path, asking for a page when none was
+        # saved (so a Redownload can always fall back to the browser).
+        self.assertIn("if (resumed)", show)
+        self.assertIn("row_source_page(row)", show)
         self.assertIn("MB_YESNO", show)
-        self.assertIn("request_refresh_address(app, app->window, row, false)",
+        self.assertIn("request_refresh_address(app, app->window, row, true)",
                       show)
         self.assertIn("MB_ICONERROR", show)
 
@@ -280,7 +282,7 @@ class SourceInvariantTests(unittest.TestCase):
         # marker is consumed by the one-time error popup through that path, and
         # no manual HTML-scan worker remains.
         self.assertIn("show_download_error(", self.text)
-        self.assertIn("request_refresh_address(app, app->window, row, false)",
+        self.assertIn("request_refresh_address(app, app->window, row, true)",
                       self.text)
         self.assertNotIn("manual_refresh_worker", self.text)
 

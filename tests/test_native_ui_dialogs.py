@@ -270,6 +270,23 @@ class NativeUiDialogsTests(unittest.TestCase):
     def test_file_info_acceptance_mapping(self):
         self.check("file_info_acceptance")
 
+    def test_file_info_is_an_independent_taskbar_window(self):
+        text = (ROOT / "native" / "ui_dialogs.h").read_text(encoding="utf-8")
+        begin = text.index(
+            "inline FileInfoDialogResult show_file_info_dialog(\n"
+            "        HWND parent, const FileInfoDialogInput& input)")
+        body = text[begin:text.index(
+            "inline FileInfoDialogResult show_file_info_dialog(", begin + 10)]
+        # Same independent-window rule as Download status: own taskbar
+        # button, no owner that would keep it above the main GUI.
+        self.assertIn("WS_EX_APPWINDOW", body)
+        self.assertIn('L"MyDMNativeFileInfoDialog"', body)
+        self.assertIn("nullptr, nullptr, GetModuleHandleW", body)
+        self.assertIn("detail::run_modal(parent, dialog, false)", body)
+        # Placement still uses the main window (and falls back to the
+        # monitor when it is minimized).
+        self.assertIn("detail::centered_position(parent,", body)
+
     def test_header_structure_no_store_no_messagebox(self):
         text = (ROOT / "native" / "ui_dialogs.h").read_text(encoding="utf-8")
         low = text.lower()

@@ -89,7 +89,20 @@ int main() {
     wrong.source_url = "https://other.example/download";
     wrong.tab_url = "https://other.example/";
     wrong.referer = "https://other.example/";
-    check(match(wait, wrong) == Match::reject, "wrong page rejected");
+    check(match(wait, wrong) == Match::different_page,
+          "different page with same details asks");
+    Offer unrelated = wrong;
+    unrelated.filename = "other.mkv";
+    unrelated.file_size = 42;
+    check(match(wait, unrelated) == Match::reject,
+          "unrelated capture rejected");
+    Offer manual = offer;
+    manual.source_url.clear();
+    manual.tab_url.clear();
+    manual.referer.clear();
+    manual.manual = true;
+    check(match(wait, manual) == Match::uncertain,
+          "manual Add URL with same details asks");
 
     Offer old = offer;
     old.row_id = 5;
@@ -138,9 +151,9 @@ int main() {
 
     // A rejected offer must not end the wait: the next matching one claims.
     int claimed = 0;
-    for (const Offer& candidate : {wrong, offer}) {
+    for (const Offer& candidate : {unrelated, offer}) {
         if (match(wait, candidate) == Match::reject) continue;
-        ++claimed;
+        if (auto_accept(wait, candidate)) ++claimed;
     }
     check(claimed == 1, "reject continues waiting");
     check(wait.active, "wait stays active after rejection");
@@ -148,10 +161,19 @@ int main() {
     // Reservation from auto-start.
     check(reserve_from_auto_start(wait, 11, "https://site.example/download",
                                   ""), "new matching row reserved");
+    check(reserve_from_auto_start(wait, 11, "", "",
+                                  "https://site.example/download"),
+          "tab page reserved");
     check(!reserve_from_auto_start(wait, 10, "https://site.example/download",
                                    ""), "old job not reserved");
     check(!reserve_from_auto_start(wait, 11, "https://other.example/", ""),
           "unrelated row not reserved");
+    check(reserve_from_auto_start(wait, 11, "https://other.example/", "",
+                                  "", "movie.mkv", 1000),
+          "same file details from another page reserved");
+    check(!reserve_from_auto_start(wait, 11, "https://other.example/", "",
+                                   "", "other.mkv", 42),
+          "unrelated details not reserved");
     check(reserve_from_auto_start(wait, 11, "",
                                   "https://site.example/download"),
           "referer reserved");
@@ -345,9 +367,12 @@ class RefreshWorkflowSourceTests(unittest.TestCase):
         self.assertIn("app->prompt_queue.contains(row.id)", self.scan)
         self.assertIn("offer.created_at = row.created_at;", self.scan)
         self.assertIn("refresh_wait::auto_accept(wait, offer)", self.scan)
-        self.assertIn("confirm_refresh_capture(app, wait, candidate.filename)",
-                      self.scan)
+        self.assertIn("confirm_refresh_capture(", self.scan)
+        self.assertIn("candidate.filename, offer.file_size", self.scan)
+        self.assertIn("refresh_wait::Match::different_page", self.scan)
         self.assertIn("accept_refresh_offer(app, candidate)", self.scan)
+        # No parks the row and keeps waiting instead of starting it.
+        self.assertIn('db.update(candidate.id, "paused"', self.scan)
 
     def test_stop_reports_no_replacement_without_discarding_rows(self):
         self.assertIn("No replacement address was found", self.stop)
@@ -366,6 +391,15 @@ class RefreshWorkflowSourceTests(unittest.TestCase):
     def test_startup_clears_legacy_wait_state(self):
         self.assertIn("if (store.valid()) clear_refresh_wait_settings(store);",
                       self.text)
+
+    def test_wait_claims_before_the_file_info_prompt(self):
+        updated = slice_between(self.text, "case WM_UPDATED:",
+                                "case WM_COMMAND:")
+        self.assertLess(updated.index("scan_refresh_candidates(app);"),
+                        updated.index("prompt_for_awaiting_rows(app);"))
+        prompt = slice_between(self.text, "void prompt_for_awaiting_rows(App* app) {",
+                               "LRESULT CALLBACK")
+        self.assertIn("refresh_wait_reserves(app, row.id, row)", prompt)
 
 
 @unittest.skipUnless(EXE.is_file(), "MYDM_NATIVE_TEST_EXE is not built")

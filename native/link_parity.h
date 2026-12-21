@@ -698,9 +698,17 @@ inline std::string fingerprint(std::string_view url) {
     size_t slash = path.find_last_of('/');
     std::string stem = path.substr(slash == path.npos ? 0 : slash + 1);
     std::string lower = detail::lowercase(stem);
+    // Only a media extension at the END identifies the resource.  A thumbnail
+    // such as "IMG_3188.MP4.png" must not fingerprint as the video it belongs
+    // to: trimming from the first ".mp4" made a poster image an "exact"
+    // refresh replacement for the media link and overwrote the partial.
     for (const char* ext : {".mp4", ".webm", ".mkv", ".m3u8", ".mpd"}) {
-        size_t pos = lower.find(ext);
-        if (pos != lower.npos) { stem.resize(pos); break; }
+        const size_t length = std::char_traits<char>::length(ext);
+        if (lower.size() > length &&
+            lower.compare(lower.size() - length, length, ext) == 0) {
+            stem.resize(stem.size() - length);
+            break;
+        }
     }
     return stem;
 }
@@ -712,6 +720,60 @@ inline bool same_resource_candidate(std::string_view durable,
                                     std::string_view candidate) {
     std::string a = fingerprint(durable), b = fingerprint(candidate);
     return !a.empty() && a == b;
+}
+
+// Coarse media class used to reject a refreshed candidate that is plainly a
+// different kind of object (the video's poster thumbnail, an HTML error
+// page) even when its URL stem or byte count happens to look familiar.
+enum class MediaClass { unknown, video, audio, image, text, other };
+
+inline MediaClass media_class_from_mime(std::string_view raw) {
+    std::string mime = detail::lowercase(detail::trim(
+        std::string(raw.substr(0, raw.find(';')))));
+    if (mime.empty()) return MediaClass::unknown;
+    if (detail::starts(mime, "video/") ||
+        mime.find("mpegurl") != std::string::npos ||
+        mime.find("dash+xml") != std::string::npos) return MediaClass::video;
+    if (detail::starts(mime, "audio/")) return MediaClass::audio;
+    if (detail::starts(mime, "image/")) return MediaClass::image;
+    if (detail::starts(mime, "text/") || mime == "application/json" ||
+        mime == "application/xml" ||
+        mime.find("javascript") != std::string::npos) return MediaClass::text;
+    if (mime == "application/octet-stream" ||
+        mime == "binary/octet-stream") return MediaClass::unknown;
+    return MediaClass::other;
+}
+
+inline MediaClass media_class_from_name(std::string_view raw) {
+    std::string name = detail::lowercase(std::string(raw));
+    if (size_t query = name.find_first_of("?#"); query != std::string::npos)
+        name.resize(query);
+    size_t slash = name.find_last_of("/\\");
+    if (slash != std::string::npos) name.erase(0, slash + 1);
+    size_t dot = name.find_last_of('.');
+    if (dot == std::string::npos) return MediaClass::unknown;
+    std::string ext = name.substr(dot + 1);
+    for (const char* value : {"mp4", "webm", "mkv", "mov", "avi", "flv",
+                              "m4v", "ts", "m3u8", "mpd"})
+        if (ext == value) return MediaClass::video;
+    for (const char* value : {"mp3", "m4a", "wav", "ogg", "flac", "aac",
+                              "opus"})
+        if (ext == value) return MediaClass::audio;
+    for (const char* value : {"png", "jpg", "jpeg", "gif", "webp", "bmp",
+                              "ico", "avif", "svg"})
+        if (ext == value) return MediaClass::image;
+    for (const char* value : {"html", "htm", "txt", "json", "xml", "js",
+                              "css"})
+        if (ext == value) return MediaClass::text;
+    return MediaClass::other;
+}
+
+// Unknown on either side is "cannot prove they differ": never reject on a
+// missing signal.  A known class must agree exactly.
+inline bool compatible_media_class(MediaClass expected, MediaClass candidate) {
+    if (expected == MediaClass::unknown || candidate == MediaClass::unknown)
+        return true;
+    return expected == candidate;
 }
 
 inline bool media_hint(std::string_view url) {
