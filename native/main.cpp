@@ -5571,7 +5571,10 @@ void apply_ui_font(App* app) {
 struct DoneState {
     App* app;
     std::wstring path, filename, size_text;
+    std::wstring url;             // source address shown in the framed field
+    std::wstring downloaded_line; // "Downloaded <size> (<bytes> Bytes)"
     std::wstring checksum_result;  // "<algo>:<hex>" stamp, may be empty
+    HICON icon = nullptr;          // shell file/folder icon, destroyed on exit
     int dpi = 96;                  // per-monitor DPI used to lay out the popup
 };
 
@@ -5590,66 +5593,80 @@ LRESULT CALLBACK done_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
         HFONT bold = ui_font(true);
         const int dpi = state ? state->dpi : dpi_for_window(hwnd);
         auto px = [dpi](int n) { return px_at(n, dpi); };
-        auto add_static = [&](const wchar_t* text, int y, int h, HFONT use) {
-            HWND control = CreateWindowW(L"STATIC", text,
-                WS_CHILD | WS_VISIBLE, px(12), px(y), px(316), px(h), hwnd,
-                nullptr, nullptr, nullptr);
-            SendMessageW(control, WM_SETFONT, reinterpret_cast<WPARAM>(use), TRUE);
+        auto add = [&](const wchar_t* klass, const wchar_t* text, DWORD style,
+                       int x, int y, int w, int h, int id, HFONT use,
+                       DWORD ex = 0) {
+            HWND control = CreateWindowExW(ex, klass, text,
+                WS_CHILD | WS_VISIBLE | style, px(x), px(y), px(w), px(h),
+                hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)),
+                nullptr, nullptr);
+            if (control && use)
+                SendMessageW(control, WM_SETFONT,
+                             reinterpret_cast<WPARAM>(use), TRUE);
             return control;
         };
-        add_static(L"\u2713  Download complete", 10, 20, bold);
-        add_static(state->filename.c_str(), 34, 20, font);
-        add_static(state->size_text.c_str(), 56, 18, font);
-        add_static(state->path.c_str(), 76, 18, font);
-        // Python row 1: Open file | Open folder | Verify checksum
-        // (right-aligned); "Don't show again" alone on row 2, right.
-        const struct { const wchar_t* label; int id; int x; int w; } buttons[] = {
-            {L"Open file", ID_DONE_OPEN, 12, 84},
-            {L"Open folder", ID_DONE_FOLDER, 104, 96},
-        };
-        for (const auto& button : buttons) {
-            HWND control = CreateWindowW(L"BUTTON", button.label,
-                WS_CHILD | WS_VISIBLE | WS_TABSTOP, px(button.x), px(102),
-                px(button.w), px(26), hwnd,
-                reinterpret_cast<HMENU>(button.id), nullptr, nullptr);
-            SendMessageW(control, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
+        // 40x40 shell file icon beside the two stacked header lines.
+        HWND icon = add(L"STATIC", L"", SS_ICON, 14, 14, 40, 40, 0, nullptr);
+        if (icon) {
+            SHFILEINFOW info{};
+            if (SHGetFileInfoW(state->path.c_str(), 0, &info, sizeof(info),
+                               SHGFI_ICON | SHGFI_LARGEICON) && info.hIcon) {
+                state->icon = info.hIcon;
+                SendMessageW(icon, STM_SETICON,
+                             reinterpret_cast<WPARAM>(info.hIcon), 0);
+            }
         }
+        add(L"STATIC", L"Download complete", SS_LEFT, 64, 16, 380, 20, 0,
+            bold);
+        add(L"STATIC", state->downloaded_line.c_str(), SS_LEFT, 64, 38, 380,
+            18, 0, font);
+        add(L"STATIC", L"Address:", SS_LEFT, 14, 74, 56, 18, 0, font);
+        add(L"EDIT", state->url.c_str(),
+            WS_TABSTOP | ES_READONLY | ES_AUTOHSCROLL, 74, 72, 392, 22, 0,
+            font, WS_EX_CLIENTEDGE);
+        add(L"STATIC", L"Saved as:", SS_LEFT, 14, 104, 56, 18, 0, font);
+        add(L"EDIT", state->path.c_str(),
+            WS_TABSTOP | ES_READONLY | ES_AUTOHSCROLL, 74, 102, 392, 22, 0,
+            font, WS_EX_CLIENTEDGE);
+        const struct { const wchar_t* label; int id; } actions[] = {
+            {L"Open", ID_DONE_OPEN}, {L"Open with...", ID_OPEN_WITH},
+            {L"Open folder", ID_DONE_FOLDER}, {L"Close", ID_DONE_CLOSE}};
+        for (int i = 0; i < 4; ++i)
+            add(L"BUTTON", actions[i].label, WS_TABSTOP, 14 + i * 116, 150,
+                104, 28, actions[i].id, font);
+        add(L"BUTTON", L"Don't show this dialog again",
+            WS_TABSTOP | BS_AUTOCHECKBOX, 14, 194, 240, 22,
+            ID_DONE_DONTSHOW, font);
         // Python shows "Verify checksum" only when a stored result exists
         // (app/main.py:716-718); the handler is display-only (759-762).
-        if (!state->checksum_result.empty()) {
-            HWND control = CreateWindowW(L"BUTTON", L"Verify checksum",
-                WS_CHILD | WS_VISIBLE | WS_TABSTOP,
-                px(208), px(102), px(120), px(26),
-                hwnd, reinterpret_cast<HMENU>(ID_DONE_VERIFY), nullptr, nullptr);
-            SendMessageW(control, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
-        }
-        {
-            HWND control = CreateWindowW(L"BUTTON", L"Don't show again",
-                WS_CHILD | WS_VISIBLE | WS_TABSTOP,
-                px(218), px(134), px(110), px(26),
-                hwnd, reinterpret_cast<HMENU>(ID_DONE_DONTSHOW),
-                nullptr, nullptr);
-            SendMessageW(control, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
-        }
-        {
-            // Header close button (the popup has no caption bar of its own).
-            HWND control = CreateWindowW(L"BUTTON", L"\u2715",
-                WS_CHILD | WS_VISIBLE | WS_TABSTOP,
-                px(312), px(6), px(18), px(18),
-                hwnd, reinterpret_cast<HMENU>(ID_DONE_CLOSE), nullptr, nullptr);
-            SendMessageW(control, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
-        }
+        if (!state->checksum_result.empty())
+            add(L"BUTTON", L"Verify checksum", WS_TABSTOP, 270, 192, 120, 24,
+                ID_DONE_VERIFY, font);
         // No auto-close timer: the completion popup stays until the user acts
         // (open, don't-show-again, verify, or close), so a finished download is
         // never dismissed before it can be read.
         return 0;
     }
     if (!state) return DefWindowProcW(hwnd, msg, wparam, lparam);
+    auto remember_dont_show = [&]() {
+        if (SendMessageW(GetDlgItem(hwnd, ID_DONE_DONTSHOW), BM_GETCHECK, 0, 0)
+            != BST_CHECKED) return;
+        state->app->completion_notifications = false;
+        Store native(state->app->native_path);
+        native.set_setting("show_completion_notifications", L"0");
+        CheckMenuItem(GetMenu(state->app->window),
+                      ID_COMPLETION_NOTIFICATIONS,
+                      MF_BYCOMMAND | MF_UNCHECKED);
+    };
     switch (msg) {
         case WM_COMMAND:
             if (LOWORD(wparam) == ID_DONE_OPEN) {
                 ShellExecuteW(hwnd, L"open", state->path.c_str(), nullptr, nullptr,
                               SW_SHOWNORMAL);
+                DestroyWindow(hwnd);
+            } else if (LOWORD(wparam) == ID_OPEN_WITH) {
+                ShellExecuteW(hwnd, L"openas", state->path.c_str(), nullptr,
+                              nullptr, SW_SHOWNORMAL);
                 DestroyWindow(hwnd);
             } else if (LOWORD(wparam) == ID_DONE_FOLDER) {
                 std::wstring folder = state->path.substr(
@@ -5658,13 +5675,7 @@ LRESULT CALLBACK done_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
                               SW_SHOWNORMAL);
                 DestroyWindow(hwnd);
             } else if (LOWORD(wparam) == ID_DONE_DONTSHOW) {
-                state->app->completion_notifications = false;
-                Store native(state->app->native_path);
-                native.set_setting("show_completion_notifications", L"0");
-                CheckMenuItem(GetMenu(state->app->window),
-                              ID_COMPLETION_NOTIFICATIONS,
-                              MF_BYCOMMAND | MF_UNCHECKED);
-                DestroyWindow(hwnd);
+                // Footer checkbox: the choice is applied when the popup closes.
             } else if (LOWORD(wparam) == ID_DONE_VERIFY) {
                 std::wstring text = sounds_checksum::checksum_verified_text_wide(
                     utf8(state->checksum_result));
@@ -5672,11 +5683,20 @@ LRESULT CALLBACK done_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
                             MB_OK | MB_ICONINFORMATION);
                 DestroyWindow(hwnd);
             } else if (LOWORD(wparam) == ID_DONE_CLOSE) {
+                remember_dont_show();
                 DestroyWindow(hwnd);
             }
             return 0;
+        case WM_CLOSE:
+            remember_dont_show();
+            DestroyWindow(hwnd);
+            return 0;
         case WM_DESTROY: {
             KillTimer(hwnd, 1);
+            if (state->icon) {
+                DestroyIcon(state->icon);
+                state->icon = nullptr;
+            }
             auto& windows = state->app->done_windows;
             windows.erase(std::remove(windows.begin(), windows.end(), hwnd),
                           windows.end());
@@ -5702,6 +5722,11 @@ bool show_completion_window(App* app, const Row& row) {
     state->app = app;
     state->path = row.path;
     state->filename = row.filename;
+    state->url = row.url;
+    state->downloaded_line = row.size > 0
+        ? L"Downloaded " + format_bytes(row.size) + L" (" +
+              std::to_wstring(row.size) + L" Bytes)"
+        : L"Downloaded " + format_size_py(0);
     // Python shows "{size}   ·   {category}" (app/main.py:702). Use the
     // persisted category when it is explicit; only legacy General/empty rows
     // fall back to the deterministic extension/rule resolution used by the
@@ -5739,7 +5764,7 @@ bool show_completion_window(App* app, const Row& row) {
         return false;
     }
     app->done_windows.push_back(popup);
-    dialog_layout::fit(popup, nullptr, 340, 172, dpi);
+    dialog_layout::fit(popup, nullptr, 480, 265, dpi);
     theme_popup(popup, app->dark_theme);
     ShowWindow(popup, SW_SHOWNOACTIVATE);
     return true;

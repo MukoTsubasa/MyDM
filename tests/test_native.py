@@ -3059,6 +3059,51 @@ class NativePreviewTests(unittest.TestCase):
                 "SELECT filename FROM native_jobs ORDER BY id").fetchall()
         self.assertEqual(names, [("get.pdf",), ("download.png",)])
 
+    def test_native_host_resolves_empty_worker_filename_from_page_title(self):
+        env = os.environ.copy()
+        for key in ("APPDATA", "LOCALAPPDATA", "USERPROFILE"):
+            folder = pathlib.Path(self.temp.name) / key
+            folder.mkdir()
+            env[key] = str(folder)
+        opaque = "1562c64d7683cde45e184d37701758a3c0119"
+        captures = [
+            {"id": 1, "action": "enqueue", "captureId": "worker-title-only",
+             "url": "https://example.test/remote_control.php?token=secret",
+             "filename": "", "tabTitle": "Human Page Title | Site",
+             "mimeType": "video/mp4",
+             "responseHeaders": {
+                 "content-disposition": f'inline; filename="{opaque}.mp4"'}},
+            # An explicit human name still wins unchanged (no behavior drift).
+            {"id": 2, "action": "enqueue", "captureId": "worker-explicit",
+             "url": "https://example.test/remote_control.php?token=other",
+             "filename": "Chosen Name.mp4", "tabTitle": "Ignored Title",
+             "mimeType": "video/mp4"},
+        ]
+        raw = b"".join(
+            struct.pack("<I", len(item)) + item
+            for item in (json.dumps(value).encode() for value in captures))
+        result = subprocess.run(
+            (str(EXE), "--native-host"), input=raw, capture_output=True,
+            timeout=20, env=env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        answers = []
+        output = result.stdout
+        while output:
+            (length,) = struct.unpack("<I", output[:4])
+            answers.append(json.loads(output[4:4 + length]))
+            output = output[4 + length:]
+        self.assertTrue(all(answer["ok"] for answer in answers), answers)
+        db = pathlib.Path(env["LOCALAPPDATA"]) / "MyDM" / "native-preview.sqlite3"
+        with closing(sqlite3.connect(db)) as conn:
+            rows = conn.execute(
+                "SELECT capture_id,filename,description FROM native_jobs ORDER BY id"
+            ).fetchall()
+        self.assertEqual(rows, [
+            ("worker-title-only", "Human Page Title - Site.mp4",
+             "Human Page Title | Site"),
+            ("worker-explicit", "Chosen Name.mp4", "Ignored Title"),
+        ])
+
     def test_native_host_replays_safe_headers_cookies_and_referer(self):
         HeaderEchoHandler.seen = []
         server = ThreadingHTTPServer(("127.0.0.1", 0), HeaderEchoHandler)
@@ -3328,6 +3373,77 @@ class NativePreviewTests(unittest.TestCase):
                     "url": base + "/big.bin", "filename": "big.bin"})
         self.assertTrue(info["download_persisted"])
         self.assertEqual(info["id"], added["taskId"])
+
+    def test_native_host_fileinfo_coalesces_by_url_and_sync_emits_classification(self):
+        env = os.environ.copy()
+        for name in ("APPDATA", "LOCALAPPDATA", "USERPROFILE"):
+            path = pathlib.Path(self.temp.name) / ("coalesce-" + name)
+            path.mkdir()
+            env[name] = str(path)
+        data_dir = pathlib.Path(env["LOCALAPPDATA"]) / "MyDM"
+        db = data_dir / "native-preview.sqlite3"
+
+        def ask(messages):
+            raw = b"".join(
+                struct.pack("<I", len(item)) + item
+                for item in (json.dumps(value).encode("utf-8") for value in messages))
+            proc = subprocess.run(
+                (str(EXE), "--native-host"), input=raw, capture_output=True,
+                timeout=20, env=env, check=False)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            answers = []
+            output = proc.stdout
+            while output:
+                (length,) = struct.unpack("<I", output[:4])
+                answers.append(json.loads(output[4:4 + length]))
+                output = output[4 + length:]
+            self.assertEqual(len(answers), len(messages))
+            return answers
+
+        url = "https://example.test/get_file/0/token/4687.mp4/"
+        first, second, other, sync = ask([
+            {"id": 1, "action": "fileInfo", "captureId": "fi-a", "url": url,
+             "filename": "4687.mp4", "title": "Watch"},
+            # A different captureId (older extension / retry path) for the same
+            # URL reuses the pending placeholder instead of a second dialog.
+            {"id": 2, "action": "fileInfo", "captureId": "fi-b", "url": url,
+             "filename": "4687.mp4", "title": "Watch"},
+            {"id": 3, "action": "fileInfo", "captureId": "fi-c",
+             "url": "https://example.test/other.mp4", "filename": "other.mp4"},
+            {"id": 4, "action": "sync"},
+        ])
+        self.assertTrue(first["ok"] and second["ok"] and other["ok"])
+        self.assertEqual(second["id"], first["id"],
+                         "one pending placeholder per URL")
+        self.assertNotEqual(other["id"], first["id"])
+        # Classification lists are part of the sync snapshot (empty by default;
+        # the extension applies its built-in defaults for empty lists).
+        for key in ("media_exts", "segment_exts", "manifest_exts",
+                    "manifest_types", "media_types", "url_patterns",
+                    "noise_paths"):
+            self.assertIn(key, sync, key)
+
+        with closing(sqlite3.connect(db)) as conn:
+            rows = conn.execute(
+                "SELECT id,status,prompt_kind FROM native_jobs ORDER BY id"
+            ).fetchall()
+            self.assertEqual(len(rows), 2, rows)
+            self.assertTrue(all(row[1] == "awaiting" and row[2] == "file_info"
+                                for row in rows))
+            conn.execute(
+                "INSERT OR REPLACE INTO native_settings(key,value) VALUES(?,?)",
+                ("media_exts", "mp4, ts"))
+            conn.execute(
+                "INSERT OR REPLACE INTO native_settings(key,value) VALUES(?,?)",
+                ("segment_exts", "m4s"))
+            conn.execute(
+                "INSERT OR REPLACE INTO native_settings(key,value) VALUES(?,?)",
+                ("url_patterns", r"stream/\d+"))
+            conn.commit()
+        configured = ask([{"id": 5, "action": "sync"}])[0]
+        self.assertEqual(configured["media_exts"], ["mp4", "ts"])
+        self.assertEqual(configured["segment_exts"], ["m4s"])
+        self.assertEqual(configured["url_patterns"], [r"stream/\d+"])
 
     def test_hls_master_playlist_downloads_best_variant(self):
         server = ThreadingHTTPServer(("127.0.0.1", 0), MediaHandler)

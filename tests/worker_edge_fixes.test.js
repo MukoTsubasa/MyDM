@@ -33,6 +33,7 @@ assert.ok(BG_PACKAGED.includes("const HOST_NAME = 'com.mydm.host';"),
 assert.ok(!BG_PACKAGED.includes('com.mydm.preview.host'),
   'packaged worker must not retain the preview host');
 const RW = fs.readFileSync(path.join(EXT, 'request-watcher.js'), 'utf8');
+const CLASSIFY = fs.readFileSync(path.join(EXT, 'classify.js'), 'utf8');
 const CONTENT = fs.readFileSync(path.join(EXT, 'content.js'), 'utf8');
 
 function event() {
@@ -237,8 +238,13 @@ function makeEnv(opts = {}) {
     },
     chrome,
     importScripts(file) {
-      assert.equal(file, 'request-watcher.js');
-      vm.runInContext(RW, context, { filename: 'request-watcher.js' });
+      if (file === 'request-watcher.js') {
+        vm.runInContext(RW, context, { filename: 'request-watcher.js' });
+      } else if (file === 'classify.js') {
+        vm.runInContext(CLASSIFY, context, { filename: 'classify.js' });
+      } else {
+        assert.fail('unexpected importScripts: ' + file);
+      }
     }
   });
   vm.runInContext(opts.packaged === false ? BG_RAW : BG_PACKAGED, context,
@@ -250,8 +256,8 @@ function makeEnv(opts = {}) {
   const observeGet = (o = {}) => {
     const url = o.url || 'https://site.test/file.bin';
     const requestId = o.requestId || 'r1';
-    web.onSendHeaders.fire({ requestId, url, method: 'GET', type: 'main_frame',
-      tabId: 7, frameId: 0, requestHeaders: [] });
+    web.onSendHeaders.fire({ requestId, url, method: o.method || 'GET', type: o.type || 'main_frame',
+      tabId: 7, frameId: 0, requestHeaders: o.requestHeaders || [] });
     web.onHeadersReceived.fire({ requestId, url, method: 'GET', type: 'main_frame',
       tabId: 7, frameId: 0, statusCode: o.status == null ? 200 : o.status,
       responseHeaders: o.headers || [{ name: 'Content-Length', value: '4321' }] });
@@ -1141,8 +1147,13 @@ test('showFileInfo attaches observed evidence and keeps the durable URL', async 
   // Exact size from the 206 Content-Range total.
   assert.equal(fi.fileSize, 6291456);
   assert.equal(fi.sizeKind, 'EXACT');
-  // Title separator '|' becomes '-'.
-  assert.equal(fi.filename, 'Some Title - Extra.mp4');
+  // The observed Content-Disposition name is an opaque hex token, not a human
+  // name: the worker leaves filename empty so the native resolver can derive
+  // one from the page title it already receives.
+  assert.equal(fi.filename, '');
+  assert.equal(fi.tabTitle, 'Some Title | Extra');
+  // Deterministic idempotency key for retries and double clicks.
+  assert.match(fi.captureId, /^mydm-fi-[0-9a-z]+$/);
 });
 
 test('content candidates merge by originUrl into one video entry', () => {
@@ -1163,6 +1174,7 @@ test('content candidates merge by originUrl into one video entry', () => {
       scheduleRender() {},
       looksLikeMedia: (u) => /\.(mp4|m3u8)(\/|\?|#|$)/i.test(u),
       isManifestMime: (m) => /mpegurl|dash\+xml/i.test(String(m || '')),
+      isDocumentMime: () => false,
       guessMime: () => '',
       isSegmentUrl: () => false,
       docTitle: () => 'Page'
@@ -1281,4 +1293,263 @@ test('capture-list eviction keeps seen keys for other qualities of the same URL'
   assert.equal(list.seen.has('https://cdn.test/a.m3u8|480p'), false, 'evicted key is gone');
   assert.equal(list.seen.has('https://cdn.test/a.m3u8|720p'), true,
     'a surviving entry keeps its key even when another quality of the URL was evicted');
+});
+
+test('mediaDetected carries the observed size and Content-Disposition filename', async () => {
+  const env = makeEnv();
+  await env.tick();
+  const sent = [];
+  env.chrome.tabs.sendMessage = async (tabId, msg) => { sent.push({ tabId, msg }); };
+  const url = 'https://cdn.site.test/video/4687.mp4';
+  env.observeGet({
+    url,
+    headers: [
+      { name: 'Content-Type', value: 'video/mp4' },
+      { name: 'Content-Length', value: '5242880' },
+      { name: 'Content-Disposition',
+        value: "attachment; filename*=UTF-8''caf%C3%A9%20clip.mp4" }
+    ]
+  });
+  await env.tick(60);
+  const detected = sent.filter((s) => s.msg && s.msg.type === 'mediaDetected');
+  assert.equal(detected.length, 1, 'the observed media response is forwarded once');
+  const msg = detected[0].msg;
+  assert.equal(msg.size, 5242880, 'observed Content-Length is forwarded, not discarded');
+  assert.equal(msg.sizeKind, 'EXACT');
+  assert.equal(msg.filename, 'café clip.mp4', 'RFC 5987 filename* is decoded');
+});
+
+test('probeSizes forwards observed per-URL headers and cookies to the host probe', async () => {
+  const env = makeEnv();
+  await env.tick();
+  const observedUrl = 'https://cdn.site.test/private/4687.mp4';
+  env.observeGet({
+    url: observedUrl,
+    headers: [{ name: 'Content-Type', value: 'video/mp4' }],
+    requestHeaders: [
+      { name: 'User-Agent', value: 'Browser/1' },
+      { name: 'Referer', value: 'https://site.test/watch/4687' },
+      { name: 'Cookie', value: 'session=abc' },
+      { name: 'Range', value: 'bytes=100-' }
+    ]
+  });
+  const plainUrl = 'https://cdn.site.test/other.mp4';
+  const resp = await env.fireMessage({
+    type: 'probeSizes', urls: [observedUrl, plainUrl], pageUrl: 'https://site.test/watch/4687'
+  });
+  assert.equal(resp.ok, true);
+  const probe = env.state.nativeRequests.filter((m) => m.action === 'probe').pop();
+  assert.ok(probe.evidence, 'evidence map is attached');
+  const ev = probe.evidence[observedUrl];
+  assert.ok(ev, 'observed URL has evidence');
+  assert.equal(ev.headers['User-Agent'], 'Browser/1');
+  assert.equal(ev.headers.Referer, 'https://site.test/watch/4687');
+  assert.equal(ev.headers.Range, undefined, 'captured partial Range is never replayed');
+  assert.equal(ev.cookies, 'session=abc');
+  assert.equal(probe.evidence[plainUrl], undefined, 'unobserved URLs stay anonymous');
+});
+
+test('desktop classification policy configures the worker and mirrors to content storage', async () => {
+  const env = makeEnv();
+  await env.tick();
+  await env.context.savePolicy({
+    media_exts: ['mp4', 'ts'], segment_exts: ['m4s'], url_patterns: ['stream/\\d+']
+  });
+  assert.equal(vm.runInContext("viableMedia('https://x.test/clip.ts', '')", env.context), true,
+    'configured media extension is accepted');
+  assert.equal(vm.runInContext("viableMedia('https://x.test/seg.m4s', 'video/mp4')", env.context), false,
+    'configured segment list still excludes fragments');
+  assert.equal(vm.runInContext("viableMedia('https://x.test/stream/42', '')", env.context), true,
+    'configured URL pattern is honoured');
+  assert.equal(vm.runInContext("viableMedia('https://x.test/playlist/123', '')", env.context), false,
+    'default URL pattern is replaced by the desktop list');
+  const mirror = env.stored.classifyConfig;
+  assert.ok(mirror, 'content scripts receive the classifier mirror');
+  assert.deepEqual(Array.from(mirror.media_exts), ['mp4', 'ts']);
+  assert.deepEqual(Array.from(mirror.segment_exts), ['m4s']);
+  assert.deepEqual(Array.from(mirror.manifest_exts), ['m3u8', 'mpd'], 'empty lists keep defaults');
+});
+
+test('showFileInfo reuses one deterministic captureId and shares overlapping duplicates', async () => {
+  const env = makeEnv();
+  await env.tick();
+  const url = 'https://site.test/get_file/0/token/4687.mp4';
+  const message = { type: 'showFileInfo', url, title: 'Some Title' };
+  const sender = { tab: { id: 7, title: 'Some Title', url: 'https://site.test/watch/4687' } };
+  await env.fireMessage(message, sender);
+  await env.fireMessage(message, sender);
+  let fis = env.state.nativeRequests.filter((m) => m.action === 'fileInfo');
+  assert.equal(fis.length, 2);
+  assert.match(fis[0].captureId, /^mydm-fi-[0-9a-z]+$/);
+  assert.equal(fis[0].captureId, fis[1].captureId,
+    'same tab + durable URL always maps to the same captureId');
+  // Another tab gets its own key; the URL alone is not the identity.
+  await env.fireMessage(message, { tab: { id: 8, url: 'https://site.test/watch/4687' } });
+  fis = env.state.nativeRequests.filter((m) => m.action === 'fileInfo');
+  assert.notEqual(fis[2].captureId, fis[0].captureId);
+
+  // Overlapping duplicate requests collapse to one native frame.
+  const before = env.state.nativeRequests.filter((m) => m.action === 'fileInfo').length;
+  const [a, b] = await Promise.all([
+    env.fireMessage(message, sender),
+    env.fireMessage(message, sender)
+  ]);
+  assert.equal(a.ok && b.ok, true);
+  assert.equal(env.state.nativeRequests.filter((m) => m.action === 'fileInfo').length, before + 1,
+    'one in-flight native fileInfo frame for the same captureId');
+});
+
+test('showFileInfo prefers observed Content-Disposition over the page title', async () => {
+  const env = makeEnv();
+  await env.tick();
+  const url = 'https://cdn.site.test/video/opaque';
+  env.observeGet({
+    url,
+    headers: [
+      { name: 'Content-Type', value: 'video/mp4' },
+      { name: 'Content-Disposition', value: 'attachment; filename="Real Name.mp4"' }
+    ]
+  });
+  await env.fireMessage({ type: 'showFileInfo', url, title: 'Page | Title' },
+    { tab: { id: 7, title: 'Page | Title' } });
+  const fi = env.state.nativeRequests.filter((m) => m.action === 'fileInfo')[0];
+  assert.equal(fi.filename, 'Real Name.mp4');
+});
+
+test('isOpaqueFilename mirrors the native opaque-stem rules', async () => {
+  const env = makeEnv();
+  await env.tick();
+  const opaque = (name) => vm.runInContext(`isOpaqueFilename(${JSON.stringify(name)})`, env.context);
+  for (const generic of ['remote_control.php', 'GET_FILE.MP4', 'download', 'index.m3u8', 'default.bin']) {
+    assert.equal(opaque(generic), true, generic);
+  }
+  assert.equal(opaque('a'.repeat(32) + '.mp4'), true, '32-char hex stem');
+  assert.equal(opaque('0123456789ABCDEF0123456789abcdef.mp4'), true, 'uppercase hex stem');
+  assert.equal(opaque('a'.repeat(31) + '.mp4'), false, 'short hex stem is kept');
+  assert.equal(opaque('clip_' + 'a'.repeat(59) + '.mp4'), true, '64-char token stem');
+  assert.equal(opaque('clip_' + 'a'.repeat(58) + '.mp4'), false, '63-char token stem is kept');
+  assert.equal(opaque('Human Video Name.mp4'), false);
+  assert.equal(opaque(''), false);
+});
+
+test('pickCaptureFilename returns only trustworthy human names, otherwise empty', async () => {
+  const env = makeEnv();
+  await env.tick();
+  const pick = (opts) => vm.runInContext(`pickCaptureFilename(${JSON.stringify(opts)})`, env.context);
+  // Human explicit and Content-Disposition names are preserved verbatim.
+  assert.equal(pick({ explicit: 'Real Name.mp4' }), 'Real Name.mp4');
+  assert.equal(pick({ headers: { 'Content-Disposition': 'attachment; filename="Real Name.mp4"' } }),
+    'Real Name.mp4');
+  // Generic script endpoints and opaque server tokens are not human names.
+  assert.equal(pick({ explicit: 'remote_control.php' }), '');
+  assert.equal(pick({
+    headers: { 'Content-Disposition': 'inline; filename="' + 'a'.repeat(32) + '.mp4"' }
+  }), '');
+  // URL basenames and title+guessed-extension synthesis were removed; the
+  // native host resolves those from the tab title it already receives.
+  assert.equal(pick({
+    url: 'https://cdn.site.test/video/4687.mp4', title: 'Page Title', mime: 'video/mp4'
+  }), '');
+  assert.equal(pick({
+    url: 'https://cdn.site.test/remote_control.php?file=4687.mp4', title: 'Page Title'
+  }), '');
+});
+
+test('showFileInfo leaves an opaque Content-Disposition name to the native resolver', async () => {
+  const env = makeEnv();
+  await env.tick();
+  const url = 'https://cdn.site.test/video/opaque';
+  const opaque = 'a'.repeat(32) + '.mp4';
+  env.observeGet({
+    url,
+    headers: [
+      { name: 'Content-Type', value: 'video/mp4' },
+      { name: 'Content-Disposition', value: `inline; filename="${opaque}"` }
+    ]
+  });
+  await env.fireMessage({ type: 'showFileInfo', url, title: 'Human Page Title' },
+    { tab: { id: 7, title: 'Human Page Title' } });
+  const fi = env.state.nativeRequests.filter((m) => m.action === 'fileInfo')[0];
+  assert.equal(fi.filename, '', 'opaque hex CD name is dropped');
+  assert.equal(fi.tabTitle, 'Human Page Title', 'the human title is still sent');
+});
+
+test('showFileInfo discards generic explicit names and title-only candidates', async () => {
+  const env = makeEnv();
+  await env.tick();
+  await env.fireMessage({
+    type: 'showFileInfo',
+    url: 'https://cdn.site.test/remote_control.php?file=4687.mp4&token=abc',
+    title: 'Human Page Title', filename: 'remote_control.php', mime: 'video/mp4'
+  }, { tab: { id: 7, title: 'Human Page Title' } });
+  await env.fireMessage({
+    type: 'showFileInfo',
+    url: 'https://cdn.site.test/get_file/0/token/4687',
+    title: 'Human Page Title', mime: 'video/mp4'
+  }, { tab: { id: 8, title: 'Human Page Title' } });
+  const fis = env.state.nativeRequests.filter((m) => m.action === 'fileInfo');
+  assert.equal(fis.length, 2);
+  assert.equal(fis[0].filename, '', 'generic script-stem explicit name is dropped');
+  assert.equal(fis[1].filename, '', 'title-only candidate is left to native');
+  assert.equal(fis[0].tabTitle, 'Human Page Title');
+  assert.equal(fis[1].tabTitle, 'Human Page Title');
+});
+
+test('bulk title-only candidate sends empty filename to the native resolver', async () => {
+  const env = makeEnv();
+  await env.tick();
+  const result = await env.context.bulkEnqueue(
+    [{ url: 'https://site.test/remote_control.php?token=abc', filename: '', title: 'Item Title' }],
+    'https://site.test/watch/1', 'Human Page Title');
+  assert.equal(result.count, 1);
+  const dto = enqueues(env)[0];
+  assert.ok(dto);
+  assert.equal(dto.filename, '');
+  assert.equal(dto.tabTitle, 'Human Page Title');
+});
+
+test('a media URL answered with an HTML/JSON error body is never taken over or sized', async () => {
+  // Expired signed link / login stub: 200 OK, text/html, tiny Content-Length.
+  const env = makeEnv();
+  await env.tick();
+  const sent = [];
+  env.chrome.tabs.sendMessage = async (tabId, msg) => { sent.push({ tabId, msg }); };
+  const url = 'https://cdn.site.test/remote_control.php?file=4687.mp4&acctoken=expired';
+  env.observeGet({
+    url,
+    headers: [
+      { name: 'Content-Type', value: 'text/html; charset=utf-8' },
+      { name: 'Content-Length', value: '37' }
+    ]
+  });
+  // Passive detection must not forward it to the content script.
+  await env.tick(40);
+  assert.equal(sent.filter((s) => s.msg && s.msg.type === 'mediaDetected').length, 0,
+    'an HTML error body at a media URL is not media');
+  const watcher = vm.runInContext('RequestWatcher', env.context);
+  assert.strictEqual(watcher.find(url).size, undefined,
+    'the error page length must not be recorded as an exact size');
+  // Automatic takeover also refuses it and leaves the browser download alone.
+  env.fireDownload({
+    url, finalUrl: url, filename: '4687.mp4', totalBytes: 37, fileSize: 37
+  });
+  await env.tick(120);
+  assert.equal(enqueues(env).length, 0, 'no 37-byte copy is persisted');
+  assert.equal(env.state.cancels.length, 0, 'the browser download is left alone');
+  assert.equal((env.stored.recentSkips || []).slice(-1)[0].reason, 'HTTP_ERROR');
+});
+
+test('a document-type probe result is dropped by the classifier/host contract', () => {
+  const classify = require(path.join(EXT, 'classify.js'));
+  classify.reset();
+  assert.equal(classify.isViableMedia('https://cdn.site.test/a.mp4', 'application/json'), false);
+  const bg = fs.readFileSync(path.join(EXT, 'background.js'), 'utf8');
+  assert.match(bg, /MyDMClassify\.isDocumentMime\(contentType\)/,
+    'sizeFromHeaders rejects document-type Content-Length on media URLs');
+  assert.match(bg, /MyDMClassify\.isDocumentMime\(observedType\)/,
+    'automatic takeover skips soft-error documents');
+  const main = fs.readFileSync(path.join(__dirname, '..', 'native', 'main.cpp'), 'utf8');
+  assert.match(main, /bool probe_document_type\(const std::string& content_type\)/);
+  assert.match(main, /if \(probe_document_type\(content_type\)\) return 0;/);
+  assert.match(main, /if \(probe_document_type\(get\("content-type"\)\)\) return 0;/);
 });

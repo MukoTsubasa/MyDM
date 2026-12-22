@@ -435,6 +435,32 @@ class ExtensionPopupUiTest(unittest.TestCase):
         self.assertIn("const direct = owned.find((c) => !isManifestCandidate(c) && !c.segment);", content)
         self.assertIn("const standalone = list.filter((c) => !isManifestCandidate(c) && !c.segment);", content)
 
+    def test_content_button_shadow_isolation_and_dedupe(self):
+        content = (EXTENSION / "content.js").read_text(encoding="utf-8")
+        # Floating button/tooltip/dropdown/toast live in a shadow root so page
+        # CSS cannot split the bar's children apart; geometry is measured, not
+        # a hard-coded 172px guess, and resizes/zoom re-anchor.
+        self.assertIn("uiHost.attachShadow({ mode: 'open' })", content)
+        self.assertIn("function uiRootNode()", content)
+        self.assertIn("function uiQuery(selector)", content)
+        self.assertIn("const width = Math.max(1, Math.round(btn.getBoundingClientRect().width || 0));", content)
+        self.assertNotIn("rect.right - 172", content)
+        self.assertIn("ResizeObserver(() => repositionAll())", content)
+        self.assertIn("window.addEventListener('resize', unpinAll);", content)
+        self.assertIn("event.composedPath()", content)
+        # Observed response metadata is applied, not thrown away: size from
+        # the worker's mediaDetected message and the Content-Disposition name.
+        self.assertIn("if (message.size) setSize(key, message.size, message.sizeKind || 'EXACT');", content)
+        self.assertIn("if (defined && message.filename && !defined.filename) defined.filename = message.filename;", content)
+        self.assertIn("function candidateName(candidate)", content)
+        # File Info is single-flight per candidate; document-type error bodies
+        # are rejected at candidate admission.
+        self.assertIn("if (pendingInfo.has(candidate.url)) return;", content)
+        self.assertIn("isDocumentMime(mime)", content)
+        # The overlay is cleared on SPA navigation instead of leaving a stale bar.
+        self.assertIn("clearButtons();", content)
+        self.assertIn("pendingInfo.clear();", content)
+
     def test_extension_docs_and_links(self):
         doc = (ROOT / "native" / "BROWSER_EXTENSION.md").read_text(encoding="utf-8")
         self.assertIn("com.mydm.host", doc)
@@ -508,7 +534,10 @@ class ExtensionPopupUiTest(unittest.TestCase):
         self.assertIn("item.size = i.size;", bulk)
         self.assertIn("item.fileSize = i.size;", bulk)
         self.assertIn("item.sizeKind = 'UNKNOWN';", bulk)
-        self.assertIn("manifest: /\\.(m3u8|mpd)(?:[?#]|$)/i.test(href)", bulk)
+        # Bulk picker classification is config-driven (classify.js snapshot
+        # passed as executeScript args), not a private manifest regex copy.
+        self.assertIn("args: [classifierConfig()]", bulk)
+        self.assertIn("manifest: MANIFEST.test(href)", bulk)
         self.assertIn("stream manifest", bulk)
         self.assertIn("does not download them as complete streams", bulk)
         self.assertIn("native messaging host", bulk)

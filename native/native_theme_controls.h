@@ -75,6 +75,45 @@ inline void optional_os_theme(HWND hwnd, bool dark) {
     }
 }
 
+// Flat 1px control frame: replace the 2px sunken WS_EX_CLIENTEDGE (the
+// white 3D box around edits and lists) with a single EDGE-colored border
+// that follows the active palette. The control keeps a real non-client
+// area via WS_BORDER, so its own client painting never covers the frame.
+inline LRESULT CALLBACK flat_border_proc(HWND hwnd, UINT message,
+                                         WPARAM wparam, LPARAM lparam,
+                                         UINT_PTR id, DWORD_PTR) {
+    if (message == WM_NCDESTROY) {
+        RemoveWindowSubclass(hwnd, flat_border_proc, id);
+        return DefSubclassProc(hwnd, message, wparam, lparam);
+    }
+    LRESULT result = DefSubclassProc(hwnd, message, wparam, lparam);
+    if (message != WM_NCPAINT) return result;
+    RECT window{};
+    if (!GetWindowRect(hwnd, &window)) return result;
+    OffsetRect(&window, -window.left, -window.top);
+    HDC dc = GetWindowDC(hwnd);
+    if (!dc) return result;
+    HBRUSH edge = CreateSolidBrush(palette(current_dark(hwnd)).edge);
+    FrameRect(dc, &window, edge);
+    DeleteObject(edge);
+    ReleaseDC(hwnd, dc);
+    return result;
+}
+
+inline void make_control_border_flat(HWND control) {
+    if (!control || !IsWindow(control)) return;
+    LONG_PTR ex = GetWindowLongPtrW(control, GWL_EXSTYLE);
+    if (!(ex & WS_EX_CLIENTEDGE)) return;  // already flat / never edged
+    LONG_PTR style = GetWindowLongPtrW(control, GWL_STYLE);
+    SetWindowLongPtrW(control, GWL_EXSTYLE, ex & ~LONG_PTR(WS_EX_CLIENTEDGE));
+    SetWindowLongPtrW(control, GWL_STYLE, style | WS_BORDER);
+    if (!SetWindowSubclass(control, flat_border_proc, 3, 0)) return;
+    SetWindowPos(control, nullptr, 0, 0, 0, 0,
+                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE |
+                     SWP_FRAMECHANGED);
+    RedrawWindow(control, nullptr, nullptr, RDW_FRAME | RDW_INVALIDATE);
+}
+
 // Flat SysTabControl32 painting: dialog-BG pane, toolbar-colored inactive
 // tabs, and the guide's 2px blue accent on the selected tab (treated as
 // the reference appearance per the user). This replaces only the Win32
@@ -278,6 +317,10 @@ inline void theme_children(HWND root, bool dark, const Colors& colors) {
                     nullptr);
             }
         }
+        if (_wcsicmp(klass, L"Edit") == 0 ||
+            _wcsicmp(klass, WC_LISTVIEWW) == 0 ||
+            _wcsicmp(klass, WC_TREEVIEWW) == 0)
+            make_control_border_flat(child);
         if (_wcsicmp(klass, WC_TABCONTROLW) == 0) {
             SetWindowSubclass(child, flat_tab_proc, 2, 0);
             InvalidateRect(child, nullptr, TRUE);
@@ -429,7 +472,16 @@ inline LRESULT CALLBACK dialog_subclass(HWND hwnd, UINT msg, WPARAM wparam,
                                     state->colors.fg;
                     draw->clrTextBk = selected ? state->colors.selected :
                                       state->colors.row;
-                    return CDRF_NEWFONT;
+                    return CDRF_NEWFONT | CDRF_NOTIFYPOSTPAINT;
+                }
+                if (draw->nmcd.dwDrawStage == CDDS_ITEMPOSTPAINT) {
+                    // Thin 1px row divider matching the structural edge.
+                    RECT line = draw->nmcd.rc;
+                    line.top = line.bottom - 1;
+                    HBRUSH edge = CreateSolidBrush(state->colors.edge);
+                    FillRect(draw->nmcd.hdc, &line, edge);
+                    DeleteObject(edge);
+                    return CDRF_DODEFAULT;
                 }
             }
         }

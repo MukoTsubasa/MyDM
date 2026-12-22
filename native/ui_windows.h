@@ -1089,7 +1089,8 @@ inline HWND create_dialog(HWND parent, const wchar_t* klass, const wchar_t* titl
         SystemParametersInfoW(SPI_GETWORKAREA, 0, &owner, 0);
     int width = px_for(parent, client.cx), height = px_for(parent, client.cy);
     HWND dialog = CreateWindowExW(WS_EX_DLGMODALFRAME, klass, title,
-        WS_POPUPWINDOW | WS_DLGFRAME | WS_CLIPSIBLINGS | WS_SYSMENU,
+        WS_POPUPWINDOW | WS_DLGFRAME | WS_CLIPSIBLINGS | WS_CLIPCHILDREN |
+            WS_SYSMENU,
         owner.left + (owner.right - owner.left - width) / 2,
         owner.top + (owner.bottom - owner.top - height) / 3,
         width, height, parent, nullptr, GetModuleHandleW(nullptr), state);
@@ -1101,6 +1102,9 @@ inline HWND create_dialog(HWND parent, const wchar_t* klass, const wchar_t* titl
 }
 
 constexpr SIZE options_client{524, 324};
+// The Options notebook is a two-row TCS_MULTILINE tab strip, so page
+// controls start below both rows instead of under the second one.
+constexpr int kOptionsPageShift = 20;
 constexpr SIZE scheduler_client{684, 384};
 constexpr SIZE queues_client{688, 354};
 
@@ -1571,7 +1575,18 @@ inline LRESULT CALLBACK options_proc(HWND hwnd, UINT msg, WPARAM wparam,
         state->logins = state->input.site_logins;
         state->pages.assign(8, {});
         auto reg = [&](int page, HWND control) {
-            if (control) state->pages[static_cast<size_t>(page)].push_back(control);
+            if (control) {
+                state->pages[static_cast<size_t>(page)].push_back(control);
+                RECT frame{};
+                if (GetWindowRect(control, &frame)) {
+                    MapWindowPoints(HWND_DESKTOP, hwnd,
+                                    reinterpret_cast<POINT*>(&frame), 2);
+                    SetWindowPos(control, nullptr, frame.left,
+                                 frame.top + px_for(hwnd, kOptionsPageShift),
+                                 0, 0, SWP_NOSIZE | SWP_NOZORDER |
+                                           SWP_NOACTIVATE);
+                }
+            }
             return control;
         };
         auto label = [&](int page, const wchar_t* text, int x, int y,
@@ -1584,9 +1599,10 @@ inline LRESULT CALLBACK options_proc(HWND hwnd, UINT msg, WPARAM wparam,
         // Tab control with the exact Python tab names.
         state->tab = CreateWindowExW(
             0, WC_TABCONTROLW, L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP |
-                                   WS_CLIPSIBLINGS,
+                                   WS_CLIPSIBLINGS | TCS_MULTILINE |
+                                   TCS_FIXEDWIDTH,
             px_for(hwnd, 8), px_for(hwnd, 8), px_for(hwnd, options_client.cx - 16),
-            px_for(hwnd, 276), hwnd, menu_id(kOptTab),
+            px_for(hwnd, 280), hwnd, menu_id(kOptTab),
             GetModuleHandleW(nullptr), nullptr);
         if (state->tab) {
             SendMessageW(state->tab, WM_SETFONT, reinterpret_cast<WPARAM>(font),
@@ -1600,6 +1616,9 @@ inline LRESULT CALLBACK options_proc(HWND hwnd, UINT msg, WPARAM wparam,
                 item.pszText = wide.data();
                 TabCtrl_InsertItem(state->tab, static_cast<int>(i), &item);
             }
+            // Four equal tabs per row: exactly two rows for the eight pages.
+            SendMessageW(state->tab, TCM_SETITEMSIZE, 0,
+                         MAKELPARAM(px_for(hwnd, 124), px_for(hwnd, 22)));
         }
         // -- General (0)
         state->chk_startup = reg(0, add_check(

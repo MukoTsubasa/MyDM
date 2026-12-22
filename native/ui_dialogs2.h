@@ -835,7 +835,8 @@ struct ProgressWindow {
     HWND bar = nullptr;
     HWND details_button = nullptr, pause_button = nullptr;
     HWND threads_label = nullptr, segment_bar = nullptr, slot_list = nullptr;
-    HWND tab_message = nullptr;
+    HWND tab_strip = nullptr, tab_message = nullptr;
+    RECT info_frame{};  // 1px EDGE box around the URL + metadata grid
     std::vector<HWND> detail_controls;
 };
 
@@ -1922,6 +1923,14 @@ inline LRESULT CALLBACK file_properties_proc(HWND hwnd, UINT msg,
             HDC dc = reinterpret_cast<HDC>(wparam);
             SetTextColor(dc, RGB(0, 102, 204));
             SetBkMode(dc, TRANSPARENT);
+            // Keep the themed dialog surface behind the link instead of a
+            // white system-window box in dark mode.
+            auto* theme = reinterpret_cast<native_theme_controls::State*>(
+                GetPropW(hwnd, L"MyDMThemeState"));
+            if (theme) {
+                SetBkColor(dc, theme->colors.bg);
+                return reinterpret_cast<LRESULT>(theme->bg);
+            }
             return reinterpret_cast<LRESULT>(GetSysColorBrush(COLOR_WINDOW));
         }
     }
@@ -1989,13 +1998,14 @@ inline bool ensure_file_properties_class() {
 
 // --- Progress dialog (modeless) ---------------------------------------------
 
-constexpr int kProgTab0 = 6301, kProgTab1 = 6302, kProgTab2 = 6303,
+constexpr int kProgTab0 = 6301,
               kProgUrl = 6304, kProgBar = 6305, kProgDetails = 6306,
               kProgPause = 6307, kProgCancel = 6308, kProgSlotList = 6309,
               kProgSegmentBar = 6310, kProgTabMessage = 6311;
 
 inline LRESULT CALLBACK segment_bar_proc(HWND hwnd, UINT msg, WPARAM wparam,
                                          LPARAM lparam) {
+    if (msg == WM_ERASEBKGND) return 1;
     if (msg == WM_PAINT) {
         auto* window = reinterpret_cast<ProgressWindow*>(
             GetWindowLongPtrW(hwnd, GWLP_USERDATA));
@@ -2003,25 +2013,40 @@ inline LRESULT CALLBACK segment_bar_proc(HWND hwnd, UINT msg, WPARAM wparam,
         HDC dc = BeginPaint(hwnd, &paint);
         RECT rect{};
         GetClientRect(hwnd, &rect);
-        HBRUSH bg = reinterpret_cast<HBRUSH>(COLOR_WINDOW + 1);
+        auto colors = native_theme_controls::palette(
+            native_theme_controls::current_dark(hwnd));
+        HBRUSH bg = CreateSolidBrush(colors.bg);
         FillRect(dc, &rect, bg);
-        if (window) {
-            // main.py:978-982 colours: done=ACCENT #69c977,
-            // active=BLUE #4a9ad6, other=#6787b1 (theme.py:12,14).
+        DeleteObject(bg);
+        RECT inner = rect;
+        InflateRect(&inner, -1, -1);
+        if (window && inner.right > inner.left && inner.bottom > inner.top) {
+            // Each worker slice is a blue two-tone block (lighter top half,
+            // darker bottom half) with a 1px red start-position divider.
+            const int width = (std::max)(1, int(inner.right - inner.left));
+            const int middle = (inner.top + inner.bottom) / 2;
             for (const SegmentSpan& span : window->last_view.spans) {
-                COLORREF colour = span.status == "done"
-                                      ? RGB(0x69, 0xC9, 0x77)
-                                      : span.status == "active"
-                                            ? RGB(0x4A, 0x9A, 0xD6)
-                                            : RGB(0x67, 0x87, 0xB1);
-                HBRUSH brush = CreateSolidBrush(colour);
-                // A resize can precede the next presenter tick.
-                const int width = (std::max)(1, int(rect.right) - 2);
-                RECT piece{MulDiv(span.x0, width, window->span_width) + 1, 2,
-                           MulDiv(span.x1, width, window->span_width) + 1, rect.bottom - 2};
-                FillRect(dc, &piece, brush);
-                DeleteObject(brush);
+                int x0 = inner.left + MulDiv(span.x0, width, window->span_width);
+                int x1 = inner.left + MulDiv(span.x1, width, window->span_width);
+                if (x1 <= x0) x1 = x0 + 1;
+                RECT top{x0, inner.top, x1, middle};
+                RECT bottom{x0, middle, x1, inner.bottom};
+                HBRUSH light = CreateSolidBrush(RGB(0x28, 0x90, 0xe8));
+                FillRect(dc, &top, light);
+                DeleteObject(light);
+                HBRUSH deep = CreateSolidBrush(RGB(0x0d, 0x5c, 0xb0));
+                FillRect(dc, &bottom, deep);
+                DeleteObject(deep);
+                RECT divider{x0, inner.top, x0 + 1, inner.bottom};
+                HBRUSH red = CreateSolidBrush(RGB(0xd9, 0x2b, 0x2b));
+                FillRect(dc, &divider, red);
+                DeleteObject(red);
             }
+        }
+        if (window) {
+            HBRUSH edge = CreateSolidBrush(colors.edge);
+            FrameRect(dc, &rect, edge);
+            DeleteObject(edge);
         }
         EndPaint(hwnd, &paint);
         return 0;
@@ -2041,6 +2066,55 @@ inline bool ensure_segment_bar_class() {
         return GetLastError() == ERROR_CLASS_ALREADY_EXISTS;
     }();
     return registered;
+}
+
+// Overall progress: flat vivid-green fill over a crisp track with a 1px
+// EDGE frame, replacing the Aero shimmer of the stock progress bar.
+inline LRESULT CALLBACK flat_progress_proc(HWND hwnd, UINT msg, WPARAM wparam,
+                                          LPARAM lparam, UINT_PTR id,
+                                          DWORD_PTR) {
+    if (msg == WM_NCDESTROY) {
+        RemoveWindowSubclass(hwnd, flat_progress_proc, id);
+        return DefSubclassProc(hwnd, msg, wparam, lparam);
+    }
+    if (msg == WM_ERASEBKGND) return 1;
+    if (msg == WM_PAINT) {
+        PAINTSTRUCT paint{};
+        HDC dc = BeginPaint(hwnd, &paint);
+        if (!dc) return 0;
+        RECT rect{};
+        GetClientRect(hwnd, &rect);
+        auto colors = native_theme_controls::palette(
+            native_theme_controls::current_dark(hwnd));
+        HBRUSH track = CreateSolidBrush(RGB(0xe6, 0xe6, 0xe6));
+        FillRect(dc, &rect, track);
+        DeleteObject(track);
+        PBRANGE range{};
+        SendMessageW(hwnd, PBM_GETRANGE, FALSE,
+                     reinterpret_cast<LPARAM>(&range));
+        const int pos = static_cast<int>(
+            SendMessageW(hwnd, PBM_GETPOS, 0, 0));
+        const int span = range.iHigh - range.iLow;
+        int fraction = span > 0 ? pos - range.iLow : 0;
+        if (fraction < 0) fraction = 0;
+        if (fraction > span) fraction = span;
+        RECT fill = rect;
+        InflateRect(&fill, -1, -1);
+        if (span > 0)
+            fill.right = fill.left +
+                MulDiv(fill.right - fill.left, fraction, span);
+        if (span > 0 && fill.right > fill.left && fill.bottom > fill.top) {
+            HBRUSH green = CreateSolidBrush(RGB(0x10, 0xa3, 0x2c));
+            FillRect(dc, &fill, green);
+            DeleteObject(green);
+        }
+        HBRUSH edge = CreateSolidBrush(colors.edge);
+        FrameRect(dc, &rect, edge);
+        DeleteObject(edge);
+        EndPaint(hwnd, &paint);
+        return 0;
+    }
+    return DefSubclassProc(hwnd, msg, wparam, lparam);
 }
 
 // WS_MINIMIZEBOX gives the progress window a minimize button beside close.
@@ -2102,9 +2176,7 @@ inline void progress_layout(HWND hwnd, ProgressWindow* window) {
         if (child) MoveWindow(child, x, y, width, height, TRUE);
     };
     const int margin = px(14), right = client.right - margin, width = right - margin;
-    place(GetDlgItem(hwnd, kProgTab0), margin, px(12), px(150), px(26));
-    place(GetDlgItem(hwnd, kProgTab1), px(172), px(12), px(150), px(26));
-    place(GetDlgItem(hwnd, kProgTab2), px(330), px(12), px(190), px(26));
+    place(window->tab_strip, margin, px(12), width, px(26));
     // The inline fallback needs its own row even in compact mode.
     const int offset = GetWindowTextLengthW(window->tab_message) ? px(22) : 0;
     ShowWindow(window->tab_message, offset ? SW_SHOW : SW_HIDE);
@@ -2117,6 +2189,10 @@ inline void progress_layout(HWND hwnd, ProgressWindow* window) {
         place(window->labels[i], margin, y, px(164), px(20));
         place(values[i], px(186), y, right - px(186), px(20));
     }
+    // 1px EDGE frame around the URL field and the two-column metadata grid.
+    window->info_frame = RECT{margin - 4, px(42) + offset, right + 4,
+                              px(78 + 5 * 21 + 20) + offset + 4};
+    InvalidateRect(hwnd, &window->info_frame, FALSE);
     const int buttons = window->presenter.details ? px(236) + offset
                                                    : client.bottom - margin - px(28);
     place(window->bar, margin, buttons - px(26), width, px(18));
@@ -2174,9 +2250,18 @@ inline LRESULT CALLBACK progress_proc(HWND hwnd, UINT msg, WPARAM wparam,
             return CreateWindowExW(ex_style, klass, text, WS_CHILD | WS_VISIBLE | style,
                                    0, 0, 0, 0, hwnd, menu_id(id), GetModuleHandleW(nullptr), nullptr);
         };
-        const auto& tabs = progress_tab_names();
-        for (int i = 0; i < 3; ++i)
-            control(L"BUTTON", to_wide(tabs[i]).c_str(), WS_TABSTOP, kProgTab0 + i);
+        window->tab_strip = control(WC_TABCONTROLW, L"",
+                                    WS_TABSTOP | WS_CLIPSIBLINGS, kProgTab0);
+        if (window->tab_strip) {
+            const auto& tabs = progress_tab_names();
+            for (int i = 0; i < 3; ++i) {
+                TCITEMW item{};
+                item.mask = TCIF_TEXT;
+                std::wstring wide = to_wide(tabs[i]);
+                item.pszText = wide.data();
+                TabCtrl_InsertItem(window->tab_strip, i, &item);
+            }
+        }
         window->tab_message = control(L"STATIC", L"", SS_LEFT, kProgTabMessage);
         window->url_edit = control(L"EDIT", L"", WS_TABSTOP | ES_READONLY | ES_AUTOHSCROLL,
                                    kProgUrl, WS_EX_CLIENTEDGE);
@@ -2191,8 +2276,10 @@ inline LRESULT CALLBACK progress_proc(HWND hwnd, UINT msg, WPARAM wparam,
             *values[i] = control(L"STATIC", L"", SS_LEFT, 0);
         }
         window->bar = control(PROGRESS_CLASSW, L"", PBS_SMOOTH, kProgBar);
-        if (window->bar)
+        if (window->bar) {
             SendMessageW(window->bar, PBM_SETRANGE32, 0, 10000);
+            SetWindowSubclass(window->bar, flat_progress_proc, 4, 0);
+        }
         window->details_button = control(L"BUTTON", L"<< Hide details", WS_TABSTOP, kProgDetails);
         control(L"BUTTON", L"Cancel", WS_TABSTOP, kProgCancel);
         window->pause_button = control(L"BUTTON", L"Pause", WS_TABSTOP, kProgPause);
@@ -2200,8 +2287,9 @@ inline LRESULT CALLBACK progress_proc(HWND hwnd, UINT msg, WPARAM wparam,
             L"STATIC", L"Start positions and download progress by connections",
             SS_LEFT, 0);
         window->detail_controls = {window->threads_label};
-        window->segment_bar = control(L"MyDMNativeSegmentBar", L"", 0, kProgSegmentBar,
-                                      WS_EX_CLIENTEDGE);
+        // The bar paints its own 1px EDGE frame; a WS_EX_CLIENTEDGE would
+        // add the white 3D sunken box around it in dark mode.
+        window->segment_bar = control(L"MyDMNativeSegmentBar", L"", 0, kProgSegmentBar);
         if (window->segment_bar) {
             SetWindowLongPtrW(window->segment_bar, GWLP_USERDATA,
                               reinterpret_cast<LONG_PTR>(window));
@@ -2232,6 +2320,18 @@ inline LRESULT CALLBACK progress_proc(HWND hwnd, UINT msg, WPARAM wparam,
         progress_layout(hwnd, window);
         return 0;
     }
+    if (msg == WM_PAINT) {
+        PAINTSTRUCT paint{};
+        HDC dc = BeginPaint(hwnd, &paint);
+        if (dc && window->info_frame.right > window->info_frame.left) {
+            HBRUSH edge = CreateSolidBrush(native_theme_controls::palette(
+                native_theme_controls::current_dark(hwnd)).edge);
+            FrameRect(dc, &window->info_frame, edge);
+            DeleteObject(edge);
+        }
+        EndPaint(hwnd, &paint);
+        return 0;
+    }
     if (msg == WM_DPICHANGED && lparam) {
         const RECT& r = *reinterpret_cast<RECT*>(lparam);
         progress_set_dpi(hwnd, LOWORD(wparam));
@@ -2243,28 +2343,31 @@ inline LRESULT CALLBACK progress_proc(HWND hwnd, UINT msg, WPARAM wparam,
     if (msg == WM_NCDESTROY) {
         if (HANDLE font = RemovePropW(hwnd, L"MyDMProgressFont")) DeleteObject(font);
     }
-    if (msg == WM_COMMAND) {
-        int id = LOWORD(wparam);
-        if (id == kProgTab1 || id == kProgTab2) {
-            // Python raises a modal info box for these tabs
+    if (msg == WM_NOTIFY) {
+        auto* notice = reinterpret_cast<NMHDR*>(lparam);
+        if (notice && notice->hwndFrom == window->tab_strip &&
+            notice->code == TCN_SELCHANGE) {
+            // Python raises a modal info box for the last two tabs
             // (app/main.py:861-867); the Download status tab is silent.
-            const char* title = id == kProgTab1 ? "Speed Limiter"
-                                                : "Options on completion";
-            std::string body = progress_tab_message(title);
-            if (window->input.info_callback)
-                window->input.info_callback(window->input.callback_context,
-                                            title, body);
-            else {
-                set_status_text(window->tab_message, body);
-                progress_layout(hwnd, window);
+            int page = TabCtrl_GetCurSel(window->tab_strip);
+            if (page <= 0) {
+                set_status_text(window->tab_message, "");
+            } else {
+                const char* title = page == 1 ? "Speed Limiter"
+                                             : "Options on completion";
+                std::string body = progress_tab_message(title);
+                if (window->input.info_callback)
+                    window->input.info_callback(window->input.callback_context,
+                                                title, body);
+                else
+                    set_status_text(window->tab_message, body);
             }
-            return 0;
-        }
-        if (id == kProgTab0) {
-            set_status_text(window->tab_message, "");
             progress_layout(hwnd, window);
             return 0;
         }
+    }
+    if (msg == WM_COMMAND) {
+        int id = LOWORD(wparam);
         if (id == kProgDetails) {
             window->presenter.toggle_details();
             progress_apply_details_visibility(window);

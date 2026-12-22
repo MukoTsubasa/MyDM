@@ -41,7 +41,13 @@ let synced;
 const ready = new Promise(resolve => {synced = resolve;});
 const stored = {};
 const context = vm.createContext({
-  URL, setTimeout, clearTimeout, console, importScripts() {}, RequestWatcher: {start() {}},
+  URL, setTimeout, clearTimeout, console,
+  importScripts(file) {
+    if (file === 'classify.js') {
+      vm.runInContext(fs.readFileSync(require('node:path').join(require('node:path').dirname(process.argv[3]), 'classify.js'), 'utf8'), context);
+    }
+  },
+  RequestWatcher: {start() {}},
   fetch() {fallbacks++; throw new Error('HTTP fallback prohibited in this fixture');},
   chrome: {
     runtime: {

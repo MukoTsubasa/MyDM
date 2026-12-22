@@ -860,51 +860,44 @@ function dispositionFilename(value) {
   return name;
 }
 
-// The URL's own last path segment when it names a real media/manifest file
-// ("/video/4687.mp4"); generic endpoints (remote_control.php) return ''.
-function urlFilename(url) {
-  try {
-    const u = new URL(url);
-    const seg = u.pathname.replace(/\/+$/, '').split('/').pop() || '';
-    if (!seg) return '';
-    let decoded = seg;
-    try { decoded = decodeURIComponent(seg); } catch (e) { /* keep raw */ }
-    if (!decoded || decoded.length > 140) return '';
-    const m = /\.([a-z0-9]{1,10})$/i.exec(decoded);
-    if (!m) return '';
-    const ext = m[1].toLowerCase();
-    let allowed = /\.(mp4|webm|mkv|mov|avi|flv|m4v|mp3|m4a|aac|wav|ogg|opus|m3u8|mpd)$/i.test('.' + ext);
-    if (typeof MyDMClassify !== 'undefined' && MyDMClassify) {
-      const cfg = MyDMClassify.currentConfig();
-      allowed = cfg.media_exts.indexOf(ext) >= 0 || cfg.manifest_exts.indexOf(ext) >= 0;
-    }
-    return allowed ? cleanFileName(decoded) : '';
-  } catch (e) { return ''; }
+// A server-minted opaque stem carries no human name: a generic script
+// endpoint ("remote_control", "get_file", ...), a long hex digest, or a long
+// unbroken token is a storage key, not a title. Mirrors opaque_stem() in
+// native/link_parity.h.
+function isOpaqueFilename(name) {
+  const text = String(name || '');
+  if (!text) return false;
+  const dot = text.lastIndexOf('.');
+  const stem = dot >= 0 ? text.slice(0, dot) : text;
+  const lower = stem.toLowerCase();
+  if (lower === 'remote_control' || lower === 'get_file' ||
+      lower === 'download' || lower === 'index' || lower === 'default') {
+    return true;
+  }
+  if (stem.length < 32) return false;
+  let hex = true;
+  let token = true;
+  for (const c of stem) {
+    hex = hex && /[0-9a-fA-F]/.test(c);
+    token = token && /[0-9A-Za-z_-]/.test(c);
+  }
+  return hex || (token && stem.length >= 64);
 }
 
 // One filename precedence for every capture path: explicit name (observed
-// Content-Disposition / candidate name) > observed Content-Disposition >
-// media-looking URL basename > page title + guessed extension.
+// Content-Disposition / candidate name) > observed Content-Disposition.
+// Only trustworthy human names leave the worker; everything else returns ''
+// so the native host's resolver (CD > original URL > file= query > page
+// title + MIME > final URL) can pick a proper name.
 function pickCaptureFilename(options) {
   const opts = options || {};
   const explicit = cleanFileName(opts.explicit || '');
-  if (explicit && explicit !== '.' && explicit !== '..') return explicit;
+  if (explicit && explicit !== '.' && explicit !== '..' && !isOpaqueFilename(explicit)) {
+    return explicit;
+  }
   const cd = cleanFileName(dispositionFilename(headerValue(opts.headers || {}, 'content-disposition')));
-  if (cd && cd !== '.' && cd !== '..') return cd;
-  const fromUrl = urlFilename(opts.url || '');
-  if (fromUrl) return fromUrl;
-  const title = cleanFileName(opts.title || '');
-  if (title) return (title + '.' + guessExtension(opts.url || '', opts.mime || '')).slice(0, 160);
+  if (cd && cd !== '.' && cd !== '..' && !isOpaqueFilename(cd)) return cd;
   return '';
-}
-
-function guessExtension(url, mime) {
-  const path = String(url || '').split('?')[0].split('#')[0];
-  const m = path.match(/\.(mp4|webm|mkv|mov|avi|flv|m4v|mp3|m4a|aac|wav|ogg|opus|m3u8|mpd)$/i);
-  if (m) return m[1].toLowerCase();
-  if (mime && /audio/i.test(mime)) return 'mp3';
-  if (mime && /video/i.test(mime)) return 'mp4';
-  return 'mp4';
 }
 
 function buildCapture(o) {

@@ -5,7 +5,7 @@
 // Pure placement math for the download-complete popups. Header-only and
 // Win32-free so the tests can compile and exercise it on its own.
 //
-// The popup is designed at 96 DPI (340 x 172 client units). Every dimension
+// The popup is designed at 96 DPI (480 x 265 client units). Every dimension
 // is scaled with the *per-monitor* DPI of the owner, then centered in that
 // monitor's work area. Additional popups are offset symmetrically around the
 // center (alternating sign per ring) so a stack stays around the middle
@@ -27,8 +27,8 @@ inline int scale(int logical, int dpi) {
 
 inline Placement completion_popup(WorkArea work, int dpi, int stacked) {
     if (dpi <= 0) dpi = 96;
-    const int width = scale(340, dpi);
-    const int height = scale(172, dpi);
+    const int width = scale(480, dpi);
+    const int height = scale(265, dpi);
     const int step = scale(18, dpi);
     int x = work.left + (work.right - work.left - width) / 2;
     int y = work.top + (work.bottom - work.top - height) / 2;

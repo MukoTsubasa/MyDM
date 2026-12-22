@@ -146,9 +146,11 @@ class CaptureMetadataPersistenceTests(unittest.TestCase):
     def test_probe_and_stream_sizes_are_public_only(self):
         host = function(source(), "std::string native_message(")
         probe = block(host, 'if (action == "probe")', 'if (action == "fileInfo")')
-        self.assertLess(probe.find("is_public_url_native(url)"),
+        self.assertLess(probe.find("is_public_url_native(job.url)"),
                         probe.find("probe_size("))
-        self.assertIn("if (count++ >= 12) break;", probe)
+        self.assertIn("if (jobs.size() >= 100) break;", probe)
+        self.assertIn("const Json* evidence = request.get(\"evidence\");", probe)
+        self.assertIn("probe_size_authenticated(", probe)
         streams = block(host, 'if (action == "streamSizes")',
                         'if (action == "batch")')
         self.assertLess(streams.find("is_public_url_native(url)"),

@@ -32,22 +32,22 @@ int main() {
     const WorkArea primary{0, 0, 1920, 1040};
     // 96 DPI: exact design size, exact centering.
     Placement p96 = completion_popup(primary, 96, 0);
-    assert(p96.width == 340 && p96.height == 172);
-    assert(p96.x == (1920 - 340) / 2 && p96.y == (1040 - 172) / 2);
+    assert(p96.width == 480 && p96.height == 265);
+    assert(p96.x == (1920 - 480) / 2 && p96.y == (1040 - 265) / 2);
     // 144 DPI: 1.5x size, still centered.
     Placement p144 = completion_popup(primary, 144, 0);
-    assert(p144.width == 510 && p144.height == 258);
-    assert(p144.x == (1920 - 510) / 2 && p144.y == (1040 - 258) / 2);
+    assert(p144.width == 720 && p144.height == 398);
+    assert(p144.x == (1920 - 720) / 2 && p144.y == (1040 - 398) / 2);
     // 192 DPI: 2x size.
     Placement p192 = completion_popup(primary, 192, 0);
-    assert(p192.width == 680 && p192.height == 344);
-    assert(p192.x == (1920 - 680) / 2 && p192.y == (1040 - 344) / 2);
+    assert(p192.width == 960 && p192.height == 530);
+    assert(p192.x == (1920 - 960) / 2 && p192.y == (1040 - 530) / 2);
     // Negative-coordinate secondary monitor (left of the primary).
     const WorkArea left{-1920, -200, 0, 880};
     Placement secondary = completion_popup(left, 144, 0);
-    assert(secondary.width == 510 && secondary.height == 258);
-    assert(secondary.x == -1920 + (1920 - 510) / 2);
-    assert(secondary.y == -200 + (1080 - 258) / 2);
+    assert(secondary.width == 720 && secondary.height == 398);
+    assert(secondary.x == -1920 + (1920 - 720) / 2);
+    assert(secondary.y == -200 + (1080 - 398) / 2);
     assert_inside(secondary, left);
     // Stacked popups offset around the center but never leave the work area.
     Placement first = completion_popup(primary, 144, 0);
@@ -94,8 +94,8 @@ class NativePopupSourceTests(unittest.TestCase):
     def test_completion_uses_per_monitor_placement(self):
         main = (ROOT / "native" / "main.cpp").read_text(encoding="utf-8")
         self.assertIn("popup_geometry::completion_popup(", main)
-        self.assertNotIn("dialog_layout::fit(popup, nullptr, 340, 172, 96)", main)
-        self.assertIn("dialog_layout::fit(popup, nullptr, 340, 172, dpi)", main)
+        self.assertNotIn("dialog_layout::fit(popup, nullptr, 480, 265, 96)", main)
+        self.assertIn("dialog_layout::fit(popup, nullptr, 480, 265, dpi)", main)
 
     def test_file_info_and_progress_share_activation(self):
         dialogs = (ROOT / "native" / "ui_dialogs.h").read_text(encoding="utf-8")

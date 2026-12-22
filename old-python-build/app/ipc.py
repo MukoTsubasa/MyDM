@@ -157,11 +157,28 @@ class IPCServer:
 
             def _sync_payload(self) -> dict:
                 config = app.config
+
+                def tokens(key: str) -> list[str]:
+                    return str(config.get(key, "")).replace(",", " ").split()
+
+                def patterns(key: str) -> list[str]:
+                    return [line.strip() for line in
+                            str(config.get(key, "")).splitlines() if line.strip()]
+
                 return {
                     "enabled": True,
-                    "allowed_extensions": str(config.get("allowed_extensions", "")).split(),
-                    "blocked_sites": str(config.get("blocked_sites", "")).replace(",", " ").split(),
-                    "blocked_urls": str(config.get("blocked_urls", "")).replace(",", " ").split(),
+                    "allowed_extensions": tokens("allowed_extensions"),
+                    "blocked_sites": tokens("blocked_sites"),
+                    "blocked_urls": tokens("blocked_urls"),
+                    # Config-driven capture classification (extension/classify.js).
+                    # Empty lists keep the extension's built-in defaults.
+                    "media_exts": tokens("media_exts"),
+                    "segment_exts": tokens("segment_exts"),
+                    "manifest_exts": tokens("manifest_exts"),
+                    "manifest_types": tokens("manifest_types"),
+                    "media_types": tokens("media_types"),
+                    "url_patterns": patterns("url_patterns"),
+                    "noise_paths": tokens("noise_paths"),
                     "appVersion": "1.0.0",
                     "policyVersion": 1,
                 }
