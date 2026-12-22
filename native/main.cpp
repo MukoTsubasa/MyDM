@@ -1830,6 +1830,28 @@ public:
             sql.sqlite3_finalize(check);
             if (conflict) { exec("ROLLBACK"); return 0; }
         }
+        // URL-level coalescing for File Info placeholders: a second prompt
+        // request for the same URL (double click, retried message, or an older
+        // extension without a deterministic captureId) reuses the pending
+        // placeholder instead of creating a second row / showing a second
+        // dialog.
+        if (status == L"awaiting") {
+            sqlite3_stmt* pending_row = nullptr;
+            long long existing_url = 0;
+            if (sql.sqlite3_prepare_v2(db,
+                    "SELECT id FROM native_jobs WHERE url=? AND status='awaiting' "
+                    "AND prompt_kind='file_info' ORDER BY id LIMIT 1",
+                    -1, &pending_row, nullptr) == SQLITE_OK) {
+                bind_text_value(pending_row, 1, utf8(row.url));
+                if (sql.sqlite3_step(pending_row) == SQLITE_ROW)
+                    existing_url = sql.sqlite3_column_int64(pending_row, 0);
+                sql.sqlite3_finalize(pending_row);
+            }
+            if (existing_url) {
+                if (!exec("COMMIT")) { exec("ROLLBACK"); return 0; }
+                return existing_url;
+            }
+        }
         sqlite3_stmt* st = nullptr;
         if (sql.sqlite3_prepare_v2(db,
                 "INSERT INTO native_jobs(url,filename,path,status,capture_id,headers,"
@@ -11886,6 +11908,16 @@ bool http_fetch_text(const std::wstring& url, const std::wstring& referer,
 }
 
 
+// A media-looking probe answered with an HTML/JSON/plain-text error body is a
+// soft error page (expired signed link, login stub): its tiny Content-Length
+// is not the media file's size and must not be shown or persisted as one.
+bool probe_document_type(const std::string& content_type) {
+    const std::string t = capture_parity::lower(capture_parity::trim(content_type));
+    return t.rfind("text/html", 0) == 0 || t.rfind("application/xhtml", 0) == 0 ||
+           t.rfind("application/json", 0) == 0 || t.rfind("text/plain", 0) == 0 ||
+           t.rfind("application/xml", 0) == 0;
+}
+
 long long probe_size(const std::wstring& url, const std::wstring& referer,
                      bool proxy_configured = false,
                      bool anonymous_cross_origin = false) {
@@ -11897,12 +11929,13 @@ long long probe_size(const std::wstring& url, const std::wstring& referer,
     if (anonymous_cross_origin &&
         !capture_parity::same_origin(utf8(url), utf8(referer)))
         initial_referer.clear();
-    std::string body, range_header, length_header;
+    std::string body, range_header, length_header, content_type;
     DWORD status = 0;
     if (!http_fetch_text(url, initial_referer, L"bytes=0-0", body, &status,
-                         &range_header, nullptr, 4096, true, &length_header,
+                         &range_header, &content_type, 4096, true, &length_header,
                          proxy_configured, nullptr, nullptr, false,
                          anonymous_cross_origin)) return 0;
+    if (probe_document_type(content_type)) return 0;
     return capture_parity::probe_response_size(status, range_header, length_header);
 }
 
@@ -11932,6 +11965,7 @@ long long probe_size_authenticated(
         auto it = hop.fields.find(name);
         return it == hop.fields.end() ? std::string() : it->second;
     };
+    if (probe_document_type(get("content-type"))) return 0;
     return capture_parity::probe_response_size(
         hop.status, get("content-range"), get("content-length"));
 }
@@ -12393,6 +12427,15 @@ std::string native_message(const Json& request, const std::wstring& db_path,
             setting_tokens_json(store.setting("blocked_sites"), true) +
             ",\"blocked_urls\":" +
             setting_tokens_json(store.setting("blocked_urls"), true) +
+            // Config-driven classification (extension/classify.js). Empty
+            // arrays keep the built-in defaults, matching an older app.
+            ",\"media_exts\":" + setting_tokens_json(store.setting("media_exts"), true) +
+            ",\"segment_exts\":" + setting_tokens_json(store.setting("segment_exts"), true) +
+            ",\"manifest_exts\":" + setting_tokens_json(store.setting("manifest_exts"), true) +
+            ",\"manifest_types\":" + setting_tokens_json(store.setting("manifest_types"), true) +
+            ",\"media_types\":" + setting_tokens_json(store.setting("media_types"), true) +
+            ",\"url_patterns\":" + setting_tokens_json(store.setting("url_patterns"), true) +
+            ",\"noise_paths\":" + setting_tokens_json(store.setting("noise_paths"), true) +
             ",\"appVersion\":\"1.0.2 Beta preview\",\"policyVersion\":1}";
     }
     if (action == "status" || action == "config") {
@@ -12489,21 +12532,108 @@ std::string native_message(const Json& request, const std::wstring& db_path,
     if (action == "probe") {
         const Json* urls = request.get("urls");
         std::wstring referer = wide(request.string("referer"));
-        std::string result = prefix + "\"ok\":true,\"sizes\":{";
-        bool first = true;
-        int count = 0;
+        const Json* evidence = request.get("evidence");
+        const std::wstring proxy_url = store.setting("proxy_url");
+        const std::wstring proxy_bypass = store.setting("proxy_bypass");
+        struct ProbeJob {
+            std::string raw;
+            std::wstring url;
+            ProbeReplay replay;
+            bool authenticated = false;
+        };
+        std::vector<ProbeJob> jobs;
         if (urls && urls->type == Json::Type::array) {
             for (const Json& item : urls->items) {
-                if (count++ >= 12) break;
+                // Bound matches the worker's 100-URL request cap; probes run
+                // with a small worker pool below instead of one at a time.
+                if (jobs.size() >= 100) break;
                 if (item.type != Json::Type::string) continue;
-                std::wstring url = wide(item.text);
-                if (!is_public_url_native(url)) continue;
-                long long size = probe_size(url, referer,
-                    !store.setting("proxy_url").empty(), true);
-                if (!first) result += ",";
-                first = false;
-                result += json_quote(item.text) + ":" + std::to_string(size);
+                ProbeJob job;
+                job.raw = item.text;
+                job.url = wide(item.text);
+                if (!is_public_url_native(job.url)) continue;
+                // Replay the browser's observed headers/cookies when the
+                // extension supplied evidence for this URL. Only browser-sent,
+                // safe request headers are accepted; framing/hop-by-hop and
+                // captured Range are dropped, Cookie comes from the dedicated
+                // field only, and probe_hop_fetch still strips cross-origin
+                // credentials on redirects.
+                if (evidence && evidence->type == Json::Type::object) {
+                    const Json* entry = evidence->get(item.text.c_str());
+                    if (entry && entry->type == Json::Type::object) {
+                        std::map<std::string, bool> seen_names;
+                        const Json* headers = entry->get("headers");
+                        if (headers && headers->type == Json::Type::object) {
+                            for (const auto& field : headers->fields) {
+                                if (field.second.type != Json::Type::string) continue;
+                                std::wstring name = wide(field.first);
+                                std::wstring value = wide(field.second.text);
+                                const std::wstring lower =
+                                    download_redirect::detail::ascii_lower(name);
+                                if (lower == L"cookie" || lower == L"accept-encoding" ||
+                                    lower == L"range" || lower == L"if-range")
+                                    continue;
+                                if (download_redirect::detail::droppable_header(name) ||
+                                    !download_redirect::detail::header_token_ok(name, value))
+                                    continue;
+                                const std::string key = utf8(lower);
+                                if (seen_names.count(key)) continue;
+                                seen_names[key] = true;
+                                job.replay.emplace_back(name, value);
+                            }
+                        }
+                        const std::string cookies = entry->string("cookies");
+                        if (!cookies.empty()) {
+                            const std::wstring cookie_name = L"Cookie";
+                            const std::wstring cookie_value = wide(cookies);
+                            if (download_redirect::detail::header_token_ok(
+                                    cookie_name, cookie_value))
+                                job.replay.emplace_back(cookie_name, cookie_value);
+                        }
+                    }
+                }
+                if (!job.replay.empty()) {
+                    bool has_agent = false;
+                    for (const auto& [name, unused] : job.replay) {
+                        (void)unused;
+                        if (download_redirect::detail::ascii_lower(name) == L"user-agent")
+                            has_agent = true;
+                    }
+                    if (!has_agent)
+                        job.replay.emplace_back(L"User-Agent", L"Mozilla/5.0");
+                    job.authenticated = true;
+                }
+                jobs.push_back(std::move(job));
             }
+        }
+        std::vector<long long> sizes(jobs.size(), 0);
+        std::atomic<std::size_t> next_job{0};
+        const std::size_t worker_count =
+            jobs.empty() ? 0 : (std::min<std::size_t>(6, jobs.size()));
+        std::vector<std::thread> workers;
+        workers.reserve(worker_count);
+        for (std::size_t w = 0; w < worker_count; ++w) {
+            workers.emplace_back([&]() {
+                for (;;) {
+                    const std::size_t i = next_job.fetch_add(1);
+                    if (i >= jobs.size()) break;
+                    const ProbeJob& job = jobs[i];
+                    if (job.authenticated) {
+                        sizes[i] = probe_size_authenticated(
+                            job.url, job.replay, L"", proxy_url, proxy_bypass, false);
+                    } else {
+                        sizes[i] = probe_size(job.url, referer, !proxy_url.empty(), true);
+                    }
+                }
+            });
+        }
+        for (std::thread& worker : workers) worker.join();
+        std::string result = prefix + "\"ok\":true,\"sizes\":{";
+        bool first = true;
+        for (std::size_t i = 0; i < jobs.size(); ++i) {
+            if (!first) result += ",";
+            first = false;
+            result += json_quote(jobs[i].raw) + ":" + std::to_string(sizes[i]);
         }
         return result + "}}";
     }
@@ -18144,7 +18274,7 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
                 app->last_statuses[row.id] = row.status;
         }
         DragAcceptFiles(hwnd, TRUE);
-        SetTimer(hwnd, 1, 10000, nullptr);
+        SetTimer(hwnd, 1, 1000, nullptr);
         app->refresh();
         apply_theme(app);
         return 0;
@@ -18256,8 +18386,8 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
                 if (native.setting("auto_check_updates") == L"1")
                     start_update_check(app, true);
             }
-            // The capture host is a separate process and cannot post
-            // WM_UPDATED, so this timer is the only wake-up for its rows: a
+            // The capture host wakes the GUI with WM_UPDATED; this timer is
+            // only the bounded backstop for rows it could not announce. A
             // capture must be scanned (and claimed by an active wait) before
             // the File Info prompt or the queue touches it.
             if (!app->prompting_file_info) scan_refresh_candidates(app);
@@ -18318,14 +18448,19 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
             present_progress_window(app, static_cast<long long>(wparam));
             return 0;
         case WM_UPDATED:
+            // Browser captures land in the shared database from the native
+            // messaging host process. Claim refresh-wait rows first, then
+            // surface a pending File Info prompt before the list refresh /
+            // queue pass: the dialog is the user-visible result of the
+            // capture and must not wait behind unrelated UI work.
+            if (!app->prompting_file_info) scan_refresh_candidates(app);
+            prompt_for_awaiting_rows(app);
             app->reap();
             finish_download_removals(app);
             app->refresh();
-            // Discover matching new rows before the File Info prompt or the
-            // queue runs, so a refresh capture is claimed by its wait and
-            // never opens as an unrelated download first.
-            if (!app->prompting_file_info) scan_refresh_candidates(app);
-            prompt_for_awaiting_rows(app);
+            // Let a second pending prompt through (one dialog per call) after
+            // the list reflects the accepted capture.
+            if (!app->prompting_file_info) prompt_for_awaiting_rows(app);
             advance_queue(app);
             // Present pending error prompts only now that refresh() and the
             // queue pass are complete. Re-read the row: its state may have

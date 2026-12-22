@@ -351,3 +351,56 @@ Until the corresponding native milestones land:
   Extension-only staging (copy of the installed packaged extension plus
   changed scripts, native-only constants validated) is described above; the
   live Edge run of that staged copy is still pending.
+
+## Capture responsiveness, dedupe and config-driven classification
+
+- **Shared classifier (`extension/classify.js`).** One module owns the media,
+  manifest, segment, MIME and noise lists and the stream-hint URL patterns
+  used by the worker, the content script and the bulk picker (`bulk.html`
+  loads it; `executeScript` passes its snapshot as `args`). The desktop app
+  can override the lists through the `/sync` policy fields `media_exts`,
+  `segment_exts`, `manifest_exts`, `manifest_types`, `media_types`,
+  `url_patterns` and `noise_paths`; missing or empty arrays keep the built-in
+  defaults. The worker mirrors the effective snapshot to
+  `storage.local.classifyConfig`, which the content script applies on startup
+  and on change. The MAIN-world HLS hook keeps a small local manifest test
+  (it cannot read the policy snapshot); `tests/classify.test.js` fails if its
+  lists drift from the defaults.
+- **One File Info prompt per file.** `showFileInfo` sends a deterministic
+  `captureId` derived from the tab and the durable URL; overlapping duplicate
+  clicks share one in-flight native request on the shared persistent port
+  (no per-click host process). The native host dedupes by both
+  `(captureId, url)` and, for `awaiting` File Info placeholders, by URL, so a
+  double click, a retried message, or an older extension without a
+  deterministic id reuses the pending placeholder instead of creating a
+  second row and dialog. The worker uses the same pattern for manual
+  downloads.
+- **Observed metadata is kept.** `mediaDetected` now carries the observed
+  size (Content-Length / Content-Range total) and the Content-Disposition
+  filename to the content script, which applies them instead of re-probing
+  anonymously. `showFileInfo`, manual captures and bulk items use one
+  filename precedence: explicit/candidate name, then observed
+  Content-Disposition (RFC 5987 `filename*` first), then a media-looking URL
+  basename, then page title plus guessed extension. `probeSizes` forwards the
+  watcher's observed per-URL request headers and cookies; the host replays
+  them through the same-origin/credential-aware probe path, with safe-header
+  filtering, and probes up to 100 URLs with a six-worker pool.
+- **Soft-error documents are not media.** A media/manifest URL answered with
+  `text/html`, XHTML, JSON, plain-text or XML is rejected as a media
+  candidate in the worker, content script and probes: its tiny
+  Content-Length is never shown as a file size and automatic takeover leaves
+  the browser download alone instead of persisting a 37-byte copy. A URL that
+  only matched a stream-hint pattern is likewise ignored when the response is
+  a document type.
+- **Floating button isolation.** The button, tooltip, dropdown and toast live
+  in one shadow root attached to a zero-size fixed host element; page CSS
+  cannot reach the bar's parts. Geometry is measured (`getBoundingClientRect`
+  width, viewport clamping), the media element is watched with a
+  `ResizeObserver`, and window resize/zoom clears a dragged pin. SPA
+  navigation clears the buttons, pending File Info single-flight keys and
+  captures.
+- **Capture-to-GUI latency (native GUI path).** `WM_UPDATED` opens a pending
+  File Info prompt before the full list refresh / queue pass (after
+  refresh-wait claiming); the GUI timer backstop is 1 second instead of 10;
+  the worker looks up observed evidence concurrently with the cold-worker
+  sync wait; File Info uses the shared persistent native port.
