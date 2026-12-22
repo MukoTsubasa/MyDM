@@ -10,9 +10,8 @@
 // WM_CLOSE / Esc / Cancel identically. No persistence, networking or
 // registry access happens here: callers pass plain data in and receive
 // plain data out (ui_parity::OptionsInput, schedule_json text, queue
-// rows and ordered job ids). main.cpp is NOT wired to these dialogs yet;
-// see native/UI_PARITY_AUDIT.md "Implementation status -- Win32 windows
-// for M3/M4/M5" for the integration steps.
+// rows and ordered job ids). Remaining integration work is tracked in
+// native/UI_PARITY.md.
 //
 // Python behaviours mirrored (live code wins; line refs to that code):
 //  * OptionsDialog (app/dialogs.py:72-410) has EIGHT tabs in this exact

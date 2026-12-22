@@ -10,9 +10,8 @@
 // WM_CLOSE / Esc / Cancel identically. No Store, SQLite, network or registry
 // access happens here: callers pass pure display strings (built from the
 // ui_parity.h decision models) and receive a ui_parity choice plus the
-// edited prompt fields. main.cpp is NOT wired to these dialogs yet; see
-// native/UI_PARITY_AUDIT.md "Implementation status -- Win32 dialogs" for the
-// exact integration points.
+// edited prompt fields. Remaining integration work is tracked in
+// native/UI_PARITY.md.
 //
 // Python behaviours mirrored (live code wins):
 //  * DuplicateDialog (app/main.py:518-553), fed by _check_duplicate

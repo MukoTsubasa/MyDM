@@ -76,6 +76,7 @@ See [`native/README.md`](native/README.md) for details, and
 | Path | Contents |
 |---|---|
 | `native/` | Current C++/Win32 build, headers, build script and docs |
+| `docs/` | Roadmap and the visual UI mockup reference |
 | `tests/` | Native test suite (some tests use the Python reference for parity) |
 | `extension/`, `firefox_extension/` | Browser extensions (Chromium and Firefox); packaged Chromium/Edge extension UI contract, limits and extension-only staging: [`native/BROWSER_EXTENSION.md`](native/BROWSER_EXTENSION.md) |
 | `old-python-build/` | Legacy Python implementation, specs, tools, installer scripts and its own tests |

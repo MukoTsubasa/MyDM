@@ -6,8 +6,7 @@
 // facts (existing rows, a normalized capture, resolved destination folder,
 // raw settings values) and this header only decides what a future native
 // dialog should show, which fields it may edit, and which settings values are
-// safe to persist. Actual Win32 dialog construction is still pending; see
-// native/UI_PARITY_AUDIT.md "Implementation status" for integration points.
+// safe to persist. Open integration work is tracked in native/UI_PARITY.md.
 //
 // Python behaviours mirrored (live code wins; line refs are to that code):
 //  * Duplicate: App._check_duplicate (app/main.py:2848-2882) and

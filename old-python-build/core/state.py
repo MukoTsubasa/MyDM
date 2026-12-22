@@ -1,6 +1,6 @@
 """SQLite-backed persistent job/segment state (WAL mode).
 
-Implements the data model from blueprint section 4.3.  All access is guarded
+Implements the data model from section 4.3.  All access is guarded
 by a single lock so the engine's worker threads and the UI can share one
 connection safely.
 """

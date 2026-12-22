@@ -7,6 +7,7 @@ native/out/
 *.spec.bak
 
 # Compiled/bytecode caches
+*.pdb
 __pycache__/
 *.py[cod]
 .pytest_cache/

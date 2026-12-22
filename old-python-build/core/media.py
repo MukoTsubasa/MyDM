@@ -1,6 +1,6 @@
 """HLS / DASH manifest parsing and parallel segment download with ffmpeg remux.
 
-Implements the optional media layer from blueprint section 4.4 Phase 4:
+Implements the optional media layer from section 4.4 Phase 4:
 
   * master playlists -> highest-bandwidth variant
   * media playlists -> .ts / .m4s segment URLs (relative URLs resolved)

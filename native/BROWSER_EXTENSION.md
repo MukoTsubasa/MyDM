@@ -5,11 +5,11 @@ This document describes the **present** packaged Chromium/Edge extension in
 linked from [`README.md`](../README.md) and [`native/README.md`](README.md).
 
 Historical audits and plans in this repository are **historical evidence**, not
-rewritten by this document: [`UI_PARITY_AUDIT.md`](UI_PARITY_AUDIT.md),
-[`UI_PARITY_REMEDIATION_PLAN.md`](UI_PARITY_REMEDIATION_PLAN.md),
-[`CAPTURE_PINNING_SPIKE.md`](CAPTURE_PINNING_SPIKE.md),
+rewritten by this document: [`CAPTURE_PINNING_SPIKE.md`](CAPTURE_PINNING_SPIKE.md),
 [`PARITY_GATE.md`](PARITY_GATE.md) and
-[`RUNTIME_SECURITY_MATRIX.md`](RUNTIME_SECURITY_MATRIX.md). Where they show an
+[`RUNTIME_SECURITY_MATRIX.md`](RUNTIME_SECURITY_MATRIX.md). Open UI work is
+tracked in [`UI_PARITY.md`](UI_PARITY.md), which is the open-items list, not
+historical evidence. Where the historical documents show an
 older extension UI (a "desktop app is running" status, an "Open app" HTTP
 link, full URLs in the recent list, or manifest byte counts treated as media
 sizes), treat that as historical. This file describes the current behavior.

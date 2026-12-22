@@ -1,4 +1,4 @@
-"""Tests for the blueprint-driven features: limiter, categories, media, splitting."""
+"""Tests for the core engine features: limiter, categories, media, splitting."""
 
 import os
 import sys

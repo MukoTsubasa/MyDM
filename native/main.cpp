@@ -18227,7 +18227,7 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
         // Items whose Python windows are not built yet (batch, drop target,
         // export/import, Help topics) are deliberately omitted rather than
         // shown as dead entries; Scheduler…/Queues…/Options… are wired to
-        // ui_windows dialogs (Task 6). See UI_PARITY_AUDIT.md.
+        // ui_windows dialogs (Task 6). See UI_PARITY.md.
         AppendMenuW(tasks, MF_STRING, ID_ADD, L"Add new download…");
         AppendMenuW(tasks, MF_STRING, ID_BATCH, L"Add batch download…");
         AppendMenuW(tasks, MF_STRING, ID_BATCH_CLIPBOARD,

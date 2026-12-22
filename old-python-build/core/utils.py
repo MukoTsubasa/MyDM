@@ -1,6 +1,6 @@
 """Filesystem, HTTP and filename-resolution helpers.
 
-The resolver implements the precedence pipeline from the blueprint (section 3):
+The resolver implements the precedence pipeline (section 3):
 
     Content-Disposition filename*  (RFC 5987/8187)
       > Content-Disposition filename
@@ -134,7 +134,7 @@ def _decode_extended(value: str) -> str | None:
 
 
 def sniff_extension(first_bytes: bytes | None) -> str:
-    """Infer an extension from magic bytes (expanded blueprint §3.3)."""
+    """Infer an extension from magic bytes (§3.3)."""
     if not first_bytes:
         return ""
     signatures = (
@@ -204,7 +204,7 @@ def resolve_filename(
     preferred: str | None = None,
     first_bytes: bytes | None = None,
 ) -> str:
-    """Resolve the best filename using the blueprint's precedence pipeline."""
+    """Resolve the best filename using the precedence pipeline."""
     if preferred:
         return safe_filename(preferred)
 

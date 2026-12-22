@@ -1,6 +1,6 @@
 """Multithreaded, resumable, persistent HTTP download engine.
 
-Implements blueprint sections 1.1, 1.2, 2.1, 3 and 4.4:
+Implements the download-engine design sections 1.1, 1.2, 2.1, 3 and 4.4:
 
   * capability probe (HEAD/Range) with 206/200 validation
   * byte-range slices across a worker pool with **dynamic midpoint splitting**
@@ -852,7 +852,7 @@ class DownloadTask:
             return
 
     def _split_largest(self) -> Segment | None:
-        """Split the largest active span at its midpoint (blueprint 4.4)."""
+        """Split the largest active span at its midpoint (section 4.4)."""
         if (self._paused.is_set() or self._cancel.is_set() or
                 not self.support_range):
             return None
@@ -972,12 +972,12 @@ class DownloadTask:
 
     @staticmethod
     def _backoff_delay(attempt: int) -> float:
-        """Exponential backoff with full jitter (blueprint §4.3)."""
+        """Exponential backoff with full jitter (§4.3)."""
         return random.uniform(0, min(30.0, 0.5 * (2 ** attempt)))
 
     @staticmethod
     def _classify_error(exc: Exception) -> str:
-        """Machine-readable reason codes (blueprint §4.5.1 / §5)."""
+        """Machine-readable reason codes (§4.5.1 / §5)."""
         if isinstance(exc, urllib.error.HTTPError):
             if exc.code in (403, 410):
                 return "NEEDS_REFRESH"   # expired or forbidden link

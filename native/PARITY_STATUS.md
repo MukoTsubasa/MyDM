@@ -3,9 +3,9 @@
 _Last updated: 21 December 2026._
 
 This is the current status register for the native engine. It supersedes
-stale statements in the historical audits and in older README text. The
-audits themselves (`Feature Audit.md`, `PARITY_GATE.md`, `UI_PARITY_AUDIT.md`)
-remain as evidence and history, not as the present verdict.
+stale statements in the historical audits and in older README text. Of those
+audits, `PARITY_GATE.md` is the retained history, not the present verdict.
+Open UI work is tracked in [`UI_PARITY.md`](UI_PARITY.md).
 
 ## Deferred by request
 

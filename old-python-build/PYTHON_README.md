@@ -9,7 +9,7 @@
 > packaged build. Nothing here clears the parity gate or claims a native
 > rebuild.
 
-An experimental **C++/Win32 native preview** lives in [`native/`](native/README.md).
+An experimental **C++/Win32 native preview** lives in [`native/`](../native/README.md).
 It has separate state and is not yet a replacement for the installed Python
 1.0.2 Beta release; see its feature and safety limitations before testing it.
 
@@ -17,13 +17,12 @@ An IDM-style download manager built in **Python 3.14** with Chromium and Firefox
 browser extensions. The download engine and persistence use only the standard
 library; the UI additionally uses **Pillow** for anti-aliased toolbar icons
 (`python -m pip install Pillow`) and **tkinterdnd2** for native Windows
-file drag-out (`python -m pip install tkinterdnd2`). It follows the architecture in
-`idm_architecture_python_alternative_blueprint.md`.
+file drag-out (`python -m pip install tkinterdnd2`).
 
 ## What it does
 
 - **Dynamic multithreaded downloads** — ranged-GET probe, byte-range workers,
-  and **midpoint work-stealing** when one segment lags (blueprint §1.1).
+  and **midpoint work-stealing** when one segment lags (§1.1).
 - **Persistent state / crash recovery** — SQLite (WAL) job + segment tables;
   interrupted jobs are restored as paused and resume from their offsets (§1.2, §4.3).
 - **Full filename resolution pipeline** — `filename*` (RFC 5987/8187) →
