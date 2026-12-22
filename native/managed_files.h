@@ -16,8 +16,8 @@ inline std::vector<std::filesystem::path> list() {
         for (auto size : {16, 32, 48, 128})
             names.push_back(folder / L"icons" / (L"icon" + std::to_wstring(size) + L".png"));
     }
-    for (auto file : {L"bulk.css", L"bulk.html", L"bulk.js", L"hls-hook.js",
-                      L"request-watcher.js"})
+    for (auto file : {L"bulk.css", L"bulk.html", L"bulk.js", L"classify.js",
+                      L"hls-hook.js", L"request-watcher.js"})
         names.push_back(fs::path(L"extension") / file);
     return names;
 }
