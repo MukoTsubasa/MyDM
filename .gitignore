@@ -22,3 +22,4 @@ __pycache__/
 *.log
 update-staging/
 update-backups/
+MDM patches.txt
