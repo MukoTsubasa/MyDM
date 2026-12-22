@@ -155,8 +155,9 @@ class NativeDownloadFilenameTests(unittest.TestCase):
             "resolve_download_filename(names, captured.tab_title)", text)
         self.assertGreaterEqual(
             text.count("resolve_download_filename(names, utf8("), 2)
-        # Capture, Add URL preview and preparation all build a FilenameInput.
-        self.assertEqual(text.count("link_parity::FilenameInput names;"), 3)
+        # Capture, Add URL preview and preparation all build a FilenameInput;
+        # the refresh-offer path adds a fourth resolver site.
+        self.assertGreaterEqual(text.count("link_parity::FilenameInput names;"), 3)
         # The legacy Python-reference helper is not used for downloads anymore.
         self.assertNotIn("link_parity::resolve_filename(names)", text)
 

@@ -844,15 +844,41 @@ function headerValue(headers, name) {
 
 // Filename from a Content-Disposition header: RFC 5987 filename* first, then
 // the plain (quoted or bare) filename parameter. Never returns a path.
+// Must not regress on `attachment; filename=""; filename*=UTF-8''` (bunkr's
+// CDN): that header yields '', never the charset token `UTF-8`.
 function dispositionFilename(value) {
   const text = String(value || '');
   if (!text) return '';
   const star = /filename\*\s*=\s*([^;]+)/i.exec(text);
   if (star) {
-    let raw = star[1].trim().replace(/^["']|["']$/g, '');
+    let raw = star[1].trim();
+    // Only the parameter itself is unwrapped; the encoded value is not.
+    if (raw.length >= 2 && raw[0] === '"' && raw[raw.length - 1] === '"') {
+      raw = raw.slice(1, -1);
+    }
     const parts = raw.split("'");
-    const encoded = parts.length >= 3 ? parts.slice(2).join("'") : raw;
-    try { return decodeURIComponent(encoded.replace(/^["']|["']$/g, '')); } catch (e) { /* fall through */ }
+    if (parts.length >= 3) {
+      const charset = parts[0].trim().toLowerCase();
+      const encoded = parts.slice(2).join("'");
+      const known = charset === 'utf-8' || charset === 'utf8' ||
+        charset === 'iso-8859-1' || charset === 'latin-1' || charset === 'us-ascii';
+      if (known) {
+        let decoded = null;
+        try {
+          if (charset === 'iso-8859-1' || charset === 'latin-1') {
+            // Each %XX is one byte and one code point; reject broken escapes.
+            if (!/%(?![0-9A-Fa-f]{2})/.test(encoded)) {
+              decoded = encoded.replace(/%([0-9A-Fa-f]{2})/g,
+                (_, h) => String.fromCharCode(parseInt(h, 16)));
+            }
+          } else {
+            decoded = decodeURIComponent(encoded);
+          }
+        } catch (e) { decoded = null; /* invalid UTF-8/escape: treat as absent */ }
+        if (decoded && charset === 'us-ascii' && /[^\x00-\x7f]/.test(decoded)) decoded = null;
+        if (decoded) return decoded;
+      }
+    }
   }
   const plain = /filename\s*=\s*("((?:\\.|[^"\\])*)"|[^;]+)/i.exec(text);
   if (!plain) return '';

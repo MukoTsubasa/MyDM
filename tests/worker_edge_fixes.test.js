@@ -1474,6 +1474,45 @@ test('showFileInfo leaves an opaque Content-Disposition name to the native resol
   assert.equal(fi.tabTitle, 'Human Page Title', 'the human title is still sent');
 });
 
+test('showFileInfo ignores an empty filename* instead of using the charset token', async () => {
+  // bunkr's CDN sends exactly this: no filename value, only the RFC 5987
+  // charset marker. `UTF-8` must never become the capture name.
+  const env = makeEnv();
+  await env.tick();
+  const url = 'https://cdn.site.test/video/4687.mp4';
+  env.observeGet({
+    url,
+    headers: [
+      { name: 'Content-Type', value: 'video/mp4' },
+      { name: 'Content-Disposition', value: `attachment; filename=""; filename*=UTF-8''` }
+    ]
+  });
+  await env.fireMessage({ type: 'showFileInfo', url, title: 'Human Page Title' },
+    { tab: { id: 7, title: 'Human Page Title' } });
+  const fi = env.state.nativeRequests.filter((m) => m.action === 'fileInfo')[0];
+  assert.equal(fi.filename, '', 'empty filename* yields no name, not `UTF-8`');
+  assert.equal(fi.tabTitle, 'Human Page Title', 'the real tab title is still sent');
+});
+
+test('dispositionFilename parses filename* strictly and falls back to filename', async () => {
+  const env = makeEnv();
+  await env.tick();
+  const parse = (v) => vm.runInContext(`dispositionFilename(${JSON.stringify(v)})`, env.context);
+  const pick = (opts) => vm.runInContext(`pickCaptureFilename(${JSON.stringify(opts)})`, env.context);
+  // Empty encoded value: absent, never the charset token.
+  assert.equal(parse(`attachment; filename=""; filename*=UTF-8''`), '');
+  assert.equal(pick({ headers: { 'Content-Disposition': `attachment; filename=""; filename*=UTF-8''` } }),
+    '', 'the bogus charset token must not flow through pickCaptureFilename');
+  // A later plain filename still wins when filename* is empty.
+  assert.equal(parse(`attachment; filename="Real Name.mp4"; filename*=UTF-8''`), 'Real Name.mp4');
+  // Well-formed filename* still wins.
+  assert.equal(parse(`attachment; filename*=UTF-8''caf%C3%A9%20clip.mp4`), 'café clip.mp4');
+  // Unknown charset: fall through to the plain parameter.
+  assert.equal(parse(`attachment; filename*=unknown-charset''x.mp4; filename="Plain.mp4"`), 'Plain.mp4');
+  // RFC 5987 latin-1 decodes byte-for-byte.
+  assert.equal(parse(`attachment; filename*=iso-8859-1''r%E9sum%E9.mp4`), 'résumé.mp4');
+});
+
 test('showFileInfo discards generic explicit names and title-only candidates', async () => {
   const env = makeEnv();
   await env.tick();
