@@ -46,6 +46,10 @@
       return /\.(?:m3u8|mpd)(?:\/)?(?:[?#]|$)/i.test(u.pathname);
     } catch (e) { return false; }
   };
+  // Manifest suffixes/types mirror classify.js defaults (manifest_exts
+  // ['m3u8','mpd'], manifest_types ['mpegurl','dash+xml']). This MAIN-world
+  // hook cannot read the worker's policy snapshot; tests/classify.test.js
+  // fails if the defaults drift. The worker still validates every body.
   const isManifestType = (ct) => /mpegurl|dash\+xml/i.test(String(ct || ''));
 
   // Classify by BODY prefix, regardless of URL extension or Content-Type.

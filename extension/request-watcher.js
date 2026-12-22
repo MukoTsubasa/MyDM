@@ -68,10 +68,16 @@ const RequestWatcher = (() => {
   // For other statuses Content-Length is exact only for an unencoded
   // (identity) representation: a compressed length is the wire size, not
   // the decoded file size, and this watcher has no reliable totalBytes.
-  function sizeFromHeaders(headers, status) {
+  function sizeFromHeaders(headers, status, url) {
     if (!headers) return null;
     const h = {};
     for (const key of Object.keys(headers)) h[key.toLowerCase()] = headers[key];
+    // A media/manifest URL answered with an HTML/JSON/plain-text error body
+    // must not contribute its tiny Content-Length as an exact size.
+    const contentType = String(h['content-type'] || '');
+    if (url && contentType && typeof MyDMClassify !== 'undefined' && MyDMClassify &&
+        MyDMClassify.isDocumentMime(contentType) &&
+        (MyDMClassify.hasMediaExt(url) || MyDMClassify.isManifestUrl(url))) return null;
     const range = String(h['content-range'] || '').trim();
     const m = /^bytes\s+(\d+)\s*-\s*(\d+)\s*\/\s*(\d+|\*)$/i.exec(range);
     if (m && m[3] !== '*') {
@@ -193,7 +199,7 @@ const RequestWatcher = (() => {
       // survive as the final response's exact size.
       rec.size = undefined;
       rec.sizeKind = undefined;
-      const sized = sizeFromHeaders(rec.responseHeaders, rec.status);
+      const sized = sizeFromHeaders(rec.responseHeaders, rec.status, rec.url || details.url);
       if (sized) { rec.size = sized.size; rec.sizeKind = sized.sizeKind; }
       rec.time = Date.now();
 

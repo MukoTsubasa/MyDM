@@ -13,6 +13,7 @@
  */
 
 importScripts('request-watcher.js');
+importScripts('classify.js');
 
 RequestWatcher.start();
 
@@ -45,9 +46,23 @@ const DEFAULT_POLICY = {
   allowed_extensions: [],
   blocked_sites: [],
   blocked_urls: [],
+  // Config-driven capture classification (classify.js). Empty lists keep the
+  // built-in defaults, so an older desktop app changes nothing.
+  media_exts: [],
+  segment_exts: [],
+  manifest_exts: [],
+  manifest_types: [],
+  media_types: [],
+  url_patterns: [],
+  noise_paths: [],
   appVersion: '',
   policyVersion: 0
 };
+
+// Policy fields that configure the shared classifier in the worker, content
+// scripts (through the storage mirror) and bulk picker.
+const CLASSIFY_FIELDS = ['media_exts', 'segment_exts', 'manifest_exts',
+  'manifest_types', 'media_types', 'url_patterns', 'noise_paths'];
 
 let policy = Object.assign({}, DEFAULT_POLICY, { connected: false });
 let policyLoaded = false;
@@ -55,6 +70,27 @@ let policyLoaded = false;
 /* ------------------------------------------------------------------ */
 /* policy snapshot                                                     */
 /* ------------------------------------------------------------------ */
+
+function classifyConfigFromPolicy(source) {
+  const config = {};
+  if (!source || typeof source !== 'object') return config;
+  for (const field of CLASSIFY_FIELDS) {
+    if (Array.isArray(source[field])) config[field] = source[field].map((v) => String(v == null ? '' : v));
+  }
+  return config;
+}
+
+// Apply the desktop's classification lists to the shared classifier and
+// mirror the effective values to storage for the content script and bulk
+// picker. Comfortably best-effort: a missing classifier keeps its defaults.
+async function applyClassifierPolicy(source) {
+  try {
+    if (typeof MyDMClassify === 'undefined' || !MyDMClassify) return;
+    MyDMClassify.configure(classifyConfigFromPolicy(source));
+    const mirror = MyDMClassify.currentConfig();
+    await chrome.storage.local.set({ classifyConfig: mirror });
+  } catch (e) { /* keep built-in classification */ }
+}
 
 async function loadPolicy() {
   if (policyLoaded) return policy;
@@ -66,6 +102,7 @@ async function loadPolicy() {
     }
   } catch (e) { /* ignore */ }
   policyLoaded = true;
+  await applyClassifierPolicy(policy);
   return policy;
 }
 
@@ -78,11 +115,15 @@ async function savePolicy(data) {
     appVersion: data.appVersion || data.app_version || '',
     policyVersion: data.policyVersion || data.policy_version || 0
   };
+  for (const field of CLASSIFY_FIELDS) {
+    clean[field] = Array.isArray(data[field]) ? data[field].map((v) => String(v == null ? '' : v)) : [];
+  }
   policy = Object.assign({}, clean, { connected: true });
   policyLoaded = true;
   try {
     await chrome.storage.local.set({ capturePolicy: clean });
   } catch (e) { /* ignore */ }
+  await applyClassifierPolicy(policy);
   return policy;
 }
 
@@ -359,15 +400,34 @@ function connectNative() {
     nativePort.onMessage.addListener((msg) => {
       resetNativeBackoff();
       const id = msg && msg.id;
-      const entry = pending.get(id);
+      let key = id;
+      let entry = pending.get(key);
+      if (!entry && msg && typeof msg === 'object') {
+        // The host normally echoes the messaging id. If a reply arrives with
+        // a rewritten or duplicated id (for example a job id where the
+        // request id should be), bind it to the oldest in-flight request whose
+        // action fits the reply shape. fileInfo replies are the ones that
+        // carry prompt/display markers, so they never steal another reply.
+        const wanted = ('accepted_for_display' in msg || 'download_persisted' in msg ||
+                        'prompt_required' in msg) ? 'fileInfo' : '';
+        if (wanted) {
+          for (const [pendingId, candidate] of pending) {
+            if (candidate.action === wanted) { key = pendingId; entry = candidate; break; }
+          }
+        }
+        if (!entry && pending.size === 1) {
+          const only = pending.entries().next().value;
+          key = only[0]; entry = only[1];
+        }
+      }
       if (entry) {
-        pending.delete(id);
+        pending.delete(key);
         clearTimeout(entry.timer);
         // The host echoes the messaging id on every reply. That is NOT a job
         // id; strip it so a generic {ok:true} can never be mistaken for a
         // persisted capture.
         const reply = (msg && typeof msg === 'object') ? Object.assign({}, msg) : msg;
-        if (reply && reply.id === id) delete reply.id;
+        if (reply && reply.id === id && key === id) delete reply.id;
         entry.resolve(reply);
       }
     });
@@ -410,80 +470,12 @@ function nativeRequest(action, fields, timeoutMs) {
         resolve({ ok: false, error: 'native timeout' });
       }
     }, timeoutMs || 6000);
-    pending.set(id, { resolve, timer });
+    pending.set(id, { resolve, timer, action });
     try {
       port.postMessage(wire);
     } catch (e) {
       clearTimeout(timer);
       pending.delete(id);
-      noteNativeError('native send failed');
-      resolve({ ok: false, error: String((e && e.message) || e) });
-    }
-  });
-}
-
-/* Safe one-off native messaging. Each request gets a fresh, unique id so a
- * repeated fileInfo/showFileInfo call can never collide with an earlier
- * in-flight request or with a duplicate response id from the host. A short
- * bounded grace collects a possible duplicate reply and prefers the response
- * that actually proves a persisted job over a display-only acknowledgement. */
-function nativeOneOff(action, fields, timeoutMs) {
-  // Refuse oversized frames before even opening the dedicated port.
-  if (exceedsNativeFrameBudget(Object.assign({}, fields, { id: nextNativeId, action }))) {
-    noteNativeError('native frame too large');
-    return Promise.resolve({ ok: false, error: 'native frame too large' });
-  }
-  // A dedicated port per request: no other worker request shares it, so every
-  // reply on it belongs here even when the host rewrites/duplicates the id.
-  let port;
-  try {
-    port = chrome.runtime.connectNative(HOST_NAME);
-  } catch (e) {
-    noteNativeError('native connect failed');
-    return Promise.resolve({ ok: false, error: 'native unavailable' });
-  }
-  return new Promise((resolve) => {
-    const id = nextNativeId++;
-    let done = false;
-    let best = null;
-    let timer = null;
-    const cleanup = () => {
-      try {
-        if (port.onMessage.removeListener) port.onMessage.removeListener(observe);
-        if (port.onDisconnect.removeListener) port.onDisconnect.removeListener(onDisconnect);
-        if (typeof port.disconnect === 'function') port.disconnect();
-      } catch (e) { /* optional in shims */ }
-    };
-    const observe = (msg) => {
-      if (!msg || typeof msg !== 'object') return;
-      resetNativeBackoff();
-      lastNativeError = '';
-      // A duplicate id here is a repeated JSON key in ONE reply: JSON.parse
-      // keeps the last value, which may be the job id instead of the request
-      // id. The dedicated port means this reply belongs to us regardless.
-      if (!best || (provesPersistedJob(msg) && !provesPersistedJob(best))) best = msg;
-      finish();
-    };
-    const onDisconnect = () => {
-      if (!best) best = { ok: false, error: 'native disconnected' };
-      noteNativeError('native disconnected');
-      finish();
-    };
-    const finish = () => {
-      if (done) return;
-      done = true;
-      clearTimeout(timer);
-      cleanup();
-      resolve(best || { ok: false, error: 'native timeout' });
-    };
-    timer = setTimeout(finish, timeoutMs || 6000);
-    try {
-      port.onMessage.addListener(observe);
-      port.onDisconnect.addListener(onDisconnect);
-      port.postMessage(Object.assign({}, fields, { id, action }));
-    } catch (e) {
-      clearTimeout(timer);
-      cleanup();
       noteNativeError('native send failed');
       resolve({ ok: false, error: String((e && e.message) || e) });
     }
@@ -665,8 +657,12 @@ function recordCaptureResult(action, payload, result) {
 // actual request contents instead; fileInfo/showFileInfo are always one-off.
 function stableKey(action, payload) {
   const p = payload || {};
-  if (action === 'probe') return 'probe:' + JSON.stringify(p.urls || []);
-  if (action === 'fileInfo') return 'fileInfo:' + newCaptureId();
+  if (action === 'probe') {
+    return 'probe:' + JSON.stringify(p.urls || []) + '|' + JSON.stringify(p.evidence || null);
+  }
+  // Deterministic captureIds already key fileInfo/manual requests; the
+  // fallback keeps a payload without one from collapsing concurrent calls.
+  if (action === 'fileInfo') return 'fileInfo:' + String(p.captureId || p.url || '');
   return String(p.url || p.manifestUrl || '');
 }
 
@@ -739,6 +735,26 @@ function newCaptureId() {
   return 'mydm-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 10);
 }
 
+/* Deterministic idempotency key for explicit UI requests (File Info, manual
+ * Download). The same tab + durable URL always maps to the same captureId, so
+ * a double click, overlapping triggers (play icon + label), or a retried
+ * message dedupes on both the worker and the native host instead of opening
+ * a second prompt or row. */
+function fnv1a(text, seed) {
+  let h = seed >>> 0;
+  for (let i = 0; i < text.length; i++) {
+    h ^= text.charCodeAt(i);
+    h = Math.imul(h, 16777619) >>> 0;
+  }
+  return h >>> 0;
+}
+function captureIdFor(kind, tabId, url) {
+  const key = String(tabId == null ? -1 : tabId) + '|' + String(url || '');
+  const a = fnv1a(key, 2166136261);
+  const b = fnv1a(key, 973133709);
+  return 'mydm-' + kind + '-' + a.toString(36) + b.toString(36);
+}
+
 /* Size handoff. Chrome reports -1 when it does not know a size; manifests and
  * range headers are exact, caller-provided values are only hints unless the
  * caller explicitly marks them exact. Invalid/negative sizes are rejected. */
@@ -769,11 +785,17 @@ function sizeFromRange(value) {
   return validSize(total);
 }
 
-function sizeFromHeaders(headers, status) {
+function sizeFromHeaders(headers, status, url) {
   // Header names are case-insensitive; observed headers may preserve any
   // casing from the browser, so normalise keys before lookup.
   const h = {};
   for (const key of Object.keys(headers || {})) h[key.toLowerCase()] = headers[key];
+  // A media/manifest URL answered with an HTML/JSON/plain-text body is a
+  // soft error page; its tiny Content-Length is never a media file size.
+  const contentType = String(h['content-type'] || '');
+  if (url && contentType && typeof MyDMClassify !== 'undefined' && MyDMClassify &&
+      MyDMClassify.isDocumentMime(contentType) &&
+      (MyDMClassify.hasMediaExt(url) || MyDMClassify.isManifestUrl(url))) return null;
   const ranged = sizeFromRange(h['content-range'] || '');
   if (ranged != null) return { size: ranged, sizeKind: 'EXACT' };
   // A 206 without a valid Content-Range total carries only a partial
@@ -811,9 +833,74 @@ function cleanFileName(name) {
     .slice(0, 140);
 }
 
+// Case-insensitive response-header lookup on a plain header object.
+function headerValue(headers, name) {
+  const wanted = String(name || '').toLowerCase();
+  for (const key of Object.keys(headers || {})) {
+    if (String(key).toLowerCase() === wanted) return String(headers[key] == null ? '' : headers[key]);
+  }
+  return '';
+}
+
+// Filename from a Content-Disposition header: RFC 5987 filename* first, then
+// the plain (quoted or bare) filename parameter. Never returns a path.
+function dispositionFilename(value) {
+  const text = String(value || '');
+  if (!text) return '';
+  const star = /filename\*\s*=\s*([^;]+)/i.exec(text);
+  if (star) {
+    let raw = star[1].trim().replace(/^["']|["']$/g, '');
+    const parts = raw.split("'");
+    const encoded = parts.length >= 3 ? parts.slice(2).join("'") : raw;
+    try { return decodeURIComponent(encoded.replace(/^["']|["']$/g, '')); } catch (e) { /* fall through */ }
+  }
+  const plain = /filename\s*=\s*("((?:\\.|[^"\\])*)"|[^;]+)/i.exec(text);
+  if (!plain) return '';
+  const name = plain[2] != null ? plain[2].replace(/\\(.)/g, '$1') : plain[1].trim();
+  return name;
+}
+
+// The URL's own last path segment when it names a real media/manifest file
+// ("/video/4687.mp4"); generic endpoints (remote_control.php) return ''.
+function urlFilename(url) {
+  try {
+    const u = new URL(url);
+    const seg = u.pathname.replace(/\/+$/, '').split('/').pop() || '';
+    if (!seg) return '';
+    let decoded = seg;
+    try { decoded = decodeURIComponent(seg); } catch (e) { /* keep raw */ }
+    if (!decoded || decoded.length > 140) return '';
+    const m = /\.([a-z0-9]{1,10})$/i.exec(decoded);
+    if (!m) return '';
+    const ext = m[1].toLowerCase();
+    let allowed = /\.(mp4|webm|mkv|mov|avi|flv|m4v|mp3|m4a|aac|wav|ogg|opus|m3u8|mpd)$/i.test('.' + ext);
+    if (typeof MyDMClassify !== 'undefined' && MyDMClassify) {
+      const cfg = MyDMClassify.currentConfig();
+      allowed = cfg.media_exts.indexOf(ext) >= 0 || cfg.manifest_exts.indexOf(ext) >= 0;
+    }
+    return allowed ? cleanFileName(decoded) : '';
+  } catch (e) { return ''; }
+}
+
+// One filename precedence for every capture path: explicit name (observed
+// Content-Disposition / candidate name) > observed Content-Disposition >
+// media-looking URL basename > page title + guessed extension.
+function pickCaptureFilename(options) {
+  const opts = options || {};
+  const explicit = cleanFileName(opts.explicit || '');
+  if (explicit && explicit !== '.' && explicit !== '..') return explicit;
+  const cd = cleanFileName(dispositionFilename(headerValue(opts.headers || {}, 'content-disposition')));
+  if (cd && cd !== '.' && cd !== '..') return cd;
+  const fromUrl = urlFilename(opts.url || '');
+  if (fromUrl) return fromUrl;
+  const title = cleanFileName(opts.title || '');
+  if (title) return (title + '.' + guessExtension(opts.url || '', opts.mime || '')).slice(0, 160);
+  return '';
+}
+
 function guessExtension(url, mime) {
   const path = String(url || '').split('?')[0].split('#')[0];
-  const m = path.match(/\.(mp4|webm|mkv|mov|avi|flv|m4v|mp3|m4a|wav|ogg|m3u8|mpd)$/i);
+  const m = path.match(/\.(mp4|webm|mkv|mov|avi|flv|m4v|mp3|m4a|aac|wav|ogg|opus|m3u8|mpd)$/i);
   if (m) return m[1].toLowerCase();
   if (mime && /audio/i.test(mime)) return 'mp3';
   if (mime && /video/i.test(mime)) return 'mp4';
@@ -871,10 +958,14 @@ function buildCapture(o) {
 function isManifestCapture(dto) {
   if (!dto) return false;
   if (dto.manifestBody) return true;
-  const mime = String(dto.mimeType || '').toLowerCase();
-  if (mime.includes('mpegurl') || mime.includes('dash+xml')) return true;
+  const mime = String(dto.mimeType || '');
+  const url = dto.url || dto.originalUrl || dto.finalUrl || '';
+  if (typeof MyDMClassify !== 'undefined' && MyDMClassify) {
+    return MyDMClassify.isManifestUrl(url) || MyDMClassify.isManifestMime(mime);
+  }
+  if (/mpegurl|dash\+xml/i.test(mime)) return true;
   try {
-    const u = new URL(dto.url || dto.originalUrl || '');
+    const u = new URL(url);
     return /\.(m3u8|mpd)\/?$/i.test(u.pathname);
   } catch (e) { return false; }
 }
@@ -980,7 +1071,7 @@ function observedEvidence(url) {
                typeof RequestWatcher.find === 'function')
     ? RequestWatcher.find(url) : null;
   if (!rec) return null;
-  const sized = sizeFromHeaders(rec.responseHeaders || {}, rec.status);
+  const sized = sizeFromHeaders(rec.responseHeaders || {}, rec.status, rec.url || url);
   const ctype = rec.responseHeaders &&
     (rec.responseHeaders['content-type'] || rec.responseHeaders['Content-Type']);
   return {
@@ -990,6 +1081,7 @@ function observedEvidence(url) {
     originRequestHeaders: rec.originRequestHeaders || {},
     originCookies: rec.originCookies,
     responseHeaders: rec.responseHeaders || {},
+    filename: dispositionFilename(headerValue(rec.responseHeaders || {}, 'content-disposition')),
     cookies: rec.cookies,
     status: rec.status,
     mimeType: ctype || '',
@@ -1020,10 +1112,18 @@ async function enqueueManual(options) {
   const ctx = await tabContext(options.tabId, ref);
   const ev = observedEvidence(u.href);
   const split = durableSplit(u, ev);
-  const filename = options.filename ||
-    ((options.title ? cleanFileName(options.title) + '.' + guessExtension(split.url, options.mime) : ''));
+  const filename = pickCaptureFilename({
+    explicit: options.filename || '',
+    headers: ev ? ev.responseHeaders : {},
+    url: split.url,
+    title: options.title || '',
+    mime: options.mime || (ev && ev.mimeType) || ''
+  });
+  const senderTabId = (typeof options.tabId === 'number' && options.tabId >= 0)
+    ? options.tabId : -1;
   const evSize = validSize(options.fileSize);
   const dto = buildCapture({
+    captureId: captureIdFor('manual', senderTabId, split.url),
     method: (ev && ev.status) ? 'GET' : 'GET',
     url: split.url,
     originalUrl: (ev && ev.originUrl && ev.originUrl !== split.url) ? ev.originUrl : '',
@@ -1117,6 +1217,13 @@ chrome.downloads.onDeterminingFilename.addListener((download, suggest) => {
 
   (async () => {
     try {
+      const url = download.finalUrl || download.url;
+      if (!parseUrl(url)) { recordSkip('UNSUPPORTED'); return; }
+      // Look up the observed request concurrently with the policy/sync wait:
+      // a cold worker used to serialize the evidence grace behind the native
+      // sync round-trip before anything could be enqueued.
+      const evidencePromise = Promise.resolve(RequestWatcher.findEventually(url)).then(
+        (hit) => hit || RequestWatcher.find(download.url));
       // Cold-worker race: this event can fire before initialize()'s sync
       // has replied, leaving pol.connected=false even though the host is
       // fine. Honour an explicit user/policy opt-out first (no network),
@@ -1130,20 +1237,28 @@ chrome.downloads.onDeterminingFilename.addListener((download, suggest) => {
         pol = await getPolicy();
       }
       if (!pol.enabled || !pol.connected) { recordSkip('DISABLED'); return; }
-
-      const url = download.finalUrl || download.url;
-      if (!parseUrl(url)) { recordSkip('UNSUPPORTED'); return; }
       if (isBlocked(url, pol)) { recordSkip('BLOCKED'); return; }
 
       // Require real observed 2xx GET evidence; never fall back to bare
       // download metadata. A short bounded correlation grace covers header
       // timing without ever blocking the browser download.
-      const candidate = await RequestWatcher.findEventually(url) ||
-        RequestWatcher.find(download.url);
+      const candidate = await evidencePromise;
       if (!candidate || candidate.status < 200 || candidate.status >= 300 ||
           (candidate.method || 'GET').toUpperCase() !== 'GET') {
         recordSkip('NO_EVIDENCE');
         return;
+      }
+      // A media/manifest URL answered with an HTML/JSON/text body is a soft
+      // error page (expired signed link, login stub). Taking it over would
+      // persist a tiny "37-byte" copy; leave it to the browser instead.
+      if (typeof MyDMClassify !== 'undefined' && MyDMClassify) {
+        const observedType = headerValue(candidate.responseHeaders || {}, 'content-type');
+        const mediaLike = MyDMClassify.hasMediaExt(url) || MyDMClassify.isManifestUrl(url) ||
+          MyDMClassify.hasMediaExt(candidate.url || '') || MyDMClassify.isManifestUrl(candidate.url || '');
+        if (mediaLike && MyDMClassify.isDocumentMime(observedType)) {
+          recordSkip('HTTP_ERROR');
+          return;
+        }
       }
       // Defence in depth (the download URL is checked above): the observed
       // candidate URL itself must be a public literal, e.g. after a
@@ -1153,8 +1268,16 @@ chrome.downloads.onDeterminingFilename.addListener((download, suggest) => {
         return;
       }
 
+      // Chrome's settled name already honours Content-Disposition; keep a
+      // header/URL fallback for the rare event that carries no filename.
       const filename = cleanFileName(
-        (download.filename || '').split(/[\\/]/).pop() || '');
+        (download.filename || '').split(/[\\/]/).pop() || '') ||
+        pickCaptureFilename({
+          headers: candidate.responseHeaders || {},
+          url: candidate.url || url,
+          title: '',
+          mime: download.mime || ''
+        });
       if (!allowedByExtension(filename, url, pol.allowed_extensions)) {
         recordSkip('BLOCKED');
         return;
@@ -1163,7 +1286,7 @@ chrome.downloads.onDeterminingFilename.addListener((download, suggest) => {
       const frameUrl = candidate.frameUrl || '';
       const ctx = await tabContext(candidate.tabId, download.referrer || candidate.initiator);
       const sizeInfo = pickSize(download,
-        sizeFromHeaders(candidate.responseHeaders, candidate.status), null, null);
+        sizeFromHeaders(candidate.responseHeaders, candidate.status, candidate.url || url), null, null);
       const dto = buildCapture({
         captureId: newCaptureId(),
         method: candidate.method || 'GET',
@@ -1236,22 +1359,16 @@ chrome.downloads.onDeterminingFilename.addListener((download, suggest) => {
 /* passive media detection                                             */
 /* ------------------------------------------------------------------ */
 
-// Signed links often append `&token=` right after the extension, so `&` also
-// terminates a media extension (not just ?/#/end).
-const MEDIA_EXT = /\.(mp4|webm|mkv|mov|avi|flv|m4v|mp3|m4a|aac|wav|ogg|opus|m3u8|mpd)\/?(?:[?#&]|$)/i;
-const SEGMENT_EXT = /\.(ts|m4s|seg|ismt|cmfv|cmfa|cmft|vtt)(?:[?#]|$)/i;
-const NOISE_PATH = /(?:^|\/)(api|ajax|rest|graphql|xhr|telemetry|analytics|beacon)(?:\/|$)/i;
-const mediaSeen = new Map();
-
+// Classification (media/manifest extensions, MIME types, stream-hint URL
+// patterns, segment and noise lists) comes from the shared classify.js
+// module, configured by the desktop policy snapshot. This wrapper keeps the
+// existing call sites and test seams.
 function viableMedia(url, contentType) {
-  const u = parseUrl(url);
-  if (!u) return false;
-  if (SEGMENT_EXT.test(u.pathname) || SEGMENT_EXT.test(u.href)) return false;
-  if (NOISE_PATH.test(u.pathname)) return false;
-  const ct = String(contentType || '').toLowerCase();
-  if (ct && (/^(video|audio)\//.test(ct) || /mpegurl|dash\+xml/i.test(ct))) return true;
-  return MEDIA_EXT.test(u.pathname) || MEDIA_EXT.test(u.pathname + u.search);
+  if (typeof MyDMClassify === 'undefined' || !MyDMClassify) return false;
+  return MyDMClassify.isViableMedia(url, contentType);
 }
+
+const mediaSeen = new Map();
 
 function seenMedia(tabId, url) {
   const key = tabId + '|' + url;
@@ -1284,11 +1401,11 @@ function noteMediaRequest(tabId, url, contentType) {
   if (typeof tabId !== 'number' || tabId < 0) return null;
   const now = Date.now();
   let entry = currentMediaPair(tabId);
-  const manifestType = /mpegurl|dash\+xml/i.test(String(contentType || ''));
-  if (/\.(m3u8|mpd)(?:[?#]|$)/i.test(url) || manifestType) {
+  const manifestType = MyDMClassify.isManifestMime(contentType);
+  if (MyDMClassify.isManifestUrl(url) || manifestType) {
     entry = { manifestUrl: url, segments: new Set(), time: now };
     mediaPairs.set(tabId, entry);
-  } else if (entry && SEGMENT_EXT.test(url)) {
+  } else if (entry && MyDMClassify.isSegment(url)) {
     if (entry.segments.size < 500) entry.segments.add(url.split(/[?#]/)[0]);
     entry.time = now;
   }
@@ -1476,7 +1593,7 @@ try {
           if (r && r.name) hdrs[String(r.name).toLowerCase()] = String(r.value == null ? '' : r.value);
         }
         const contentType = hdrs['content-type'] || '';
-        const sized = sizeFromHeaders(hdrs, details.statusCode);
+        const sized = sizeFromHeaders(hdrs, details.statusCode, details.url);
         // Pairing with a manifest is optional: a progressive signed video
         // (e.g. remote_control.php?...mp4 served as video/mp4) has no
         // manifest, but it is still a real media response worth reporting.
@@ -1501,6 +1618,9 @@ try {
           segmentCount: pair ? pair.segments.size : 0,
           size: sized ? sized.size : undefined,
           sizeKind: sized ? sized.sizeKind : undefined,
+          // Observed Content-Disposition name, so the content script can
+          // show the server's real file name instead of only the page title.
+          filename: dispositionFilename(hdrs['content-disposition']) || undefined,
           observed: true
         });
       } catch (e) { /* tab may be gone */ }
@@ -1722,8 +1842,13 @@ async function bulkEnqueue(items, tabUrl, tabTitle) {
           referer: referer,
           tabUrl: tabUrl || '',
           tabTitle: tabTitle || '',
-          filename: item.filename || cleanFileName(item.title || '') ||
-            u.pathname.split('/').pop() || '',
+          filename: pickCaptureFilename({
+            explicit: item.filename || '',
+            headers: observed.responseHeaders || {},
+            url: u.href,
+            title: item.title || '',
+            mime: item.mimeType || ''
+          }),
           mimeType: item.mimeType || observed.responseHeaders &&
             (observed.responseHeaders['content-type'] ||
              observed.responseHeaders['Content-Type']) || '',
@@ -1751,8 +1876,12 @@ async function bulkEnqueue(items, tabUrl, tabTitle) {
         referer: tabUrl || '',
         tabUrl: tabUrl || '',
         tabTitle: tabTitle || '',
-        filename: item.filename || cleanFileName(item.title || '') ||
-          u.pathname.split('/').pop() || '',
+        filename: pickCaptureFilename({
+          explicit: item.filename || '',
+          url: u.href,
+          title: item.title || '',
+          mime: item.mimeType || ''
+        }),
         mimeType: item.mimeType || '',
         fileSize: item.fileSize,
         sizeKind: item.sizeKind,
@@ -1875,12 +2004,21 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           // the request the browser actually made.
           const ev = observedEvidence(u.href);
           const split = durableSplit(u, ev);
-          const filename = cleanFileName(message.title || '') + '.' +
-            guessExtension(split.url, message.mime || (ev && ev.mimeType));
-          // One-off native request: a repeated showFileInfo must never share
-          // an id with an earlier request, and a duplicate host reply with the
-          // same id is resolved in favour of the persisted-job acknowledgement.
+          const senderTabId = (senderTab && typeof senderTab.id === 'number') ? senderTab.id : -1;
+          const filename = pickCaptureFilename({
+            explicit: message.filename || '',
+            headers: ev ? ev.responseHeaders : {},
+            url: split.url,
+            title: message.title || '',
+            mime: message.mime || (ev && ev.mimeType) || ''
+          });
+          // Deterministic idempotency key: the same tab + durable URL maps to
+          // the same captureId, so repeated presses (or the native URL-level
+          // fallback) resolve to one persisted prompt instead of a second one.
+          const captureId = (typeof message.captureId === 'string' && message.captureId)
+            ? message.captureId : captureIdFor('fi', senderTabId, split.url);
           const fi = {
+            captureId,
             url: split.url,
             title: message.title || '',
             tabTitle: (senderTab && senderTab.title) || message.title || '',
@@ -1903,7 +2041,23 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           const fiSize = validSize(message.fileSize != null ? message.fileSize : message.size);
           if (fiSize != null) { fi.fileSize = fiSize; fi.sizeKind = exactKind(message.sizeKind); }
           else if (ev && ev.size != null) { fi.fileSize = ev.size; fi.sizeKind = exactKind(ev.sizeKind); }
-          const result = await nativeOneOff('fileInfo', fi, 6000);
+          // Shared persistent native port: no per-click host process spawn.
+          // The id-fallback in connectNative keeps a rewritten reply bound to
+          // this in-flight fileInfo request. Overlapping clicks for the same
+          // captureId share one in-flight request and one native frame.
+          const fileInfoKey = 'act:fileInfo:' + captureId;
+          let sharedFileInfo = inflightPromises.get(fileInfoKey);
+          if (!sharedFileInfo) {
+            inflight.add(fileInfoKey);
+            sharedFileInfo = nativeRequest('fileInfo', fi, 6000);
+            inflightPromises.set(fileInfoKey, sharedFileInfo);
+            const clearFileInfo = () => {
+              inflight.delete(fileInfoKey);
+              inflightPromises.delete(fileInfoKey);
+            };
+            sharedFileInfo.then(clearFileInfo, clearFileInfo);
+          }
+          const result = await sharedFileInfo;
           sendResponse(result);
           break;
         }
@@ -1924,10 +2078,28 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           if (!urls.length) {
             sendResponse({ ok: false, error: 'blocked non-public host', sizes: {} }); break;
           }
-          const result = await postToApp('probe', {
-            urls,
-            referer: pageUrl
-          });
+          // Forward the browser's real observed headers/cookies per URL so
+          // the host probe replays the request the browser actually made
+          // (signed/hotlink-protected media rejects the anonymous probe).
+          // Evidence is bounded so the native frame stays far below the host
+          // 256 KiB limit even for a 100-URL probe batch.
+          const evidence = {};
+          for (const url of urls) {
+            const rec = typeof RequestWatcher.find === 'function' ? RequestWatcher.find(url) : null;
+            if (!rec) continue;
+            const entry = {};
+            if (rec.requestHeaders && Object.keys(rec.requestHeaders).length) entry.headers = rec.requestHeaders;
+            if (rec.cookies) entry.cookies = rec.cookies;
+            if (!entry.headers && !entry.cookies) continue;
+            evidence[url] = entry;
+            if (jsonUtf8ByteLength(evidence) > 64 * 1024) {
+              delete evidence[url];
+              break;
+            }
+          }
+          const probePayload = { urls, referer: pageUrl };
+          if (Object.keys(evidence).length) probePayload.evidence = evidence;
+          const result = await postToApp('probe', probePayload);
           sendResponse(result);
           break;
         }

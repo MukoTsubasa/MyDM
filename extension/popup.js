@@ -278,6 +278,7 @@ document.addEventListener('DOMContentLoaded', async () => {
         await chrome.runtime.sendMessage({
           type: 'download',
           url: chosen[0].url,
+          filename: chosen[0].filename || '',
           title: chosen[0].label || chosen[0].quality || 'captured stream',
           pageUrl
         });

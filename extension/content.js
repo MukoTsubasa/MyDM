@@ -11,13 +11,11 @@
   if (window.__mydm_content__) return;
   window.__mydm_content__ = true;
 
-  // Some players use ".mp4/?token=" (a slash before the query string), and
-  // signed links append "&token=" directly after the extension.
-  const MEDIA_EXT = /\.(mp4|webm|mkv|mov|avi|flv|m4v|mp3|m4a|wav|ogg|m3u8|mpd)\/?([?#&]|$)/i;
-  const SEGMENT_EXT = /\.(ts|m4s|seg|ismt|cmfv|cmfa|cmft|vtt)(\?|#|$)/i;
-  const MANIFEST_EXT = /\.(m3u8|mpd)(\?|#|$)/i;
+  // Classification (media / manifest / segment extensions, MIME types and
+  // stream-hint patterns) lives in one shared module configured by the
+  // desktop policy snapshot; see classify.js.
+  const Classify = (typeof MyDMClassify !== 'undefined' && MyDMClassify) ? MyDMClassify : null;
   const JS_VIDEO_URL = /(?:video_alt_url2|video_alt_url|video_url|video_hd_url|download_url)\s*:\s*(['"])(https?:\/\/.*?)\1/gi;
-  const STREAM_HINT = /(m3u8|mpd|manifest|playlist|master\.)(?:\/|$|[?#])/i;
   const CANDIDATE_CAP = 200;
 
   const candidates = new Map();          // url -> {url, title, mime, element, segment}
@@ -29,6 +27,7 @@
   let probeTimer = 0;
   const requestedMeta = new Set();
   let scanTimer = 0, renderTimer = 0, scanInterval = 0, hidden = new WeakSet();
+  const pendingInfo = new Set();         // candidate urls with an in-flight File Info request
   let scriptsScanned = false;
   let dragState = null;
   let streamActive = false;              // button only appears once media is playing/streamed
@@ -48,9 +47,17 @@
     return null;
   }
 
+  function applyClassifyConfig(config) {
+    try {
+      if (Classify && config && typeof config === 'object') Classify.configure(config);
+    } catch (e) { /* keep the built-in defaults */ }
+  }
+
   function onStorageChanged(changes, area) {
     if (area && area !== 'local') return;
-    if (!changes || !changes.detectMedia) return;
+    if (!changes) return;
+    if (changes.classifyConfig) applyClassifyConfig(changes.classifyConfig.newValue);
+    if (!changes.detectMedia) return;
     detectEnabled = changes.detectMedia.newValue !== false;
     if (detectEnabled) startDetection(); else stopDetection();
   }
@@ -59,7 +66,8 @@
     try {
       const store = storageApi();
       if (store) {
-        store.get({ detectMedia: true }, (state) => {
+        store.get({ detectMedia: true, classifyConfig: null }, (state) => {
+          if (state && state.classifyConfig) applyClassifyConfig(state.classifyConfig);
           detectEnabled = !state || state.detectMedia !== false;
           if (detectEnabled) startDetection(); else stopDetection();
         });
@@ -84,10 +92,12 @@
   }
 
   function guessMime(url) {
-    if (/\.m3u8(\?|$)/i.test(url)) return 'application/vnd.apple.mpegurl';
-    if (/\.mpd(\?|$)/i.test(url)) return 'application/dash+xml';
-    if (/\.(webm|mkv|mov|avi|flv)(\?|$)/i.test(url)) return 'video/webm';
-    if (/\.(mp3|m4a|wav|ogg)(\?|$)/i.test(url)) return 'audio/mpeg';
+    const ext = Classify ? Classify.extensionOf(url, location.href) : '';
+    if (Classify && Classify.isManifestUrl(url, location.href)) {
+      return ext === 'mpd' ? 'application/dash+xml' : 'application/vnd.apple.mpegurl';
+    }
+    if (/^(webm|mkv|mov|avi|flv|m4v)$/.test(ext)) return 'video/webm';
+    if (/^(mp3|m4a|aac|wav|ogg|opus)$/.test(ext)) return 'audio/mpeg';
     return 'video/mp4';
   }
 
@@ -108,22 +118,39 @@
   }
 
   function looksLikeMedia(url) {
-    return MEDIA_EXT.test(url) || STREAM_HINT.test(url);
+    if (Classify) return Classify.looksLikeMedia(url, '', location.href);
+    return false;
+  }
+
+  function isMediaMime(mime) {
+    if (Classify) return Classify.isMediaMime(mime);
+    return /^(video|audio)\//i.test(String(mime || ''));
+  }
+
+  function isDocumentMime(mime) {
+    if (Classify) return Classify.isDocumentMime(mime);
+    return /^(text\/html|application\/xhtml|application\/json|text\/plain|application\/xml)/i
+      .test(String(mime || '').trim());
   }
 
   function isSegmentUrl(url) {
     try {
       const u = new URL(url, location.href);
-      return SEGMENT_EXT.test(u.pathname);
-    } catch (e) { return SEGMENT_EXT.test(String(url)); }
+      if (Classify) return Classify.isSegment(u.href);
+      return /\.(ts|m4s|seg|ismt|cmfv|cmfa|cmft|vtt)(\?|#|$)/i.test(u.pathname);
+    } catch (e) {
+      return Classify ? Classify.isSegment(String(url)) : false;
+    }
   }
 
   function isManifestUrl(url) {
-    return MANIFEST_EXT.test(String(url));
+    return Classify ? Classify.isManifestUrl(url, location.href)
+                    : /\.(m3u8|mpd)(\?|#|$)/i.test(String(url));
   }
 
   function isManifestMime(mime) {
-    return /mpegurl|dash\+xml/i.test(String(mime || ''));
+    return Classify ? Classify.isManifestMime(mime)
+                    : /mpegurl|dash\+xml/i.test(String(mime || ''));
   }
 
   /* A playlist can be extensionless (for example a URL under /playlist/ or
@@ -278,9 +305,9 @@
     sizeInfo.clear();
     streamMeta.clear();
     requestedMeta.clear();
+    pendingInfo.clear();
     activeMedia = null;
-    hideTooltip();
-    hideDropdown();
+    clearButtons();
     if (hasRuntime()) {
       sendMessage({
         type: 'activeMedia', url: '', elementKey: '', reset: true,
@@ -314,14 +341,15 @@
     } catch (e) { /* ignore */ }
   }
 
-  function addCandidate(rawUrl, title, mime, element, originUrl) {
+  function addCandidate(rawUrl, title, mime, element, originUrl, filename) {
     if (!detectEnabled) return;
     try {
       if (!rawUrl || /^(blob:|data:|about:|javascript:)/i.test(rawUrl)) return;
+      if (mime && isDocumentMime(mime)) return;
       const u = new URL(rawUrl, location.href);
       if (u.protocol !== 'http:' && u.protocol !== 'https:') return;
       if (!looksLikeMedia(u.href) &&
-          !(mime && (/^(video|audio)\//.test(mime) || isManifestMime(mime)))) return;
+          !(mime && (isMediaMime(mime) || isManifestMime(mime)))) return;
       const key = u.href;
       // Once a playing file is known, only its streams are captured: other
       // files (background/ad players) are ignored.  With no active media the
@@ -343,6 +371,7 @@
           existing.finalUrl = key; // signed target is a hint, not the row
         }
         if (element && !existing.element) existing.element = element;
+        if (filename && !existing.filename) existing.filename = filename;
         // A later observation may carry the real playlist MIME for an
         // extensionless URL first guessed as direct media; upgrade the
         // stored MIME so manifest gating (probing/sizes) applies.
@@ -356,6 +385,7 @@
         originUrl: originUrl || durableKey,
         finalUrl: originUrl && originUrl !== key ? key : '',
         title: title || docTitle(),
+        filename: filename || '',
         mime: mime || guessMime(durableKey),
         element: element || null,
         segment: isSegmentUrl(durableKey)
@@ -375,24 +405,30 @@
   /* IDM-style floating button                                         */
   /* ---------------------------------------------------------------- */
   const CSS = `
-    #mydm-style{display:none}
+    .mydm-vbtn,.mydm-tip,.mydm-dd,#mydm-toast{box-sizing:border-box}
     .mydm-vbtn{position:fixed;z-index:2147483647;display:flex;align-items:center;gap:3px;
-      height:20px;padding:0 2px 0 5px;font:11px Arial,Helvetica,sans-serif;color:#123;
+      height:20px;padding:0 2px 0 5px;margin:0;font:11px Arial,Helvetica,sans-serif;color:#123;
       background:linear-gradient(#fff,#d8e2f0);border:1px solid #93a4bd;border-radius:2px;
-      box-shadow:0 1px 3px rgba(0,0,0,.35);cursor:default;white-space:nowrap}
-    .mydm-vbtn .mydm-play{color:#1fbb4f;font-size:11px;line-height:1}
-    .mydm-vbtn .mydm-label{color:#045;cursor:pointer}
+      box-shadow:0 1px 3px rgba(0,0,0,.35);cursor:default;white-space:nowrap;
+      flex-wrap:nowrap;line-height:1;overflow:visible;pointer-events:auto;text-align:left}
+    .mydm-vbtn *{box-sizing:border-box;float:none;text-transform:none;letter-spacing:normal}
+    .mydm-vbtn .mydm-play{color:#1fbb4f;font-size:11px;line-height:1;flex:0 0 auto;display:inline-block}
+    .mydm-vbtn .mydm-label{color:#045;cursor:pointer;flex:0 0 auto;display:inline-block;white-space:nowrap}
     .mydm-vbtn .mydm-mini{border:1px solid #9aabc0;background:#eef3fa;color:#456;
-      font:10px Arial;padding:0 3px;line-height:14px;height:15px;cursor:pointer;border-radius:2px}
+      font:10px/1 Arial,Helvetica,sans-serif;margin:0;padding:0 3px;min-width:0;width:auto;
+      min-height:0;height:15px;max-height:15px;vertical-align:middle;display:inline-flex;
+      align-items:center;justify-content:center;flex:0 0 auto;cursor:pointer;border-radius:2px;
+      box-shadow:none;text-shadow:none}
     .mydm-vbtn .mydm-mini:hover{background:#fff}
     .mydm-vbtn .mydm-caret{font-size:9px;padding:0 2px}
     .mydm-tip{position:fixed;z-index:2147483647;background:#fff;border:1px solid #99a;
-      color:#111;font:11px Arial;padding:5px 8px;border-radius:3px;box-shadow:0 2px 6px rgba(0,0,0,.3);
-      pointer-events:none;display:none;max-width:280px;white-space:pre-line}
+      color:#111;font:11px/1.35 Arial,Helvetica,sans-serif;padding:5px 8px;border-radius:3px;
+      box-shadow:0 2px 6px rgba(0,0,0,.3);pointer-events:none;display:none;max-width:280px;
+      white-space:pre-line}
     .mydm-dd{position:fixed;z-index:2147483647;min-width:300px;max-width:420px;
       max-width:calc(100vw - 16px);max-height:calc(100vh - 16px);overflow-y:auto;
       background:#f5f6f8;border:1px solid #8899aa;border-radius:3px;box-shadow:0 3px 12px rgba(0,0,0,.45);
-      font:11px Arial,Helvetica,sans-serif;color:#123;display:none;padding:3px}
+      font:11px/1.35 Arial,Helvetica,sans-serif;color:#123;display:none;padding:3px;pointer-events:auto}
     .mydm-dd .mydm-all{padding:4px 7px;cursor:pointer;border-bottom:1px solid #ccd4de}
     .mydm-dd .mydm-all:hover{background:#dce8f6}
     .mydm-dd .mydm-item{padding:4px 7px;cursor:pointer;display:flex;gap:6px}
@@ -404,12 +440,45 @@
       box-shadow:0 8px 24px rgba(0,0,0,.5);opacity:0;transition:opacity .2s;pointer-events:none}
   `;
 
+  // The whole overlay lives in one isolated shadow root attached to a
+  // zero-size fixed host. Page CSS (button resets, box-sizing, margins,
+  // display rules) cannot reach the floating bar's parts, so its span/button
+  // children keep their arrangement on arbitrary sites. The host uses only
+  // inline !important geometry properties, so generic element rules cannot
+  // move it either.
+  let uiHost = null, uiRoot = null;
+
+  function uiRootNode() {
+    if (uiRoot && uiHost && uiHost.isConnected) return uiRoot;
+    ensureStyle();
+    return uiRoot;
+  }
+
+  function uiQuery(selector) {
+    try {
+      return uiRoot && uiRoot.querySelector ? uiRoot.querySelector(selector) : null;
+    } catch (e) { return null; }
+  }
+
   function ensureStyle() {
-    if (document.getElementById('mydm-style')) return;
+    if (uiRoot && uiHost && uiHost.isConnected) return uiRoot;
+    uiHost = document.createElement('div');
+    uiHost.id = 'mydm-ui-host';
+    uiHost.setAttribute('style',
+      'all:initial!important;position:fixed!important;top:0!important;left:0!important;' +
+      'width:0!important;height:0!important;min-width:0!important;min-height:0!important;' +
+      'max-width:none!important;max-height:none!important;margin:0!important;padding:0!important;' +
+      'border:0!important;overflow:visible!important;z-index:2147483647!important;' +
+      'pointer-events:none!important;display:block!important;transform:none!important;' +
+      'opacity:1!important;visibility:visible!important');
+    (document.body || document.documentElement).appendChild(uiHost);
+    try { uiRoot = uiHost.attachShadow({ mode: 'open' }); }
+    catch (e) { uiRoot = uiHost; }
     const style = document.createElement('style');
     style.id = 'mydm-style';
     style.textContent = CSS;
-    (document.head || document.documentElement).appendChild(style);
+    uiRoot.appendChild(style);
+    return uiRoot;
   }
 
   function bestCandidate(element) {
@@ -427,10 +496,28 @@
     return standalone[0] || list.find((c) => !isManifestCandidate(c)) || null;
   }
 
+  function candidateName(candidate) {
+    if (!candidate) return 'Untitled';
+    return String(candidate.filename || candidate.title || 'Untitled');
+  }
+
+  let resizeObserver = null;
+  function observeResize(element) {
+    if (!element || typeof ResizeObserver === 'undefined') return;
+    try {
+      if (!resizeObserver) resizeObserver = new ResizeObserver(() => repositionAll());
+      resizeObserver.observe(element);
+    } catch (e) { /* optional */ }
+  }
+  function unobserveResize(element) {
+    if (!element || !resizeObserver) return;
+    try { resizeObserver.unobserve(element); } catch (e) { /* ignore */ }
+  }
+
   function ensureButton(element) {
-    ensureStyle();
+    const root = uiRootNode();
     let btn = buttons.get(element);
-    if (btn && document.contains(btn)) return btn;
+    if (btn && btn.isConnected) return btn;
     btn = document.createElement('div');
     btn.className = 'mydm-vbtn';
     btn.innerHTML =
@@ -439,7 +526,7 @@
       '<button class="mydm-mini mydm-caret" title="Captured streams" aria-expanded="false">▾</button>' +
       '<button class="mydm-mini mydm-info" title="Download options">i</button>' +
       '<button class="mydm-mini mydm-close" title="Hide">×</button>';
-    (document.body || document.documentElement).appendChild(btn);
+    root.appendChild(btn);
     btn.querySelector('.mydm-label').addEventListener('click', () => {
       if (btn._moved) { btn._moved = false; return; }
       primaryDownload(element, btn);
@@ -478,18 +565,49 @@
     });
     btn._dropdown = null;
     buttons.set(element, btn);
+    observeResize(element);
     return btn;
   }
 
+  // The bar is anchored by its measured width (not a guessed 172px), stays
+  // inside the viewport, and follows the media element's own resizes.
   function positionButton(element, btn) {
-    if (btn && btn._pinned) return;
+    if (!btn) return;
+    if (btn._pinned) return;
     if (!element || !element.isConnected) return;
     const rect = element.getBoundingClientRect();
     if (rect.width < 40 || rect.height < 30) { btn.style.display = 'none'; return; }
     if (hidden.has(element)) { btn.style.display = 'none'; return; }
     btn.style.display = 'flex';
-    btn.style.top = Math.max(0, Math.round(rect.top - 22)) + 'px';
-    btn.style.left = Math.max(0, Math.round(rect.right - 172)) + 'px';
+    const width = Math.max(1, Math.round(btn.getBoundingClientRect().width || 0));
+    const vw = Math.max(0, window.innerWidth || document.documentElement.clientWidth || 0);
+    const vh = Math.max(0, window.innerHeight || document.documentElement.clientHeight || 0);
+    let left = rect.right - width;
+    if (vw > 0) left = Math.min(left, vw - width - 4);
+    left = Math.max(4, left);
+    let top = rect.top - 22;
+    if (top < 4) top = Math.max(4, Math.min(rect.top + 4, vh - 24));
+    if (vh > 0) top = Math.min(top, Math.max(4, vh - 24));
+    btn.style.left = Math.round(left) + 'px';
+    btn.style.top = Math.round(top) + 'px';
+  }
+
+  function unpinAll() {
+    buttons.forEach((btn, el) => {
+      if (!btn) return;
+      btn._pinned = false;
+      positionButton(el, btn);
+    });
+  }
+
+  function clearButtons() {
+    buttons.forEach((btn, el) => {
+      if (btn) btn.remove();
+      unobserveResize(el);
+    });
+    buttons.clear();
+    hideDropdown();
+    hideTooltip();
   }
 
   function scheduleRender() {
@@ -549,7 +667,7 @@
     });
     buttons.forEach((btn, el) => {
       if (!el.isConnected || !candidates.size || targets.indexOf(el) < 0) {
-        btn.remove(); buttons.delete(el);
+        btn.remove(); buttons.delete(el); unobserveResize(el);
       }
     });
   }
@@ -562,11 +680,11 @@
   function toast(message) {
     if (/could not connect to desktop app/i.test(message)) return;
     try {
-      let el = document.getElementById('mydm-toast');
+      let el = uiQuery('#mydm-toast');
       if (!el) {
         el = document.createElement('div');
         el.id = 'mydm-toast';
-        (document.body || document.documentElement).appendChild(el);
+        uiRootNode().appendChild(el);
       }
       el.textContent = message;
       el.style.opacity = '1';
@@ -693,11 +811,11 @@
             streamMeta.set(resolvedUrl, item);
             setSize(resolvedUrl, item.size, item.kind);
           });
-          const tooltip = document.querySelector('.mydm-tip');
+          const tooltip = uiQuery('.mydm-tip');
           if (tooltip && tooltip._element && tooltip.style.display === 'block') {
             displayTooltip(null, tooltip._element);
           }
-          const dd = document.querySelector('.mydm-dd');
+          const dd = uiQuery('.mydm-dd');
           if (dd && dd._element) renderDropdown(dd._element, buttons.get(dd._element));
         });
       });
@@ -724,11 +842,11 @@
       Object.entries(response.sizes).forEach(([url, size]) => {
         setSize(url, size, kinds[url] || 'EXACT');
       });
-      const tooltip = document.querySelector('.mydm-tip');
+      const tooltip = uiQuery('.mydm-tip');
       if (tooltip && tooltip._element && tooltip.style.display === 'block') {
         displayTooltip(null, tooltip._element);
       }
-      const dd = document.querySelector('.mydm-dd');
+      const dd = uiQuery('.mydm-dd');
       if (dd && dd._element) renderDropdown(dd._element, buttons.get(dd._element));
     });
   }
@@ -743,7 +861,7 @@
     if (items.length === 1) {
       const kind = mediaLabel(first);
       const size = sizeLabel(first.url);
-      return `${header}\n${shorten(first.title, 44)}\n${kind}${size ? ', ' + size : ''}`;
+      return `${header}\n${shorten(candidateName(first), 44)}\n${kind}${size ? ', ' + size : ''}`;
     }
     const kinds = {};
     items.forEach((c) => {
@@ -757,17 +875,20 @@
   function displayTooltip(btn, element) {
     tipArmed = false;
     clearTimeout(tipHideTimer);
-    let tip = document.querySelector('.mydm-tip');
+    let tip = uiQuery('.mydm-tip');
     if (!tip) {
       tip = document.createElement('div');
       tip.className = 'mydm-tip';
-      (document.body || document.documentElement).appendChild(tip);
+      uiRootNode().appendChild(tip);
     }
     tip.textContent = tooltipText(element);
     tip._element = element;
     const rect = (btn || buttons.get(element)).getBoundingClientRect();
     tip.style.display = 'block';
-    tip.style.left = Math.max(0, Math.round(rect.left)) + 'px';
+    const vw = window.innerWidth || document.documentElement.clientWidth || 0;
+    let left = Math.max(0, Math.round(rect.left));
+    if (vw > 0) left = Math.min(left, Math.max(4, vw - tip.offsetWidth - 8));
+    tip.style.left = left + 'px';
     const top = Math.round(rect.top - tip.offsetHeight - 5);
     tip.style.top = Math.max(0, top) + 'px';
     tipHideTimer = setTimeout(hideTooltip, 4000);
@@ -775,21 +896,23 @@
 
   function hideTooltip() {
     clearTimeout(tipHideTimer);
-    const tip = document.querySelector('.mydm-tip');
+    const tip = uiQuery('.mydm-tip');
     if (tip) tip.style.display = 'none';
   }
 
   function hideDropdown() {
-    const dd = document.querySelector('.mydm-dd');
+    const dd = uiQuery('.mydm-dd');
     if (dd) dd.style.display = 'none';
     try {
-      document.querySelectorAll('.mydm-caret').forEach((c) => c.setAttribute('aria-expanded', 'false'));
+      if (uiRoot && uiRoot.querySelectorAll) {
+        uiRoot.querySelectorAll('.mydm-caret').forEach((c) => c.setAttribute('aria-expanded', 'false'));
+      }
     } catch (e) { /* ignore */ }
   }
 
   function showDropdown(element, btn) {
     renderDropdown(element, btn);
-    const dd = document.querySelector('.mydm-dd');
+    const dd = uiQuery('.mydm-dd');
     if (!dd) return;
     dd._element = element;
     const rect = btn.getBoundingClientRect();
@@ -803,7 +926,7 @@
   }
 
   function toggleDropdown(element, btn) {
-    const dd = document.querySelector('.mydm-dd');
+    const dd = uiQuery('.mydm-dd');
     if (dd && dd.style.display === 'block' && dd._element === element) {
       hideDropdown();
       return;
@@ -812,11 +935,11 @@
   }
 
   function renderDropdown(element, btn) {
-    let dd = document.querySelector('.mydm-dd');
+    let dd = uiQuery('.mydm-dd');
     if (!dd) {
       dd = document.createElement('div');
       dd.className = 'mydm-dd';
-      (document.body || document.documentElement).appendChild(dd);
+      uiRootNode().appendChild(dd);
     }
     dd._element = element;
     dd.textContent = '';
@@ -831,7 +954,8 @@
     all.addEventListener('click', () => {
       hideDropdown();
       const items = list.map((c) => Object.assign({
-        url: c.url, title: c.title, mime: c.mime, pageUrl: location.href
+        url: c.url, title: c.title, filename: c.filename || '',
+        mime: c.mime, pageUrl: location.href
       }, bulkSizeFields(c.url)));
       sendMessage({ type: 'downloadAll', items }, (resp) => {
         toast(resp && resp.ok ?
@@ -844,7 +968,7 @@
       const row = document.createElement('div');
       row.className = 'mydm-item';
       const name = document.createElement('span');
-      const full = candidate.title || 'Untitled';
+      const full = candidateName(candidate);
       name.textContent = shorten(full, 52);
       name.title = full;
       const meta = document.createElement('span');
@@ -857,6 +981,7 @@
         hideDropdown();
         sendMessage(Object.assign({
           type: 'showFileInfo', url: candidate.url, title: candidate.title,
+          filename: candidate.filename || undefined,
           mime: candidate.mime, pageUrl: location.href
         }, sizeFields(candidate.url)), (resp) => {
           toast(resp && resp.ok ?
@@ -873,13 +998,20 @@
     const candidate = (btn && btn._candidate) || bestCandidate(element);
     if (!candidate) return;
     if (!hasRuntime()) { toast('Extension bridge unavailable'); return; }
+    // Single-flight per candidate: double clicks and overlapping sources
+    // (play icon + label) never send the same File Info request twice; the
+    // worker/native side additionally dedupes by URL on repeated presses.
+    if (pendingInfo.has(candidate.url)) return;
+    pendingInfo.add(candidate.url);
     sendMessage(Object.assign({
       type: 'showFileInfo',
       url: candidate.url,
       title: candidate.title,
+      filename: candidate.filename || undefined,
       mime: candidate.mime,
       pageUrl: location.href
     }, sizeFields(candidate.url)), (resp) => {
+      pendingInfo.delete(candidate.url);
       toast(resp && resp.ok ?
         'Request accepted by MyDM host' :
         'MyDM host did not accept the request');
@@ -1004,12 +1136,10 @@
     sizeInfo.clear();
     streamMeta.clear();
     requestedMeta.clear();
+    pendingInfo.clear();
     activeMedia = null;
     streamActive = false;
-    hideTooltip();
-    hideDropdown();
-    buttons.forEach((btn) => btn.remove());
-    buttons.clear();
+    clearButtons();
   }
 
   try {
@@ -1104,9 +1234,18 @@
           // the capture list.  With no active media keep legacy detection.
           if (active && !belongsToActiveMedia(message.url, null)) return;
           streamActive = true;
+          const durable = message.originUrl || message.url;
           addCandidate(message.url, message.title || docTitle(),
                        message.contentType || guessMime(message.url),
-                       null, message.originUrl || message.url);
+                       null, durable, message.filename || '');
+          // Carry the observed response metadata the worker already has:
+          // the browser's real GET size (Content-Length/Content-Range) and
+          // the Content-Disposition filename, instead of discarding the size
+          // and re-probing anonymously later.
+          const key = candidateKeyFor(message.url) || candidateKeyFor(durable) || durable;
+          const defined = candidates.get(key);
+          if (defined && message.filename && !defined.filename) defined.filename = message.filename;
+          if (message.size) setSize(key, message.size, message.sizeKind || 'EXACT');
           scheduleRender();
         }
       });
@@ -1140,13 +1279,21 @@
     dragState = null;
   });
   document.addEventListener('click', (event) => {
-    if (!event.target.closest('.mydm-dd') && !event.target.closest('.mydm-vbtn')) {
-      hideDropdown();
+    // Clicks inside the shadow root are retargeted to the host on the way
+    // out, so use the composed path to tell overlay clicks from page clicks.
+    const path = (typeof event.composedPath === 'function') ? event.composedPath() : [];
+    let inside = path.some((node) => node && node.classList &&
+      (node.classList.contains('mydm-dd') || node.classList.contains('mydm-vbtn')));
+    if (!inside && event.target && event.target.closest) {
+      inside = !!event.target.closest('.mydm-dd, .mydm-vbtn');
     }
+    if (!inside) hideDropdown();
   });
 
   window.addEventListener('scroll', repositionAll, true);
-  window.addEventListener('resize', repositionAll);
+  // A window resize invalidates a dragged position: drop the pin and
+  // re-anchor to the media element (also catches zoom / DPI changes).
+  window.addEventListener('resize', unpinAll);
   // SPA navigation (pushState/replaceState/popstate) starts a new capture
   // context: clear the old file's streams so nothing unrelated is enqueued.
   watchNavigation();

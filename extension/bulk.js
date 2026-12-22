@@ -30,17 +30,36 @@ function formatBytes(bytes) {
 }
 
 /* This function is serialised into the target tab by scripting.executeScript,
- * so it must be completely self-contained. */
-function collectLinks() {
+ * so it must be completely self-contained. `config` is the classification
+ * snapshot from classify.js (media/segment/manifest extensions, noise path
+ * words), passed as executeScript args; absent/empty lists keep the built-in
+ * defaults below. */
+function collectLinks(config) {
   const MAX = 10000;
   const out = [];
   const seen = new Map(); // href -> collected item (for late hint upgrades)
-  const SEG = /\.(ts|m4s|seg|ismt|cmfv|cmfa|cmft|vtt)(?:[?#]|$)/i;
-  const NOISE = /(?:^|\/)(api|ajax|rest|graphql|xhr|telemetry|analytics|beacon|pixel)(?:\/|$)/i;
+  const FALLBACK = {
+    media: ['mp4', 'webm', 'mkv', 'mov', 'avi', 'flv', 'm4v', 'mp3', 'm4a', 'aac',
+            'wav', 'ogg', 'opus', 'm3u8', 'mpd'],
+    segment: ['ts', 'm4s', 'seg', 'ismt', 'cmfv', 'cmfa', 'cmft', 'vtt'],
+    manifest: ['m3u8', 'mpd'],
+    noise: ['api', 'ajax', 'rest', 'graphql', 'xhr', 'telemetry', 'analytics', 'beacon', 'pixel']
+  };
+  const esc = (text) => String(text).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const alt = (list, fallback) => {
+    const clean = (Array.isArray(list) ? list : [])
+      .map((v) => String(v == null ? '' : v).trim().toLowerCase().replace(/^\.+/, ''))
+      .filter(Boolean);
+    return (clean.length ? clean : fallback).map(esc).join('|');
+  };
+  const cfg = (config && typeof config === 'object') ? config : {};
+  const MEDIA = new RegExp('\\.(?:' + alt(cfg.media_exts, FALLBACK.media) + ')\\/?(?:[?#&]|$)', 'i');
+  const SEG = new RegExp('\\.(?:' + alt(cfg.segment_exts, FALLBACK.segment) + ')(?:[?#]|$)', 'i');
+  const MANIFEST = new RegExp('\\.(?:' + alt(cfg.manifest_exts, FALLBACK.manifest) + ')\\/?(?:[?#]|$)', 'i');
+  const NOISE = new RegExp('(?:^|\\/)(?:' + alt(cfg.noise_paths, FALLBACK.noise) + ')(?:\\/|$)', 'i');
   const IGNORE_EXT = /\.(js|mjs|css|map|json|xml|woff2?|ttf|eot)(?:[?#]|$)/i;
   const IMAGE = /\.(jpe?g|png|gif|webp|svg|bmp|ico|avif)(?:[?#]|$)/i;
-  const VIDEO = /\.(mp4|webm|mkv|mov|avi|flv|m4v|m3u8|mpd)\/?(?:[?#]|$)/i;
-  const AUDIO = /\.(mp3|m4a|aac|wav|ogg|opus|flac)(?:[?#]|$)/i;
+  const AUDIO = /\.(mp3|m4a|aac|wav|ogg|opus|flac)(?:[?#&]|$)/i;
   const DOC = /\.(pdf|docx?|xlsx?|pptx?|txt|rtf|epub|odt|ods|odp)(?:[?#]|$)/i;
   const ARCHIVE = /\.(zip|rar|7z|tar|gz|bz2|xz|iso)(?:[?#]|$)/i;
   const PROGRAM = /\.(exe|msi|dmg|apk|deb|rpm|msix|appx)(?:[?#]|$)/i;
@@ -53,10 +72,12 @@ function collectLinks() {
   function classify(url, mime) {
     const ct = String(mime || '').toLowerCase();
     if (IMAGE.test(url) || ct.indexOf('image/') === 0) return ['Images', extOf(url) || 'img'];
-    if (VIDEO.test(url) || ct.indexOf('video/') === 0 || /mpegurl|dash\+xml/.test(ct)) {
+    // Audio before the combined media list so audio extensions are not
+    // labelled Video.
+    if (AUDIO.test(url) || ct.indexOf('audio/') === 0) return ['Audio', extOf(url) || 'audio'];
+    if (MEDIA.test(url) || ct.indexOf('video/') === 0 || /mpegurl|dash\+xml/.test(ct)) {
       return ['Video', extOf(url) || 'video'];
     }
-    if (AUDIO.test(url) || ct.indexOf('audio/') === 0) return ['Audio', extOf(url) || 'audio'];
     if (DOC.test(url)) return ['Documents', extOf(url)];
     if (ARCHIVE.test(url)) return ['Archives', extOf(url)];
     if (PROGRAM.test(url)) return ['Programs', extOf(url)];
@@ -86,7 +107,7 @@ function collectLinks() {
     if (SEG.test(u.pathname)) return;
     if (NOISE.test(u.pathname)) return;
     // Keep ordinary web assets out unless they are real media/documents.
-    if (IGNORE_EXT.test(u.pathname) && !VIDEO.test(u.pathname) && !AUDIO.test(u.pathname)) return;
+    if (IGNORE_EXT.test(u.pathname) && !MEDIA.test(u.pathname) && !AUDIO.test(u.pathname)) return;
     const info = classify(href, mime);
     const item = {
       url: href,
@@ -94,7 +115,7 @@ function collectLinks() {
       ext: info[1],
       size: knownHint,
       sizeKind: knownHint ? 'UNKNOWN' : '',
-      manifest: /\.(m3u8|mpd)(?:[?#]|$)/i.test(href),
+      manifest: MANIFEST.test(href),
       source: source || 'link'
     };
     seen.set(href, item);
@@ -256,6 +277,13 @@ function renderList() {
   list.appendChild(fragment);
 }
 
+function classifierConfig() {
+  try {
+    if (typeof MyDMClassify !== 'undefined' && MyDMClassify) return MyDMClassify.currentConfig();
+  } catch (e) { /* fall back to the collector defaults */ }
+  return null;
+}
+
 async function collect() {
   if (tabId < 0) { showError('No active web tab to scan.'); return; }
   $('refresh').disabled = true;
@@ -264,7 +292,8 @@ async function collect() {
   try {
     const injected = await chrome.scripting.executeScript({
       target: { tabId },
-      func: collectLinks
+      func: collectLinks,
+      args: [classifierConfig()]
     });
     const result = injected && injected[0] && injected[0].result;
     if (!Array.isArray(result)) throw new Error('Collector returned no data');
@@ -383,6 +412,12 @@ function scheduleCollectAfterReload() {
 
 document.addEventListener('DOMContentLoaded', async () => {
   renderCategories();
+  try {
+    const stored = await chrome.storage.local.get({ classifyConfig: null });
+    if (stored && stored.classifyConfig && typeof MyDMClassify !== 'undefined' && MyDMClassify) {
+      MyDMClassify.configure(stored.classifyConfig);
+    }
+  } catch (e) { /* defaults */ }
   await resolveTab();
   await collect();
 
