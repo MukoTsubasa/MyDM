@@ -74,7 +74,7 @@ class SecondaryDialogTests(unittest.TestCase):
         jobs = self.u.GetDlgItem(dlg, 6022)
         self.assertTrue(self.win.visible(jobs))
         self.assertEqual([c[0] for c in self.win.list_columns(jobs, 4)],
-                         ["#", "File", "Status", "Size"])
+                         ["File Name", "Size", "Status", "Time left"])
         self.assertEqual(self.u.SendMessageW(jobs, layout.LVM_GETITEMCOUNT, 0, 0), 3)
         apply = self.u.GetDlgItem(dlg, 6026)
         limit = self.u.GetDlgItem(dlg, 6020)

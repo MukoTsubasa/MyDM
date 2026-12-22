@@ -70,6 +70,7 @@
 #include <shlobj.h>
 
 #include "json.h"
+#include "completion_actions.h"
 #include "dpi_scale.h"
 #include "dialog_layout.h"
 #include "ui_parity.h"
@@ -589,6 +590,7 @@ struct SchedulerJobRow {
     std::string filename;
     std::string status;       // downloading/probing are pinned active
     std::string size_display; // caller formatted
+    std::string time_left;    // caller formatted ETA, empty when not running
 };
 
 inline bool job_status_is_active(const std::string& status) {
@@ -665,8 +667,10 @@ inline std::vector<std::int64_t> reorderable_job_ids(
 
 // Sidebar label (dialogs.py _queue_label, 847-850).
 inline std::string scheduler_queue_label(const std::string& name,
-                                         std::size_t count, bool running) {
+                                         std::size_t count, bool running,
+                                         bool plain = false) {
     std::string display = name == "Default" ? "Main" : name;
+    if (plain) return name == "Default" ? "Main download queue" : display;
     return display + " (" + std::to_string(count) + ") \xC2\xB7 " +
            (running ? "Running" : "Stopped");
 }
@@ -765,6 +769,11 @@ struct SchedulerQueueData {
     bool start_on_startup = false;
     bool sync_enabled = false;
     int sync_interval = 3600;
+    // Completion actions (schedule_json additive keys).
+    bool exit_when_done = false;
+    std::string power_when_done;       // UTF-8: "", "shutdown", "sleep", "hibernate"
+    bool force_terminate = false;
+    std::string open_file_when_done;   // UTF-8 path
     std::vector<SchedulerJobRow> jobs;
 };
 
@@ -822,6 +831,10 @@ struct SchedulerQueueApply {
     bool start_on_startup = false;
     bool sync_enabled = false;
     int sync_interval = 3600;
+    bool exit_when_done = false;
+    std::string power_when_done;
+    bool force_terminate = false;
+    std::string open_file_when_done;
     std::vector<std::int64_t> ordered_job_ids;    // full display order
     std::vector<std::int64_t> reorder_job_ids;    // pending + errors, completed-filtered
     std::vector<std::int64_t> remove_from_queue_ids;
@@ -847,6 +860,12 @@ struct SchedulerDialogInput {
     std::function<int(const std::string& name)> confirm_delete;
     std::function<bool(int count)> confirm_remove_jobs;
     std::function<std::vector<SchedulerQueueData>()> refresh_queues;
+    // Bottom-bar Help: the caller opens the Scheduler help topic.
+    std::function<void()> show_help;
+    // Probed once by the caller; unavailable power choices are listed with a
+    // suffix and map to none when collected (same rule as the progress tab).
+    bool sleep_available = true;
+    bool hibernate_available = true;
 };
 
 struct SchedulerDialogResult {
@@ -859,6 +878,10 @@ struct SchedulerDialogResult {
     bool start_on_startup = false;
     bool sync_enabled = false;
     int sync_interval = 3600;
+    bool exit_when_done = false;
+    std::string power_when_done;
+    bool force_terminate = false;
+    std::string open_file_when_done;
     std::vector<std::int64_t> ordered_job_ids;    // full display order
     std::vector<std::int64_t> reorder_job_ids;    // pending + errors
     std::vector<std::int64_t> remove_from_queue_ids;
@@ -1105,7 +1128,7 @@ constexpr SIZE options_client{524, 324};
 // The Options notebook is a two-row TCS_MULTILINE tab strip, so page
 // controls start below both rows instead of under the second one.
 constexpr int kOptionsPageShift = 20;
-constexpr SIZE scheduler_client{684, 384};
+constexpr SIZE scheduler_client{700, 430};
 constexpr SIZE queues_client{688, 354};
 
 inline void run_modal(HWND parent, HWND dialog) {
@@ -1893,7 +1916,7 @@ constexpr int kSchTime = 6008;
 constexpr int kSchStopTime = 6009;
 constexpr int kSchDayBase = 6010;  // +0..6 Mon..Sun
 constexpr int kSchStartup = 6017;
-constexpr int kSchSync = 6018;
+constexpr int kSchSync = 6018;  // now the "Periodic synchronization" radio
 constexpr int kSchSyncInterval = 6019;
 constexpr int kSchLimit = 6020;
 constexpr int kSchRetries = 6021;
@@ -1912,15 +1935,18 @@ constexpr int kSchStartNow = 6033;
 constexpr int kSchStopBtn = 6034;
 constexpr int kSchOnceTime = 6035;
 constexpr int kSchDailyStopTime = 6036;
-constexpr int kSchStartYear = 6037;
-constexpr int kSchStartMonth = 6038;
-constexpr int kSchStartDay = 6039;
-constexpr int kSchStopYear = 6040;
-constexpr int kSchStopMonth = 6041;
-constexpr int kSchStopDay = 6042;
 constexpr int kSchHint = 6043;
 constexpr int kSchOnceStopTime = 6044;
 constexpr UINT_PTR kSchRefreshTimer = 6045;
+constexpr int kSchOpenFileCheck = 6046;
+constexpr int kSchOpenFileEdit = 6047;
+constexpr int kSchOpenFileBrowse = 6048;
+constexpr int kSchExitCheck = 6049;
+constexpr int kSchPowerCheck = 6050;
+constexpr int kSchPowerCombo = 6051;
+constexpr int kSchForceCheck = 6052;
+constexpr int kSchStartDate = 6053;
+constexpr int kSchHelp = 6054;
 
 struct SchedulerDrag {
     std::set<std::int64_t> ids;
@@ -1942,24 +1968,26 @@ struct SchedulerState {
     std::set<std::string> buffered_jobs;       // queues with local file edits
     SchedulerDrag drag;
     bool confirming_removal = false;
-    HWND queue_tree = nullptr, tab = nullptr;
+    HWND queue_tree = nullptr, tab = nullptr, queue_caption = nullptr;
     HWND enabled = nullptr;
-    HWND radio_once = nullptr, radio_daily = nullptr;
+    HWND radio_once = nullptr, radio_daily = nullptr, radio_sync = nullptr;
     HWND start_at = nullptr, stop_enabled = nullptr, stop_at = nullptr;
+    HWND start_date = nullptr;
     HWND time_edit = nullptr, stop_time_edit = nullptr;
     std::array<HWND, 7> day_checks{};
-    HWND startup = nullptr, sync = nullptr, sync_interval = nullptr;
+    HWND startup = nullptr, sync_interval = nullptr;
     HWND limit_edit = nullptr, retries_edit = nullptr;
     HWND jobs_list = nullptr, status_line = nullptr, queue_status = nullptr;
     HWND apply_button = nullptr, btn_start = nullptr, btn_stop = nullptr;
+    HWND open_file_check = nullptr, open_file_edit = nullptr,
+         open_file_browse = nullptr, exit_check = nullptr,
+         power_check = nullptr, power_combo = nullptr, force_check = nullptr;
     HWND job_tooltip = nullptr;  // names the glyph buttons, see kSchUp/Down/Remove
-    std::array<HWND, 3> start_spin_edits{};
-    std::array<HWND, 3> stop_spin_edits{};
-    std::array<HWND, 3> start_spin_ups{};
-    std::array<HWND, 3> stop_spin_ups{};
+    HIMAGELIST tree_images = nullptr;  // queue icons (open/closed folder)
     std::vector<HTREEITEM> tree_items;
     std::vector<std::vector<HWND>> pages;  // per-tab controls
-    std::vector<HWND> once_controls, daily_controls, stop_controls;
+    std::vector<HWND> once_controls, daily_controls, sync_controls,
+        stop_controls;
 };
 
 inline void scheduler_set_status(SchedulerState* state,
@@ -2020,20 +2048,22 @@ inline void scheduler_sync_jobs(SchedulerState* state,
         int index = static_cast<int>(i);
         const auto& job = jobs[i];
         if (i >= old.size()) {
-            // An ANSI insert would truncate multi-digit order numbers.
-            auto number = std::to_wstring(i + 1);
+            // The main column is the file name (screenshot order).
+            auto filename = to_wide(job.filename);
             LVITEMW item{};
             item.mask = LVIF_TEXT;
             item.iItem = index;
-            item.pszText = number.data();
+            item.pszText = filename.data();
             SendMessageW(list, LVM_INSERTITEMW, 0, reinterpret_cast<LPARAM>(&item));
+        } else if (job.filename != old[i].filename) {
+            list_set_sub(list, index, 0, job.filename);
         }
-        if (i >= old.size() || job.filename != old[i].filename)
-            list_set_sub(list, index, 1, job.filename);
+        if (i >= old.size() || job.size_display != old[i].size_display)
+            list_set_sub(list, index, 1, job.size_display);
         if (i >= old.size() || job.status != old[i].status)
             list_set_sub(list, index, 2, job.status);
-        if (i >= old.size() || job.size_display != old[i].size_display)
-            list_set_sub(list, index, 3, job.size_display);
+        if (i >= old.size() || job.time_left != old[i].time_left)
+            list_set_sub(list, index, 3, job.time_left);
         if (!remap) continue;
         UINT flags = selected.count(job.id) ? LVIS_SELECTED : 0;
         if (focus == job.id) flags |= LVIS_FOCUSED;
@@ -2076,9 +2106,11 @@ inline void scheduler_mark_dirty(SchedulerState* state) {
 }
 
 inline void scheduler_update_run_buttons(SchedulerState* state) {
-    if (state->working.empty() || state->current >= state->working.size())
-        return;
-    bool running = state->working[state->current].running;
+    // Buttons follow the CURRENT queue's running flag; with no queue both
+    // actions are unavailable instead of staying enabled forever.
+    const bool has_queue = !state->working.empty() &&
+                           state->current < state->working.size();
+    const bool running = has_queue && state->working[state->current].running;
     if (state->btn_start) EnableWindow(state->btn_start, running ? FALSE : TRUE);
     if (state->btn_stop) EnableWindow(state->btn_stop, running ? TRUE : FALSE);
 }
@@ -2092,11 +2124,22 @@ inline void scheduler_sync_queue_status(SchedulerState* state) {
         SetWindowTextW(state->queue_status, to_wide(text).c_str());
 }
 
+// "Force processes to terminate" is a child of "Turn off computer": both it
+// and the power combo are enabled only while that box is checked.
+inline void scheduler_sync_completion_controls(SchedulerState* state) {
+    const bool power = state->power_check &&
+        SendMessageW(state->power_check, BM_GETCHECK, 0, 0) == BST_CHECKED;
+    if (state->power_combo)
+        EnableWindow(state->power_combo, power ? TRUE : FALSE);
+    if (state->force_check)
+        EnableWindow(state->force_check, power ? TRUE : FALSE);
+}
+
 inline void scheduler_update_label(SchedulerState* state, size_t index) {
     if (!state->queue_tree || index >= state->tree_items.size()) return;
     const auto& queue = state->working[index];
     auto label = to_wide(scheduler_queue_label(queue.name, queue.jobs.size(),
-                                                queue.running));
+                                                queue.running, true));
     TVITEMW item{};
     item.mask = TVIF_TEXT;
     item.hItem = state->tree_items[index];
@@ -2126,7 +2169,7 @@ inline void scheduler_refresh_status(SchedulerState* state) {
         if (label_changed) scheduler_update_label(state, i);
         if (i != state->current) continue;
         scheduler_sync_queue_status(state);
-        if (running_changed) scheduler_update_run_buttons(state);
+        scheduler_update_run_buttons(state);
         if (state->drag.ids.empty()) scheduler_sync_jobs(state, queue.jobs);
     }
 }
@@ -2140,12 +2183,18 @@ inline void scheduler_rebuild_tree(SchedulerState* state) {
     for (size_t i = 0; i < state->working.size(); ++i) {
         const SchedulerQueueData& queue = state->working[i];
         std::string text = scheduler_queue_label(queue.name, queue.jobs.size(),
-                                                  queue.running);
+                                                  queue.running, true);
         std::wstring wide = to_wide(text);
         TVINSERTSTRUCTW item{};
         item.hParent = TVI_ROOT;
         item.hInsertAfter = TVI_LAST;
         item.item.mask = TVIF_TEXT | TVIF_PARAM;
+        if (state->tree_images) {
+            const int image = queue.name == "Default" ? 0 : 1;
+            item.item.mask |= TVIF_IMAGE | TVIF_SELECTEDIMAGE;
+            item.item.iImage = image;
+            item.item.iSelectedImage = image;
+        }
         item.item.pszText = wide.data();
         item.item.lParam = static_cast<LPARAM>(i);
         HTREEITEM handle = reinterpret_cast<HTREEITEM>(SendMessageW(
@@ -2189,15 +2238,24 @@ inline HWND add_spin(HWND parent, const std::string& text, int x, int y,
 }
 
 inline void scheduler_sync_mode(SchedulerState* state) {
-    bool daily = check_state(state->radio_daily);
-    bool page_visible = state->tab_page == 0;
+    const bool sync = check_state(state->radio_sync);
+    const bool daily = check_state(state->radio_daily);
+    const bool page_visible = state->tab_page == 0;
     for (HWND control : state->once_controls)
         if (control)
-            ShowWindow(control, (!daily && page_visible) ? SW_SHOW : SW_HIDE);
+            ShowWindow(control,
+                       (!sync && !daily && page_visible) ? SW_SHOW : SW_HIDE);
     for (HWND control : state->daily_controls)
         if (control)
-            ShowWindow(control, (daily && page_visible) ? SW_SHOW : SW_HIDE);
+            ShowWindow(control,
+                       (!sync && daily && page_visible) ? SW_SHOW : SW_HIDE);
+    for (HWND control : state->sync_controls)
+        if (control)
+            ShowWindow(control, (sync && page_visible) ? SW_SHOW : SW_HIDE);
     bool stop_on = check_state(state->stop_enabled);
+    if (state->stop_enabled)
+        ShowWindow(state->stop_enabled,
+                   (!sync && page_visible) ? SW_SHOW : SW_HIDE);
     for (HWND control : state->stop_controls)
         if (control) EnableWindow(control, stop_on ? TRUE : FALSE);
 }
@@ -2211,6 +2269,40 @@ inline void scheduler_show_page(SchedulerState* state, int page) {
                 ShowWindow(control,
                            static_cast<int>(i) == page ? SW_SHOW : SW_HIDE);
     if (page == 0) scheduler_sync_mode(state);
+}
+
+// "DD Month YYYY" (month name, case-insensitive) or "YYYY-MM-DD"; the once
+// start date field accepts both so stored epochs can be shown IDM-style.
+inline bool parse_scheduler_date(const std::string& raw, int& year, int& month,
+                                 int& day) {
+    static const char* months[] = {"January", "February", "March", "April",
+        "May", "June", "July", "August", "September", "October", "November",
+        "December"};
+    const std::string text = trim_text(raw);
+    int y = 0, m = 0, d = 0;
+    if (std::sscanf(text.c_str(), "%d-%d-%d", &y, &m, &d) == 3) {
+        if (m < 1 || m > 12 || d < 1 || d > 31) return false;
+        year = y; month = m; day = d;
+        return true;
+    }
+    char name[32]{};
+    if (std::sscanf(text.c_str(), "%d %31s %d", &d, name, &y) != 3)
+        return false;
+    const std::string folded = ui_parity::lower_ascii(name);
+    for (int i = 0; i < 12; ++i)
+        if (folded == ui_parity::lower_ascii(months[i])) { m = i + 1; break; }
+    if (m == 0 || d < 1 || d > 31) return false;
+    year = y; month = m; day = d;
+    return true;
+}
+inline std::string format_scheduler_date(int year, int month, int day) {
+    static const char* months[] = {"January", "February", "March", "April",
+        "May", "June", "July", "August", "September", "October", "November",
+        "December"};
+    char buffer[48];
+    std::snprintf(buffer, sizeof(buffer), "%02d %s %04d", day,
+                  months[(month < 1 || month > 12 ? 1 : month) - 1], year);
+    return buffer;
 }
 
 inline void scheduler_load_queue(SchedulerState* state, size_t index) {
@@ -2241,27 +2333,22 @@ inline void scheduler_load_queue(SchedulerState* state, size_t index) {
                                          data.start_at_text, now + 600);
     int sy = 0, smo = 0, sd = 0, sh = 0, smin = 0;
     scheduler_parts_from_epoch(start_epoch, sy, smo, sd, sh, smin);
-    std::int64_t stop_fallback = start_epoch;
-    std::int64_t stop_epoch = stop_fallback;
+    std::int64_t stop_epoch = start_epoch;
     if (data.schedule.stop_at)
         stop_epoch = epoch_for(*data.schedule.stop_at, data.stop_at_text,
-                               stop_fallback);
+                               start_epoch);
     else if (data.stop_enabled)
-        stop_epoch = epoch_for(0, data.stop_at_text, stop_fallback);
+        stop_epoch = epoch_for(0, data.stop_at_text, start_epoch);
     int ey = 0, emo = 0, ed = 0, eh = 0, emin = 0;
     scheduler_parts_from_epoch(stop_epoch, ey, emo, ed, eh, emin);
     set_check(state->enabled, data.schedule.enabled);
     set_check(state->radio_daily, data.schedule.daily);
-    set_check(state->radio_once, !data.schedule.daily);
-    set_text(state->start_spin_edits[0], std::to_string(sy));
-    set_text(state->start_spin_edits[1], std::to_string(smo));
-    set_text(state->start_spin_edits[2], std::to_string(sd));
+    set_check(state->radio_sync, data.sync_enabled);
+    set_check(state->radio_once, !data.schedule.daily && !data.sync_enabled);
     set_text(state->start_at, format_hhmm(sh * 60 + smin));
+    set_text(state->start_date, format_scheduler_date(sy, smo, sd));
     set_check(state->stop_enabled, data.schedule.daily
         ? !data.schedule.stop_time.empty() : data.stop_enabled);
-    set_text(state->stop_spin_edits[0], std::to_string(ey));
-    set_text(state->stop_spin_edits[1], std::to_string(emo));
-    set_text(state->stop_spin_edits[2], std::to_string(ed));
     set_text(state->stop_at, data.schedule.stop_at || data.stop_enabled
         ? format_hhmm(eh * 60 + emin) : std::string());
     set_text(state->time_edit, data.schedule.time.empty()
@@ -2271,14 +2358,36 @@ inline void scheduler_load_queue(SchedulerState* state, size_t index) {
         set_check(state->day_checks[static_cast<size_t>(i)],
                   data.schedule.days[static_cast<size_t>(i)]);
     set_check(state->startup, data.start_on_startup);
-    set_check(state->sync, data.sync_enabled);
     set_text(state->sync_interval, std::to_string(data.sync_interval));
+    set_check(state->open_file_check, !data.open_file_when_done.empty());
+    set_text(state->open_file_edit, data.open_file_when_done);
+    set_check(state->exit_check, data.exit_when_done);
+    auto power = completion_actions::power_action_from_name(
+        to_wide(data.power_when_done));
+    set_check(state->power_check,
+              power != completion_actions::PowerAction::none);
+    if (state->power_combo) {
+        int chosen = 0;
+        const int count = int(SendMessageW(state->power_combo, CB_GETCOUNT, 0, 0));
+        for (int i = 0; i < count; ++i)
+            if (SendMessageW(state->power_combo, CB_GETITEMDATA, i, 0) ==
+                static_cast<LPARAM>(power)) {
+                chosen = i;
+                break;
+            }
+        SendMessageW(state->power_combo, CB_SETCURSEL, chosen, 0);
+    }
+    set_check(state->force_check, data.force_terminate);
+    scheduler_sync_completion_controls(state);
     set_text(state->limit_edit, std::to_string(data.limit));
     set_text(state->retries_edit, std::to_string(data.retries));
     if (state->queue_tree && index < state->tree_items.size() &&
         state->tree_items[index])
         TreeView_SelectItem(state->queue_tree, state->tree_items[index]);
     scheduler_sync_jobs(state, data.jobs, true);
+    if (state->queue_caption)
+        SetWindowTextW(state->queue_caption,
+            to_wide(scheduler_queue_label(data.name, 0, false, true)).c_str());
     scheduler_sync_queue_status(state);
     scheduler_update_run_buttons(state);
     scheduler_sync_mode(state);
@@ -2300,12 +2409,44 @@ inline bool scheduler_collect_current(SchedulerState* state,
     schedule.enabled = check_state(state->enabled);
     schedule.daily = check_state(state->radio_daily);
     out.start_on_startup = check_state(state->startup);
-    out.sync_enabled = check_state(state->sync);
+    out.sync_enabled = check_state(state->radio_sync);
     std::int64_t interval = 3600;
     if (!parse_int_text(edit_text(state->sync_interval), interval)) {
         interval = 3600;  // dialogs.py:1242-1245 default
     }
     out.sync_interval = static_cast<int>(std::clamp<std::int64_t>(interval, 60, INT_MAX));
+    // Completion actions: an enabled open-file box requires a path; power
+    // choices that the OS cannot do map to none (same rule as the progress
+    // window's progress_completion_options).
+    out.open_file_when_done =
+        SendMessageW(state->open_file_check, BM_GETCHECK, 0, 0) == BST_CHECKED
+            ? trim_text(edit_text(state->open_file_edit)) : std::string();
+    if (SendMessageW(state->open_file_check, BM_GETCHECK, 0, 0) ==
+            BST_CHECKED && out.open_file_when_done.empty()) {
+        error = "Choose a file to open when the queue finishes.";
+        return false;
+    }
+    out.exit_when_done =
+        SendMessageW(state->exit_check, BM_GETCHECK, 0, 0) == BST_CHECKED;
+    out.force_terminate =
+        SendMessageW(state->power_check, BM_GETCHECK, 0, 0) == BST_CHECKED &&
+        SendMessageW(state->force_check, BM_GETCHECK, 0, 0) == BST_CHECKED;
+    out.power_when_done.clear();
+    if (SendMessageW(state->power_check, BM_GETCHECK, 0, 0) == BST_CHECKED &&
+        state->power_combo) {
+        int index = int(SendMessageW(state->power_combo, CB_GETCURSEL, 0, 0));
+        if (index >= 0) {
+            auto action = static_cast<completion_actions::PowerAction>(
+                SendMessageW(state->power_combo, CB_GETITEMDATA, index, 0));
+            if ((action == completion_actions::PowerAction::sleep &&
+                 !state->input.sleep_available) ||
+                (action == completion_actions::PowerAction::hibernate &&
+                 !state->input.hibernate_available))
+                action = completion_actions::PowerAction::none;
+            out.power_when_done =
+                to_utf8(completion_actions::power_action_name(action));
+        }
+    }
     std::int64_t retries = 0;
     if (!parse_int_text(edit_text(state->retries_edit), retries))
         retries = 0;  // dialogs.py:1246-1249 default
@@ -2313,47 +2454,39 @@ inline bool scheduler_collect_current(SchedulerState* state,
                                                                  : retries);
     std::int64_t limit = 0;
     if (!parse_int_text(edit_text(state->limit_edit), limit)) {
-        error = "Files at once must be a number.";
+        error = "The simultaneous-file limit must be a number.";
         return false;
     }
     out.limit = static_cast<int>(limit < 1 ? 1 : limit > 16 ? 16 : limit);
-    auto spin_value = [](HWND control, int& value) {
-        std::int64_t parsed = 0;
-        if (!parse_int_text(edit_text(control), parsed)) return false;
-        value = static_cast<int>(parsed);
-        return true;
-    };
     if (!schedule.daily) {
         int year = 0, month = 0, day = 0;
         int minutes = 0;
-        bool ok = spin_value(state->start_spin_edits[0], year) &&
-                  spin_value(state->start_spin_edits[1], month) &&
-                  spin_value(state->start_spin_edits[2], day) &&
+        const bool date_ok = parse_scheduler_date(
+            edit_text(state->start_date), year, month, day);
+        bool ok = date_ok &&
                   parse_hhmm(edit_text(state->start_at), minutes) &&
                   scheduler_epoch_from_parts(year, month, day, minutes / 60,
                                              minutes % 60,
                                              schedule.start_at);
         if (!ok && schedule.enabled) {
-            error = "Enter a valid start date and time.";
+            error = date_ok ? "Enter a valid start date and time."
+                            : "Enter a valid start date (DD Month YYYY).";
             return false;
         }
         bool stop_on = check_state(state->stop_enabled);
         out.stop_enabled = stop_on;
         if (stop_on) {
-            int sy2 = 0, sm2 = 0, sd2 = 0;
             int sminutes = 0;
             std::int64_t stop_epoch = 0;
+            // Same day as the start: the dialog only offers a stop TIME.
             bool stop_ok =
-                spin_value(state->stop_spin_edits[0], sy2) &&
-                spin_value(state->stop_spin_edits[1], sm2) &&
-                spin_value(state->stop_spin_edits[2], sd2) &&
                 parse_hhmm(edit_text(state->stop_at), sminutes) &&
-                scheduler_epoch_from_parts(sy2, sm2, sd2, sminutes / 60,
+                scheduler_epoch_from_parts(year, month, day, sminutes / 60,
                                            sminutes % 60, stop_epoch);
             if (stop_ok) {
                 schedule.stop_at = stop_epoch;
             } else if (schedule.enabled) {
-                error = "Enter a valid stop date and time.";
+                error = "Enter a valid stop time.";
                 return false;
             } else {
                 schedule.stop_at.reset();
@@ -2409,6 +2542,10 @@ inline bool scheduler_apply_current(SchedulerState* state) {
     apply.start_on_startup = collected.start_on_startup;
     apply.sync_enabled = collected.sync_enabled;
     apply.sync_interval = collected.sync_interval;
+    apply.exit_when_done = collected.exit_when_done;
+    apply.power_when_done = collected.power_when_done;
+    apply.force_terminate = collected.force_terminate;
+    apply.open_file_when_done = collected.open_file_when_done;
     for (const SchedulerJobRow& job : state->jobs)
         apply.ordered_job_ids.push_back(job.id);
     apply.reorder_job_ids = reorderable_job_ids(state->jobs);
@@ -2455,6 +2592,10 @@ inline bool scheduler_apply_current(SchedulerState* state) {
     result.start_on_startup = apply.start_on_startup;
     result.sync_enabled = apply.sync_enabled;
     result.sync_interval = apply.sync_interval;
+    result.exit_when_done = apply.exit_when_done;
+    result.power_when_done = apply.power_when_done;
+    result.force_terminate = apply.force_terminate;
+    result.open_file_when_done = apply.open_file_when_done;
     result.ordered_job_ids = apply.ordered_job_ids;
     result.reorder_job_ids = apply.reorder_job_ids;
     result.remove_from_queue_ids = apply.remove_from_queue_ids;
@@ -2775,10 +2916,6 @@ inline LRESULT CALLBACK scheduler_proc(HWND hwnd, UINT msg, WPARAM wparam,
             if (control) state->pages[static_cast<size_t>(page)].push_back(control);
             return control;
         };
-        auto label = [&](const wchar_t* text, int x, int y, int width) {
-            return add_control(L"STATIC", text, SS_LEFT, x, y, width, 20,
-                               hwnd, 0, font);
-        };
         auto label_page = [&](int page, const wchar_t* text, int x, int y,
                               int width, int height = 20,
                               DWORD style = SS_LEFT) {
@@ -2793,36 +2930,74 @@ inline LRESULT CALLBACK scheduler_proc(HWND hwnd, UINT msg, WPARAM wparam,
             if (control) state->daily_controls.push_back(control);
             return control;
         };
-        // Left sidebar: queue tree + New/Delete.
-        label(L"Queues", 8, 8, 100);
+        auto bag_sync = [&](HWND control) {
+            if (control) state->sync_controls.push_back(control);
+            return control;
+        };
+        // Left panel: app icon + centered "Queues" caption, queue tree with
+        // folder icons, New/Delete pinned at the bottom of the panel.
+        HWND queue_icon = add_control(L"STATIC", L"", SS_ICON, 10, 10, 20, 20,
+                                      hwnd, 0, font);
+        if (queue_icon) {
+            HICON icon = LoadIconW(GetModuleHandleW(nullptr),
+                                   MAKEINTRESOURCEW(1));
+            if (!icon) icon = LoadIconW(nullptr, MAKEINTRESOURCEW(32512));
+            if (icon)
+                SendMessageW(queue_icon, STM_SETICON,
+                             reinterpret_cast<WPARAM>(icon), 0);
+        }
+        add_control(L"STATIC", L"Queues", SS_CENTER, 8, 12, 178, 18, hwnd, 0,
+                    font);
         state->queue_tree = CreateWindowExW(
             WS_EX_CLIENTEDGE, WC_TREEVIEWW, L"",
             WS_CHILD | WS_VISIBLE | WS_TABSTOP | TVS_SHOWSELALWAYS |
-                TVS_FULLROWSELECT,
-            px_for(hwnd, 8), px_for(hwnd, 24), px_for(hwnd, 178),
-            px_for(hwnd, 296), hwnd, menu_id(kSchQueue),
+                TVS_HASBUTTONS | TVS_FULLROWSELECT,
+            px_for(hwnd, 8), px_for(hwnd, 32), px_for(hwnd, 178),
+            px_for(hwnd, 326), hwnd, menu_id(kSchQueue),
             GetModuleHandleW(nullptr), nullptr);
-        if (state->queue_tree)
+        if (state->queue_tree) {
             SendMessageW(state->queue_tree, WM_SETFONT,
                          reinterpret_cast<WPARAM>(font), TRUE);
-        add_control(L"BUTTON", L"New queue\x2026", WS_TABSTOP, 8, 324, 84,
-                    24, hwnd, kSchNewQueue, font);
-        add_control(L"BUTTON", L"Delete", WS_TABSTOP, 98, 324, 84, 24, hwnd,
+            // System folder icons: open for the Main queue, closed for the
+            // others. Synchronization queues reuse the closed folder (their
+            // state is already shown by the "Periodic synchronization" radio).
+            const int icon_size = GetSystemMetrics(SM_CXSMICON);
+            state->tree_images = ImageList_Create(icon_size, icon_size,
+                                                  ILC_COLOR32 | ILC_MASK, 2, 1);
+            if (state->tree_images) {
+                auto add_folder = [&](UINT extra) {
+                    SHFILEINFOW info{};
+                    if (SHGetFileInfoW(L"C:\\", FILE_ATTRIBUTE_DIRECTORY,
+                            &info, sizeof(info), SHGFI_ICON | SHGFI_SMALLICON |
+                            SHGFI_USEFILEATTRIBUTES | extra) && info.hIcon) {
+                        ImageList_AddIcon(state->tree_images, info.hIcon);
+                        DestroyIcon(info.hIcon);
+                    } else {
+                        ImageList_AddIcon(state->tree_images,
+                            LoadIconW(nullptr, MAKEINTRESOURCEW(32512)));
+                    }
+                };
+                add_folder(SHGFI_OPENICON);
+                add_folder(0);
+                TreeView_SetImageList(state->queue_tree, state->tree_images,
+                                      TVSIL_NORMAL);
+            }
+        }
+        add_control(L"BUTTON", L"New queue", WS_TABSTOP, 8, 362, 84, 24, hwnd,
+                    kSchNewQueue, font);
+        add_control(L"BUTTON", L"Delete", WS_TABSTOP, 98, 362, 84, 24, hwnd,
                     kSchDeleteQueue, font);
-        // Top-right actions + queue status.
-        state->btn_start = add_control(L"BUTTON", L"Start now", WS_TABSTOP,
-                                       194, 8, 78, 24, hwnd, kSchStartNow,
-                                       font);
-        state->btn_stop = add_control(L"BUTTON", L"Stop", WS_TABSTOP, 278, 8,
-                                       78, 24, hwnd, kSchStopBtn, font);
-        state->queue_status = add_control(L"STATIC", L"", SS_RIGHT, 364, 13,
-                                          312, 20, hwnd, kSchQueueStatus, font);
-        // Notebook with Schedule / Files pages.
+        // Right area: centered queue-name caption with the run state at its
+        // right edge, then the tab strip.
+        state->queue_caption = add_control(L"STATIC", L"", SS_CENTER, 194, 8,
+                                           482, 20, hwnd, 0, font);
+        state->queue_status = add_control(L"STATIC", L"", SS_RIGHT, 500, 10,
+                                          176, 18, hwnd, kSchQueueStatus, font);
         state->tab = CreateWindowExW(
             0, WC_TABCONTROLW, L"",
             WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_CLIPSIBLINGS,
-            px_for(hwnd, 194), px_for(hwnd, 36), px_for(hwnd, 482),
-            px_for(hwnd, 312), hwnd, menu_id(kSchTab),
+            px_for(hwnd, 194), px_for(hwnd, 32), px_for(hwnd, 482),
+            px_for(hwnd, 356), hwnd, menu_id(kSchTab),
             GetModuleHandleW(nullptr), nullptr);
         if (state->tab) {
             SendMessageW(state->tab, WM_SETFONT, reinterpret_cast<WPARAM>(font),
@@ -2836,134 +3011,166 @@ inline LRESULT CALLBACK scheduler_proc(HWND hwnd, UINT msg, WPARAM wparam,
             }
         }
         // -- Schedule page (0), x origin 204.
-        state->enabled = reg(0, add_check(
-            hwnd, L"Enable schedule for this queue", 204, 64, 300, false, 0,
-            kSchEnabled, font));
+        // Mode mapping (IDM reference adapted):
+        //   "One-time downloading"   -> once fields (date + start/stop time)
+        //   "Daily / selected days"  -> daily fields (times + weekday grid)
+        //   "Periodic synchronization" -> recheck interval row only; it
+        //   persists sync_enabled exactly like the old checkbox did, and the
+        //   once/daily base schedule stays untouched (same as before).
         state->radio_once = reg(0, add_control(
-            L"BUTTON", L"One-time download",
-            WS_TABSTOP | BS_AUTORADIOBUTTON | WS_GROUP, 204, 88, 120, 20,
+            L"BUTTON", L"One-time downloading",
+            WS_TABSTOP | BS_AUTORADIOBUTTON | WS_GROUP, 204, 58, 170, 20,
             hwnd, kSchOnce, font));
+        state->radio_sync = reg(0, add_control(
+            L"BUTTON", L"Periodic synchronization",
+            WS_TABSTOP | BS_AUTORADIOBUTTON, 510, 58, 160, 20,
+            hwnd, kSchSync, font));
         state->radio_daily = reg(0, add_control(
             L"BUTTON", L"Daily / selected days", WS_TABSTOP | BS_AUTORADIOBUTTON,
-            328, 88, 200, 20, hwnd, kSchDaily, font));
-        // Once: date spins + start time.
-        (void)bag_once(label_page(0, L"Date", 204, 120, 36));
-        {
-            const int offsets[] = {240, 310, 364};
-            const int widths[] = {66, 50, 50};
-            const int ids[] = {kSchStartYear, kSchStartMonth, kSchStartDay};
-            const int lows[] = {2000, 1, 1};
-            const int highs[] = {2100, 12, 31};
-            for (int i = 0; i < 3; ++i) {
-                HWND updown = nullptr;
-                HWND edit = add_spin(hwnd, "", offsets[i], 116, widths[i], 24,
-                                     ids[i], font, lows[i], highs[i], &updown);
-                state->start_spin_edits[static_cast<size_t>(i)] = reg(0, edit);
-                (void)bag_once(edit);
-                state->start_spin_ups[static_cast<size_t>(i)] = reg(0, updown);
-                (void)bag_once(updown);
+            204, 80, 200, 20, hwnd, kSchDaily, font));
+        state->startup = reg(0, add_check(
+            hwnd, L"Start download on MyDM startup", 204, 104, 340, false,
+            0, kSchStartup, font));
+        reg(0, add_control(L"STATIC", L"", SS_ETCHEDHORZ, 204, 128, 472, 2,
+                           hwnd, 0, font));
+        state->enabled = reg(0, add_check(
+            hwnd, L"Start download at", 204, 136, 110, false, 0,
+            kSchEnabled, font));
+        auto spin = [&](int page, int x, int y, int width, int id, int low, int high,
+                        std::vector<HWND>* bag = nullptr,
+                        std::vector<HWND>* also = nullptr) {
+            HWND arrows = nullptr;
+            HWND edit = add_spin(hwnd, "", x, y, width, 24, id, font, low, high, &arrows);
+            reg(page, arrows);
+            for (std::vector<HWND>* target : {bag, also}) {
+                if (!target) continue;
+                if (edit) target->push_back(edit);
+                if (arrows) target->push_back(arrows);
             }
-        }
-        (void)bag_once(label_page(0, L"Start time", 426, 120, 60));
-        state->start_at = reg(0, add_edit(hwnd, "", 0, 486, 116, 62, 24,
-                                          kSchOnceTime, font));
-        (void)bag_once(state->start_at);
-        // Once: stop-at check, date spins, stop time.
-        state->stop_enabled = reg(0, add_check(hwnd, L"Stop at", 204, 148, 66,
-                                               false, 0, kSchStopEnabled, font));
-        (void)bag_once(state->stop_enabled);
-        (void)bag_once(label_page(0, L"Date", 270, 152, 36));
-        {
-            const int offsets[] = {306, 376, 430};
-            const int widths[] = {66, 50, 50};
-            const int ids[] = {kSchStopYear, kSchStopMonth, kSchStopDay};
-            const int lows[] = {2000, 1, 1};
-            const int highs[] = {2100, 12, 31};
-            for (int i = 0; i < 3; ++i) {
-                HWND updown = nullptr;
-                HWND edit = add_spin(hwnd, "", offsets[i], 148, widths[i], 24,
-                                     ids[i], font, lows[i], highs[i], &updown);
-                state->stop_spin_edits[static_cast<size_t>(i)] = reg(0, edit);
-                (void)bag_once(edit);
-                state->stop_controls.push_back(edit);
-                state->stop_spin_ups[static_cast<size_t>(i)] = reg(0, updown);
-                (void)bag_once(updown);
-                if (updown) state->stop_controls.push_back(updown);
-            }
-        }
-        (void)bag_once(label_page(0, L"Stop time", 492, 152, 60));
-        state->stop_at = reg(0, add_edit(hwnd, "", 0, 552, 148, 62, 24,
-                                         kSchOnceStopTime, font));
-        (void)bag_once(state->stop_at);
-        state->stop_controls.push_back(state->stop_at);
-        // Daily: start/stop times + day grid.
-        (void)bag_daily(label_page(0, L"Start time", 204, 126, 58));
-        state->time_edit = reg(0, add_edit(hwnd, "00:00", 0, 262, 122, 60, 24,
-                                           kSchTime, font));
-        (void)bag_daily(state->time_edit);
-        (void)bag_daily(label_page(0, L"Stop time", 330, 126, 58));
-        state->stop_time_edit = reg(0, add_edit(hwnd, "", 0, 388, 122, 60, 24,
-                                                kSchDailyStopTime, font));
-        (void)bag_daily(state->stop_time_edit);
-        static const wchar_t* day_names[] = {L"Mon", L"Tue", L"Wed", L"Thu",
-                                             L"Fri", L"Sat", L"Sun"};
+            return reg(page, edit);
+        };
+        // Once/daily start times share one slot; only one is visible.
+        state->start_at = spin(0, 318, 134, 76, kSchOnceTime, 0,
+                               23 * 60 + 59, &state->once_controls);
+        state->time_edit = spin(0, 318, 134, 76, kSchTime, 0, 23 * 60 + 59,
+                                &state->daily_controls);
+        // Once: a single "DD Month YYYY" field (also accepts YYYY-MM-DD).
+        (void)bag_once(label_page(0, L"Once at", 204, 162, 60));
+        state->start_date = reg(0, add_edit(hwnd, "", 0, 270, 162, 140, 22,
+                                            kSchStartDate, font));
+        (void)bag_once(state->start_date);
+        // Daily: caption + weekday grid in three columns (Sunday first like
+        // the reference). Internal order stays Monday=0 in the JSON.
+        (void)bag_daily(label_page(0, L"Daily", 204, 162, 60));
+        static const wchar_t* day_names[] = {L"Monday", L"Tuesday", L"Wednesday",
+                                             L"Thursday", L"Friday",
+                                             L"Saturday", L"Sunday"};
+        // Display slot (column, row) for internal Monday=0..Sunday=6.
+        static const int day_column[] = {0, 0, 1, 1, 1, 2, 0};
+        static const int day_row[] = {1, 2, 0, 1, 2, 0, 0};
         for (int i = 0; i < 7; ++i) {
-            int x = 460 + (i % 4) * 48;
-            int y = i < 4 ? 114 : 136;
-            HWND box = add_check(hwnd, day_names[i], x, y, 46, true, 0,
+            int x = 270 + day_column[i] * 110;
+            int y = 162 + day_row[i] * 20;
+            HWND box = add_check(hwnd, day_names[i], x, y, 100, true, 0,
                                  kSchDayBase + i, font);
             state->day_checks[static_cast<size_t>(i)] = reg(0, box);
             (void)bag_daily(box);
         }
-        state->startup = reg(0, add_check(
-            hwnd, L"Start this queue when MyDM starts", 204, 182, 340, false,
-            0, kSchStartup, font));
-        state->sync = reg(0, add_check(
-            hwnd, L"Periodic synchronization (keep completed files)", 204, 212,
-            248, false, 0, kSchSync, font));
-        (void)label_page(0, L"Recheck every (seconds):", 454, 214, 126);
-        auto spin = [&](int page, int x, int y, int width, int id, int low, int high) {
-            HWND arrows = nullptr;
-            HWND edit = add_spin(hwnd, "", x, y, width, 24, id, font, low, high, &arrows);
-            reg(page, arrows);
-            return reg(page, edit);
-        };
-        state->sync_interval = spin(0, 582, 210, 80, kSchSyncInterval, 60, 604800);
-        reg(0, add_control(
-            L"STATIC",
-            L"Scheduled starts use local time. A stop time pauses the queue "
-            L"without deleting partial files.",
-            SS_LEFT, 204, 242, 350, 40,
-            hwnd, kSchHint, font));
-        // -- Files page (1).
-        (void)label_page(1, L"Files at once", 204, 68, 70);
-        state->limit_edit = spin(1, 274, 64, 44, kSchLimit, 1, 16);
-        (void)label_page(1, L"(simultaneous downloads)", 324, 68, 144);
-        (void)label_page(1, L"Retries:", 474, 68, 46);
-        state->retries_edit = spin(1, 520, 64, 44, kSchRetries, 0, 20);
+        // Periodic synchronization: only the recheck interval is editable.
+        (void)bag_sync(label_page(0, L"Recheck every (seconds):", 204, 162, 140));
+        (void)bag_sync(spin(0, 350, 158, 90, kSchSyncInterval, 60, 604800,
+                            &state->sync_controls));
+        reg(0, add_control(L"STATIC", L"", SS_ETCHEDHORZ, 204, 206, 472, 2,
+                           hwnd, 0, font));
+        // Stop: time only, shared by once/daily. In once mode it applies to
+        // the start date's day (same-day stop).
+        state->stop_enabled = reg(0, add_check(hwnd, L"Stop download at",
+                                               204, 214, 110, false, 0,
+                                               kSchStopEnabled, font));
+        state->stop_at = spin(0, 318, 212, 76, kSchOnceStopTime, 0,
+                              23 * 60 + 59, &state->stop_controls,
+                              &state->once_controls);
+        state->stop_time_edit = spin(0, 318, 212, 76, kSchDailyStopTime, 0,
+                                     23 * 60 + 59, &state->stop_controls,
+                                     &state->daily_controls);
+        // Retries moved here from the Files tab.
+        (void)label_page(0,
+                         L"Number of retries for each file if downloading failed :",
+                         204, 240, 380);
+        state->retries_edit = spin(0, 590, 238, 60, kSchRetries, 0, 20);
+        reg(0, add_control(L"STATIC", L"", SS_ETCHEDHORZ, 204, 268, 472, 2,
+                           hwnd, 0, font));
+        // Completion actions, restacked per scheduler 1.png: each option is
+        // its own row, with the path/browse and power/combo sharing a row.
+        state->open_file_check = reg(0, add_check(hwnd,
+            L"Open the following file when done:", 204, 276, 220, false, 0,
+            kSchOpenFileCheck, font));
+        state->open_file_edit = reg(0, add_edit(hwnd, "", 0, 424, 274, 156, 22,
+                                               kSchOpenFileEdit, font));
+        state->open_file_browse = reg(0, add_control(L"BUTTON", L"...",
+            WS_TABSTOP, 584, 274, 42, 22, hwnd, kSchOpenFileBrowse, font));
+        state->exit_check = reg(0, add_check(hwnd, L"Exit MyDM when done",
+            204, 302, 200, false, 0, kSchExitCheck, font));
+        state->power_check = reg(0, add_check(hwnd,
+            L"Turn off computer when done", 204, 326, 180, false, 0,
+            kSchPowerCheck, font));
+        state->power_combo = reg(0, add_control(L"COMBOBOX", L"",
+            WS_TABSTOP | CBS_DROPDOWNLIST | WS_VSCROLL, 390, 324, 120, 120,
+            hwnd, kSchPowerCombo, font));
+        if (state->power_combo) {
+            struct { const wchar_t* text;
+                     completion_actions::PowerAction action; } items[] = {
+                {L"Shut down", completion_actions::PowerAction::shutdown},
+                {L"Sleep", completion_actions::PowerAction::sleep},
+                {L"Hibernate", completion_actions::PowerAction::hibernate}};
+            for (const auto& item : items) {
+                std::wstring label = item.text;
+                if ((item.action == completion_actions::PowerAction::sleep &&
+                     !state->input.sleep_available) ||
+                    (item.action ==
+                         completion_actions::PowerAction::hibernate &&
+                     !state->input.hibernate_available))
+                    label += L" (not available)";
+                int index = int(SendMessageW(state->power_combo, CB_ADDSTRING,
+                    0, reinterpret_cast<LPARAM>(label.c_str())));
+                SendMessageW(state->power_combo, CB_SETITEMDATA, index,
+                             static_cast<LPARAM>(item.action));
+            }
+            SendMessageW(state->power_combo, CB_SETCURSEL, 0, 0);
+        }
+        state->force_check = reg(0, add_check(hwnd,
+            L"Force processes to terminate", 224, 350, 240, false, 0,
+            kSchForceCheck, font));
+        // -- Files page (1): "Download [n] files at the same time" + list.
+        (void)label_page(1, L"Download", 204, 64, 60);
+        state->limit_edit = spin(1, 268, 60, 60, kSchLimit, 1, 16);
+        (void)label_page(1, L"files at the same time", 336, 64, 140);
         state->jobs_list = reg(1, CreateWindowExW(
             WS_EX_CLIENTEDGE, WC_LISTVIEWW, L"",
             WS_CHILD | WS_VISIBLE | WS_TABSTOP | LVS_REPORT | LVS_SHOWSELALWAYS,
-            px_for(hwnd, 204), px_for(hwnd, 94), px_for(hwnd, 462),
-            px_for(hwnd, 218), hwnd, menu_id(kSchJobs),
+            px_for(hwnd, 204), px_for(hwnd, 92), px_for(hwnd, 462),
+            px_for(hwnd, 244), hwnd, menu_id(kSchJobs),
             GetModuleHandleW(nullptr), nullptr));
         if (state->jobs_list) {
             SendMessageW(state->jobs_list, WM_SETFONT,
                          reinterpret_cast<WPARAM>(font), TRUE);
             ListView_SetExtendedListViewStyle(state->jobs_list,
                 LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER);
-            add_list_column(state->jobs_list, 0, L"#", 40);
-            add_list_column(state->jobs_list, 1, L"File", 248);
-            add_list_column(state->jobs_list, 2, L"Status", 82);
-            add_list_column(state->jobs_list, 3, L"Size", 70);
+            add_list_column(state->jobs_list, 0, L"File Name", 250);
+            add_list_column(state->jobs_list, 1, L"Size", 70);
+            add_list_column(state->jobs_list, 2, L"Status", 70);
+            add_list_column(state->jobs_list, 3, L"Time left", 72);
         }
-        HWND up_button = reg(1, add_control(L"BUTTON", L"\u2191", WS_TABSTOP, 204,
-                                            318, 34, 24, hwnd, kSchUp, font));
-        HWND down_button = reg(1, add_control(L"BUTTON", L"\u2193", WS_TABSTOP, 242,
-                                              318, 34, 24, hwnd, kSchDown, font));
-        HWND remove_button = reg(1, add_control(L"BUTTON", L"\u2715", WS_TABSTOP,
-                                                280, 318, 34, 24, hwnd,
-                                                kSchRemoveJob, font));
+        // Screenshot order: down-arrow, up-arrow, remove (red X). The ids
+        // keep their semantics: kSchDown moves down, kSchUp moves up.
+        HWND down_button = reg(1, add_control(L"BUTTON", L"\u2193", WS_TABSTOP,
+                                             204, 342, 36, 30, hwnd, kSchDown,
+                                             font));
+        HWND up_button = reg(1, add_control(L"BUTTON", L"\u2191", WS_TABSTOP,
+                                           246, 342, 36, 30, hwnd, kSchUp,
+                                           font));
+        HWND remove_button = reg(1, add_control(L"BUTTON", L"\u2715",
+            WS_TABSTOP, 288, 342, 36, 30, hwnd, kSchRemoveJob, font));
         state->job_tooltip = scheduler_create_tooltip(hwnd);
         if (state->job_tooltip) {
             scheduler_add_tooltip(state->job_tooltip, hwnd, up_button, L"Move up");
@@ -2972,14 +3179,22 @@ inline LRESULT CALLBACK scheduler_proc(HWND hwnd, UINT msg, WPARAM wparam,
             scheduler_add_tooltip(state->job_tooltip, hwnd, remove_button,
                                   L"Remove from queue");
         }
-        // Bottom status + Apply/Close.
-        state->status_line = add_control(L"STATIC", L"", SS_LEFT, 8, 352,
-                                          502, 26, hwnd, kSchStatus, font);
+        // Bottom bar: Start now/Stop on the left, status text, then
+        // Help/Apply/Close on the right (queue run state lives in the caption).
+        state->status_line = add_control(L"STATIC", L"", SS_LEFT, 170, 400,
+                                          250, 18, hwnd, kSchStatus, font);
+        state->btn_start = add_control(L"BUTTON", L"Start now", WS_TABSTOP,
+                                       8, 394, 90, 26, hwnd, kSchStartNow,
+                                       font);
+        state->btn_stop = add_control(L"BUTTON", L"Stop", WS_TABSTOP, 102, 394,
+                                      70, 26, hwnd, kSchStopBtn, font);
+        add_control(L"BUTTON", L"Help", WS_TABSTOP, 430, 394, 70, 26, hwnd,
+                    kSchHelp, font);
         state->apply_button = add_control(L"BUTTON", L"Apply",
-            WS_TABSTOP | BS_DEFPUSHBUTTON, 516, 354, 76, 24, hwnd, kSchSave,
+            WS_TABSTOP | BS_DEFPUSHBUTTON, 506, 394, 76, 26, hwnd, kSchSave,
             font);
         if (state->apply_button) EnableWindow(state->apply_button, FALSE);
-        add_control(L"BUTTON", L"Close", WS_TABSTOP, 600, 354, 76, 24, hwnd,
+        add_control(L"BUTTON", L"Close", WS_TABSTOP, 588, 394, 80, 26, hwnd,
                     kSchCancel, font);
         size_t selected = 0;
         for (size_t i = 0; i < state->working.size(); ++i)
@@ -3070,16 +3285,16 @@ inline LRESULT CALLBACK scheduler_proc(HWND hwnd, UINT msg, WPARAM wparam,
                    candidate == kSchSyncInterval || candidate == kSchTime ||
                    candidate == kSchDailyStopTime ||
                    candidate == kSchOnceTime || candidate == kSchOnceStopTime ||
-                   candidate == kSchStartYear || candidate == kSchStartMonth ||
-                   candidate == kSchStartDay || candidate == kSchStopYear ||
-                   candidate == kSchStopMonth || candidate == kSchStopDay ||
+                   candidate == kSchStartDate ||
                    candidate == kSchStartAt || candidate == kSchStopAt ||
-                   candidate == kSchStopTime;
+                   candidate == kSchStopTime || candidate == kSchOpenFileEdit;
         };
         auto is_check_id = [](int candidate) {
             return candidate == kSchEnabled || candidate == kSchOnce ||
                    candidate == kSchDaily || candidate == kSchStopEnabled ||
                    candidate == kSchStartup || candidate == kSchSync ||
+                   candidate == kSchOpenFileCheck || candidate == kSchExitCheck ||
+                   candidate == kSchPowerCheck || candidate == kSchForceCheck ||
                    (candidate >= kSchDayBase && candidate < kSchDayBase + 7);
         };
         if (code == EN_CHANGE && is_edit_id(id)) {
@@ -3100,8 +3315,30 @@ inline LRESULT CALLBACK scheduler_proc(HWND hwnd, UINT msg, WPARAM wparam,
                         edit_wide(daily ? state->stop_at : state->stop_time_edit).c_str());
                 }
             }
-            if (id == kSchOnce || id == kSchDaily || id == kSchStopEnabled)
+            if (id == kSchOnce || id == kSchDaily || id == kSchSync ||
+                id == kSchStopEnabled)
                 scheduler_sync_mode(state);
+            if (id == kSchPowerCheck) scheduler_sync_completion_controls(state);
+            return 0;
+        }
+        if (id == kSchOpenFileBrowse) {
+            wchar_t file[MAX_PATH]{};
+            std::wstring current = edit_wide(state->open_file_edit);
+            if (!current.empty())
+                wcsncpy(file, current.c_str(), MAX_PATH - 1);
+            OPENFILENAMEW chooser{};
+            chooser.lStructSize = sizeof(chooser);
+            chooser.hwndOwner = hwnd;
+            chooser.lpstrFile = file;
+            chooser.nMaxFile = MAX_PATH;
+            chooser.lpstrTitle = L"Open the following file when done";
+            chooser.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST;
+            if (GetOpenFileNameW(&chooser))
+                SetWindowTextW(state->open_file_edit, file);
+            return 0;
+        }
+        if (id == kSchHelp) {
+            if (state->input.show_help) state->input.show_help();
             return 0;
         }
         if (id == kSchStartNow) {
@@ -3148,6 +3385,10 @@ inline LRESULT CALLBACK scheduler_proc(HWND hwnd, UINT msg, WPARAM wparam,
     }
     if (msg == WM_DESTROY) {
         KillTimer(hwnd, kSchRefreshTimer);
+        if (state->tree_images) {
+            ImageList_Destroy(state->tree_images);
+            state->tree_images = nullptr;
+        }
         scheduler_end_drag(hwnd, state);
         PostQuitMessage(0);
         return 0;

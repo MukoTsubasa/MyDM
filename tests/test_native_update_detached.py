@@ -277,8 +277,8 @@ class NativeUpdateDetachedTests(unittest.TestCase):
                          "popup.html", "popup.js")]
             members += [f"{folder}/icons/icon{size}.png" for size in (16, 32, 48, 128)]
         members += [f"extension/{name}" for name in
-                    ("bulk.css", "bulk.html", "bulk.js", "hls-hook.js",
-                     "request-watcher.js")]
+                    ("bulk.css", "bulk.html", "bulk.js", "classify.js",
+                     "hls-hook.js", "request-watcher.js")]
         buf = io.BytesIO()
         with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
             for name in members:

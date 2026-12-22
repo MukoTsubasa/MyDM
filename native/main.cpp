@@ -34,6 +34,7 @@
 #include <utility>
 #include <vector>
 #include "json.h"
+#include "completion_actions.h"
 #include "update_handoff.h"
 #include "install_identity.h"
 #include "capture_parity.h"
@@ -334,7 +335,16 @@ struct Row {
     long long queue_position = -1;  // -1 = NULL/unassigned in SQL
     bool resume_override = false;
     bool legacy = false;
+    // "Options on completion" per-job overrides (native_jobs columns).
+    int completion_show_dialog = -1;  // -1 = inherit the global setting
+    bool completion_exit_app = false;
+    std::wstring completion_power;   // "", "shutdown", "sleep", "hibernate"
+    bool completion_force = false;
+    std::wstring completion_open_file;
 };
+
+// Deferred "Options on completion" action (WM_TIMER id; 1 is the refresh tick).
+constexpr UINT_PTR kCompletionActionTimer = 2;
 
 struct Segment {
     int index = 0;
@@ -464,6 +474,43 @@ public:
                                        -1, &check, nullptr) != SQLITE_OK)
                 sql.sqlite3_exec(db,
                     "ALTER TABLE native_jobs ADD COLUMN speed_limit REAL NOT NULL DEFAULT 0",
+                    nullptr, nullptr, nullptr);
+            if (check) sql.sqlite3_finalize(check);
+            // "Options on completion" overrides: -1 inherits the global
+            // completion-popup setting; the rest default to "no action".
+            check = nullptr;
+            if (sql.sqlite3_prepare_v2(db, "SELECT complete_show_dialog FROM native_jobs LIMIT 0",
+                                       -1, &check, nullptr) != SQLITE_OK)
+                sql.sqlite3_exec(db,
+                    "ALTER TABLE native_jobs ADD COLUMN complete_show_dialog INTEGER NOT NULL DEFAULT -1",
+                    nullptr, nullptr, nullptr);
+            if (check) sql.sqlite3_finalize(check);
+            check = nullptr;
+            if (sql.sqlite3_prepare_v2(db, "SELECT complete_exit_app FROM native_jobs LIMIT 0",
+                                       -1, &check, nullptr) != SQLITE_OK)
+                sql.sqlite3_exec(db,
+                    "ALTER TABLE native_jobs ADD COLUMN complete_exit_app INTEGER NOT NULL DEFAULT 0",
+                    nullptr, nullptr, nullptr);
+            if (check) sql.sqlite3_finalize(check);
+            check = nullptr;
+            if (sql.sqlite3_prepare_v2(db, "SELECT complete_power FROM native_jobs LIMIT 0",
+                                       -1, &check, nullptr) != SQLITE_OK)
+                sql.sqlite3_exec(db,
+                    "ALTER TABLE native_jobs ADD COLUMN complete_power TEXT NOT NULL DEFAULT ''",
+                    nullptr, nullptr, nullptr);
+            if (check) sql.sqlite3_finalize(check);
+            check = nullptr;
+            if (sql.sqlite3_prepare_v2(db, "SELECT complete_force FROM native_jobs LIMIT 0",
+                                       -1, &check, nullptr) != SQLITE_OK)
+                sql.sqlite3_exec(db,
+                    "ALTER TABLE native_jobs ADD COLUMN complete_force INTEGER NOT NULL DEFAULT 0",
+                    nullptr, nullptr, nullptr);
+            if (check) sql.sqlite3_finalize(check);
+            check = nullptr;
+            if (sql.sqlite3_prepare_v2(db, "SELECT complete_open_file FROM native_jobs LIMIT 0",
+                                       -1, &check, nullptr) != SQLITE_OK)
+                sql.sqlite3_exec(db,
+                    "ALTER TABLE native_jobs ADD COLUMN complete_open_file TEXT NOT NULL DEFAULT ''",
                     nullptr, nullptr, nullptr);
             if (check) sql.sqlite3_finalize(check);
             check = nullptr;
@@ -763,6 +810,22 @@ public:
         sql.sqlite3_finalize(st);
         return ok;
     }
+    // Compare-and-delete a settings value: consumers of the single-slot
+    // queue-drain marker only take it when it is still the value they read,
+    // so a concurrent completion's newer marker is never lost.
+    bool take_setting(const char* key, const std::wstring& expected) {
+        if (!db) return false;
+        sqlite3_stmt* st = nullptr;
+        if (sql.sqlite3_prepare_v2(db,
+                "DELETE FROM native_settings WHERE key=? AND value=?",
+                -1, &st, nullptr) != SQLITE_OK) return false;
+        bind_text_value(st, 1, key);
+        bind_text_value(st, 2, utf8(expected));
+        bool ok = sql.sqlite3_step(st) == SQLITE_DONE &&
+                  sql.sqlite3_changes(db) == 1;
+        sql.sqlite3_finalize(st);
+        return ok;
+    }
     // Learned host facts: hostnames and small counters only, never URLs.
     host_profile::Facts host_profile_for(const std::wstring& host) {
         host_profile::Facts facts;
@@ -822,6 +885,78 @@ public:
         bool ok = sql.sqlite3_step(st) == SQLITE_DONE;
         sql.sqlite3_finalize(st);
         return ok;
+    }
+    bool set_completion_options(
+            long long id,
+            const completion_actions::CompletionOptions& options) {
+        if (!db) return false;
+        sqlite3_stmt* st = nullptr;
+        if (sql.sqlite3_prepare_v2(db,
+                "UPDATE native_jobs SET complete_show_dialog=?,"
+                "complete_exit_app=?,complete_power=?,complete_force=?,"
+                "complete_open_file=? WHERE id=?", -1, &st, nullptr) !=
+            SQLITE_OK) return false;
+        sql.sqlite3_bind_int64(st, 1, options.show_dialog ? 1 : 0);
+        sql.sqlite3_bind_int64(st, 2, options.exit_app ? 1 : 0);
+        bind_text_value(st, 3, utf8(power_action_name(options.power)));
+        sql.sqlite3_bind_int64(st, 4, options.force ? 1 : 0);
+        bind_text_value(st, 5, utf8(options.open_file));
+        sql.sqlite3_bind_int64(st, 6, id);
+        bool ok = sql.sqlite3_step(st) == SQLITE_DONE;
+        sql.sqlite3_finalize(st);
+        return ok;
+    }
+    // Downloads that still have work: a deferred completion action is
+    // cancelled while any of these exist (state may change during the delay).
+    long long active_download_count() {
+        if (!db) return 0;
+        sqlite3_stmt* st = nullptr;
+        if (sql.sqlite3_prepare_v2(db,
+                "SELECT COUNT(*) FROM native_jobs "
+                "WHERE status IN ('downloading','queued')",
+                -1, &st, nullptr) != SQLITE_OK) return 0;
+        long long count = 0;
+        if (sql.sqlite3_step(st) == SQLITE_ROW)
+            count = sql.sqlite3_column_int64(st, 0);
+        sql.sqlite3_finalize(st);
+        return count;
+    }
+    // Per-queue variant for queue-level completion actions.
+    long long queue_active_count(const std::wstring& name) {
+        if (!db) return 0;
+        sqlite3_stmt* st = nullptr;
+        if (sql.sqlite3_prepare_v2(db,
+                "SELECT COUNT(*) FROM native_jobs WHERE queue=? "
+                "AND status IN ('downloading','queued')",
+                -1, &st, nullptr) != SQLITE_OK) return 0;
+        bind_text_value(st, 1, utf8(name));
+        long long count = 0;
+        if (sql.sqlite3_step(st) == SQLITE_ROW)
+            count = sql.sqlite3_column_int64(st, 0);
+        sql.sqlite3_finalize(st);
+        return count;
+    }
+    // True when a queue's schedule_json carries at least one action that
+    // the completion engine would fire (exit / power / open file).
+    bool queue_has_completion_action(const std::wstring& name) {
+        if (!db || name.empty()) return false;
+        sqlite3_stmt* st = nullptr;
+        if (sql.sqlite3_prepare_v2(db,
+                "SELECT schedule_json FROM native_queues WHERE name=?",
+                -1, &st, nullptr) != SQLITE_OK) return false;
+        bind_text_value(st, 1, utf8(name));
+        bool found = false;
+        if (sql.sqlite3_step(st) == SQLITE_ROW) {
+            Json root;
+            queue_persistence::CompletionExtras extras;
+            if (JsonParser(text(st, 0)).parse(root) &&
+                queue_persistence::parse_completion_extras(root, extras))
+                found = extras.exit_when_done || extras.force_terminate ||
+                        !extras.power_when_done.empty() ||
+                        !extras.open_file_when_done.empty();
+        }
+        sql.sqlite3_finalize(st);
+        return found;
     }
     enum class UrlSource { local_edit, browser };
     bool update_url(long long id, const std::wstring& url,
@@ -2255,6 +2390,14 @@ public:
         // periodic rechecks (Python finish_synced_job); every ordinary
         // completed row still detaches exactly as before.
         if (ok && target == "completed") {
+            // The row is about to be detached from its queue, so remember a
+            // draining queue that has completion actions in a single settings
+            // slot. Writing it inside this transaction is race-free (SQLite
+            // serializes writers, even across worker-thread connections) and
+            // restart-safe; check_completions consumes it once on the UI
+            // thread. Last completing row of the queue wins.
+            if (!prior_queue.empty() && queue_has_completion_action(prior_queue))
+                set_setting("queue_drain_candidate", prior_queue);
             if (queue_is_sync(prior_queue)) ok = finish_synced_job(id, prior_queue);
             else ok = detach_completed_job(id);
         }
@@ -2657,7 +2800,9 @@ public:
             "queue_position,resume_override,"
             "description,source_url,category,created_at,prompt_kind,"
              "started_at,last_attempt_at,origin,python_source_id,"
-             "error_message,error_code,partial_path,last_modified "
+             "error_message,error_code,partial_path,last_modified,"
+             "complete_show_dialog,complete_exit_app,complete_power,"
+             "complete_force,complete_open_file "
             "FROM native_jobs ORDER BY id DESC LIMIT 2000";
         sqlite3_stmt* st = nullptr;
         std::string history;
@@ -2741,6 +2886,11 @@ public:
                 r.error_code = wide(text(st, 26));
                 r.partial_path = wide(text(st, 27));
                 r.last_modified = wide(text(st, 28));
+                r.completion_show_dialog = int(sql.sqlite3_column_int64(st, 29));
+                r.completion_exit_app = sql.sqlite3_column_int64(st, 30) != 0;
+                r.completion_power = wide(text(st, 31));
+                r.completion_force = sql.sqlite3_column_int64(st, 32) != 0;
+                r.completion_open_file = wide(text(st, 33));
             }
             result.push_back(std::move(r));
         }
@@ -2757,7 +2907,9 @@ public:
                  "queue_position,resume_override,"
                  "description,source_url,category,created_at,prompt_kind,"
                    "started_at,last_attempt_at,python_source_id,origin,"
-                   "error_message,error_code,partial_path,last_modified "
+                   "error_message,error_code,partial_path,last_modified,"
+                   "complete_show_dialog,complete_exit_app,complete_power,"
+                   "complete_force,complete_open_file "
                  "FROM native_jobs WHERE id=?", -1, &st, nullptr) != SQLITE_OK)
             return row;
         sql.sqlite3_bind_int64(st, 1, id);
@@ -2794,6 +2946,12 @@ public:
             row.error_code = wide(text(st, 26));
             row.partial_path = wide(text(st, 27));
             row.last_modified = wide(text(st, 28));
+            row.completion_show_dialog =
+                int(sql.sqlite3_column_int64(st, 29));
+            row.completion_exit_app = sql.sqlite3_column_int64(st, 30) != 0;
+            row.completion_power = wide(text(st, 31));
+            row.completion_force = sql.sqlite3_column_int64(st, 32) != 0;
+            row.completion_open_file = wide(text(st, 33));
         }
         sql.sqlite3_finalize(st);
         return row;
@@ -4097,6 +4255,18 @@ struct App {
     // Stage-L: per-task progress windows, drop target, site logins (DPAPI),
     // toolbar customization and update-check state.
     std::map<long long, ui_dialogs2::ProgressWindow> progress_windows;
+    // "Options on completion": power capabilities are probed once at
+    // startup; at most one deferred action is kept (the first completion
+    // that sees an idle queue schedules it, later ones do not stack).
+    bool suspend_allowed = false, hibernate_allowed = false;
+    struct PendingCompletionAction {
+        completion_actions::CompletionOptions options;
+        // Empty = global (per-job) action; otherwise the queue whose drain
+        // the timer must re-check. Single slot: first pending action wins and
+        // per-job/queue actions never stack.
+        std::wstring scope_queue;
+        bool pending = false;
+    } pending_completion;
     // Jobs whose progress window auto-open is held back until the user
     // dismisses the "New link received" receipt.
     std::unordered_set<long long> deferred_progress;
@@ -4912,6 +5082,18 @@ struct App {
                 long long rate = samples.count(row.id)
                     ? samples[row.id].rate : 0;
                 snap.speed = double(rate);
+                snap.speed_limit_bytes = double(row.speed_limit);
+                snap.save_path = utf8(row.path);
+                snap.show_dialog = row.completion_show_dialog == -1
+                    ? completion_notifications
+                    : row.completion_show_dialog != 0;
+                snap.exit_app = row.completion_exit_app;
+                snap.power = completion_actions::power_action_from_name(
+                    row.completion_power);
+                snap.force = row.completion_force;
+                snap.open_file = utf8(row.completion_open_file);
+                snap.sleep_available = suspend_allowed;
+                snap.hibernate_available = hibernate_allowed;
                 snap.eta = rate > 0 && row.size > row.done
                     ? double(row.size - row.done) / double(rate) : 0.0;
                 snap.threads = row.threads > 0 ? row.threads : 1;
@@ -4942,6 +5124,9 @@ struct App {
     }
     bool start(long long id);
     void check_completions(const std::vector<Row>& rows);
+    void schedule_completion_action(
+        const completion_actions::CompletionOptions& options,
+        const std::wstring& scope_queue = L"");
 };
 
 struct Palette {
@@ -5620,27 +5805,27 @@ LRESULT CALLBACK done_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
             bold);
         add(L"STATIC", state->downloaded_line.c_str(), SS_LEFT, 64, 38, 380,
             18, 0, font);
-        add(L"STATIC", L"Address:", SS_LEFT, 14, 74, 56, 18, 0, font);
+        add(L"STATIC", L"Address", SS_LEFT, 14, 72, 452, 18, 0, font);
         add(L"EDIT", state->url.c_str(),
-            WS_TABSTOP | ES_READONLY | ES_AUTOHSCROLL, 74, 72, 392, 22, 0,
+            WS_TABSTOP | ES_READONLY | ES_AUTOHSCROLL, 14, 92, 452, 22, 0,
             font, WS_EX_CLIENTEDGE);
-        add(L"STATIC", L"Saved as:", SS_LEFT, 14, 104, 56, 18, 0, font);
+        add(L"STATIC", L"The file saved as", SS_LEFT, 14, 122, 452, 18, 0, font);
         add(L"EDIT", state->path.c_str(),
-            WS_TABSTOP | ES_READONLY | ES_AUTOHSCROLL, 74, 102, 392, 22, 0,
+            WS_TABSTOP | ES_READONLY | ES_AUTOHSCROLL, 14, 142, 452, 22, 0,
             font, WS_EX_CLIENTEDGE);
         const struct { const wchar_t* label; int id; } actions[] = {
             {L"Open", ID_DONE_OPEN}, {L"Open with...", ID_OPEN_WITH},
             {L"Open folder", ID_DONE_FOLDER}, {L"Close", ID_DONE_CLOSE}};
         for (int i = 0; i < 4; ++i)
-            add(L"BUTTON", actions[i].label, WS_TABSTOP, 14 + i * 116, 150,
+            add(L"BUTTON", actions[i].label, WS_TABSTOP, 14 + i * 116, 170,
                 104, 28, actions[i].id, font);
         add(L"BUTTON", L"Don't show this dialog again",
-            WS_TABSTOP | BS_AUTOCHECKBOX, 14, 194, 240, 22,
+            WS_TABSTOP | BS_AUTOCHECKBOX, 14, 214, 240, 22,
             ID_DONE_DONTSHOW, font);
         // Python shows "Verify checksum" only when a stored result exists
         // (app/main.py:716-718); the handler is display-only (759-762).
         if (!state->checksum_result.empty())
-            add(L"BUTTON", L"Verify checksum", WS_TABSTOP, 270, 192, 120, 24,
+            add(L"BUTTON", L"Verify checksum", WS_TABSTOP, 270, 212, 120, 24,
                 ID_DONE_VERIFY, font);
         // No auto-close timer: the completion popup stays until the user acts
         // (open, don't-show-again, verify, or close), so a finished download is
@@ -5764,7 +5949,7 @@ bool show_completion_window(App* app, const Row& row) {
         return false;
     }
     app->done_windows.push_back(popup);
-    dialog_layout::fit(popup, nullptr, 480, 265, dpi);
+    dialog_layout::fit(popup, nullptr, 480, 285, dpi);
     theme_popup(popup, app->dark_theme);
     ShowWindow(popup, SW_SHOWNOACTIVATE);
     return true;
@@ -5867,6 +6052,16 @@ void App::check_completions(const std::vector<Row>& rows) {
     Store sounds_db(native_path);
     sounds_checksum::SoundSettings sounds = resolve_sound_settings(sounds_db);
     auto hooks = sounds_checksum::make_default_hooks();
+    // Single-slot queue-drain marker written by Store::update inside the
+    // completion transaction. Compare-and-delete keeps a newer marker intact.
+    std::wstring drain_queue;
+    {
+        Store native(native_path);
+        std::wstring marker = native.setting("queue_drain_candidate");
+        if (!marker.empty() &&
+            native.take_setting("queue_drain_candidate", marker))
+            drain_queue = marker;
+    }
     for (const Row& row : rows) {
         if (row.legacy || !row.id) continue;
         auto previous = last_statuses.find(row.id);
@@ -5880,8 +6075,58 @@ void App::check_completions(const std::vector<Row>& rows) {
         if (row.status != L"completed" || notified.count(row.id))
             continue;
         notified.insert(row.id);
-        if (completion_notifications) show_completion(this, row);
+        // -1 inherits the global completion-popup setting.
+        const bool show = row.completion_show_dialog == -1
+            ? completion_notifications
+            : row.completion_show_dialog != 0;
+        if (show) show_completion(this, row);
+        completion_actions::CompletionOptions options;
+        options.show_dialog = show;
+        options.exit_app = row.completion_exit_app;
+        options.power =
+            completion_actions::power_action_from_name(row.completion_power);
+        options.force = row.completion_force;
+        options.open_file = row.completion_open_file;
+        if (completion_actions::any_action(options))
+            schedule_completion_action(options);
     }
+    if (!drain_queue.empty()) {
+        Store native(native_path);
+        // Only fire when this queue has drained; another queue may still run.
+        if (native.queue_active_count(drain_queue) == 0) {
+            std::wstring schedule;
+            for (const auto& info : native.queues())
+                if (info.name == drain_queue) schedule = info.schedule;
+            Json root;
+            queue_persistence::CompletionExtras extras;
+            if (!schedule.empty() &&
+                JsonParser(utf8(schedule)).parse(root) &&
+                queue_persistence::parse_completion_extras(root, extras)) {
+                completion_actions::CompletionOptions options;
+                options.exit_app = extras.exit_when_done;
+                options.power = completion_actions::power_action_from_name(
+                    wide(extras.power_when_done));
+                options.force = extras.force_terminate;
+                options.open_file = wide(extras.open_file_when_done);
+                if (completion_actions::any_action(options))
+                    schedule_completion_action(options, drain_queue);
+            }
+        }
+    }
+}
+
+// First completion that sees the pending flag clear schedules the action;
+// later rows in the same batch keep it. The timer re-checks the active count
+// before doing anything.
+void App::schedule_completion_action(
+        const completion_actions::CompletionOptions& options,
+        const std::wstring& scope_queue) {
+    if (!window || shutdown) return;
+    if (pending_completion.pending) return;
+    pending_completion.options = options;
+    pending_completion.scope_queue = scope_queue;
+    pending_completion.pending = true;
+    SetTimer(window, kCompletionActionTimer, 1500, nullptr);
 }
 
 std::wstring response_validator(HINTERNET request) {
@@ -10174,11 +10419,51 @@ void progress_info_box(void* ctx, const std::string& title,
     MessageBoxW(app->window, wide(body).c_str(), wide(title).c_str(),
                 MB_ICONINFORMATION);
 }
+// "Remember Speed Limiter settings for this file" unchecked: stopping the
+// job forgets the stored limit (and clears the session bucket), so a resume
+// starts unlimited again. Mirrors ID_JOB_SPEED's 0 KB/s calls.
+void progress_clear_speed_limit(App* app, long long id) {
+    Store native(app->native_path);
+    native.set_speed_limit(id, 0);
+    app->limiter.set_job(id, 0);
+    app->limiter.wake(id);
+}
+void progress_set_completion(void* ctx, const std::string& task_id,
+                             const completion_actions::CompletionOptions& options) {
+    auto* app = static_cast<App*>(ctx);
+    if (!app || !app->window) return;
+    long long id = std::stoll(task_id);
+    Store native(app->native_path);
+    native.set_completion_options(id, options);
+    app->refresh();
+}
+void progress_forget_limit_if_requested(App* app, long long id) {
+    auto found = app->progress_windows.find(id);
+    if (found == app->progress_windows.end() ||
+        ui_dialogs2::progress_remember_limit(&found->second)) return;
+    progress_clear_speed_limit(app, id);
+}
+// Speed Limiter tab seam: the header applies whatever the user confirmed.
+// remember is carried for the stop-time policy above; while the job runs the
+// limit is persisted exactly like ID_JOB_SPEED does.
+void progress_set_speed_limit(void* ctx, const std::string& task_id,
+                              double bytes_per_second, bool remember) {
+    auto* app = static_cast<App*>(ctx);
+    if (!app || !app->window) return;
+    long long id = std::stoll(task_id);
+    (void)remember;
+    Store native(app->native_path);
+    native.set_speed_limit(id, bytes_per_second);
+    app->limiter.set_job(id, bytes_per_second);
+    app->limiter.wake(id);
+    app->refresh();
+}
 void progress_toggle_pause(void* ctx, const std::string& task_id) {
     auto* app = static_cast<App*>(ctx);
     if (!app || !app->window) return;
     long long id = std::stoll(task_id);
     if (app->is_running(id)) {
+        progress_forget_limit_if_requested(app, id);
         app->pause_job(id);
     } else {
         Store native(app->native_path);
@@ -10207,6 +10492,7 @@ void progress_cancel(void* ctx, const std::string& task_id) {
     auto* app = static_cast<App*>(ctx);
     if (!app || !app->window) return;
     long long id = std::stoll(task_id);
+    progress_forget_limit_if_requested(app, id);
     if (app->is_running(id)) {
         app->pause_job(id);
     } else {
@@ -10233,6 +10519,17 @@ ui_dialogs2::ProgressSnapshot progress_snapshot_for_row(
     long long rate = app && app->samples.count(row.id)
         ? app->samples[row.id].rate : 0;
     snap.speed = double(rate);
+    snap.speed_limit_bytes = double(row.speed_limit);
+    snap.save_path = utf8(row.path);
+    snap.show_dialog = row.completion_show_dialog == -1
+        ? app->completion_notifications : row.completion_show_dialog != 0;
+    snap.exit_app = row.completion_exit_app;
+    snap.power = completion_actions::power_action_from_name(
+        row.completion_power);
+    snap.force = row.completion_force;
+    snap.open_file = utf8(row.completion_open_file);
+    snap.sleep_available = app->suspend_allowed;
+    snap.hibernate_available = app->hibernate_allowed;
     snap.eta = rate > 0 && row.size > row.done
         ? double(row.size - row.done) / double(rate) : 0.0;
     snap.threads = row.threads > 0 ? row.threads : 1;
@@ -10285,6 +10582,10 @@ bool open_progress_window_for_job(App* app, Store& native, const Row& row,
     input.toggle_pause_callback = &progress_toggle_pause;
     input.cancel_callback = &progress_cancel;
     input.info_callback = &progress_info_box;
+    input.set_speed_limit_callback = &progress_set_speed_limit;
+    input.set_completion_callback = &progress_set_completion;
+    input.sleep_available = app->suspend_allowed;
+    input.hibernate_available = app->hibernate_allowed;
     if (!ui_dialogs2::show_progress_dialog(app->window, inserted->second,
                                            input)) {
         app->progress_windows.erase(inserted);
@@ -14049,11 +14350,13 @@ void stop_refresh_wait(App* app, bool report) {
 
 // --- Remove confirmation (Python _confirm_remove, main.py:3090-3127) ---
 struct RemoveConfirmState {
+    Store* store = nullptr;
     int count = 0;
-    bool can_recycle = false;
+    bool can_delete_files = false;
     bool recycle = false;
     bool yes = false;
-    HWND check = nullptr;
+    HWND files_check = nullptr;
+    HWND dont_show_check = nullptr;
 };
 LRESULT CALLBACK remove_confirm_proc(HWND hwnd, UINT msg, WPARAM wparam,
                                      LPARAM lparam) {
@@ -14068,32 +14371,39 @@ LRESULT CALLBACK remove_confirm_proc(HWND hwnd, UINT msg, WPARAM wparam,
     }
     if (msg == WM_CREATE) {
         HFONT font = ui_font();
-        std::wstring text = L"Remove " + std::to_wstring(state->count) +
-                            L" selected download(s) from the list?";
-        HWND label = CreateWindowW(L"STATIC", text.c_str(),
-            WS_CHILD | WS_VISIBLE, 16, 14, 340, 20, hwnd, nullptr, nullptr,
-            nullptr);
+        const int dpi = dpi_for_window(hwnd);
+        auto px = [dpi](int n) { return px_at(n, dpi); };
+        HWND label = CreateWindowW(L"STATIC",
+            L"Are you sure you want to delete selected downloads from MyDM list of downloads?",
+            WS_CHILD | WS_VISIBLE | SS_LEFT, px(16), px(14), px(368), px(30),
+            hwnd, nullptr, nullptr, nullptr);
         SendMessageW(label, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
-        state->check = CreateWindowW(L"BUTTON",
-            L"Also send native download files to the Recycle Bin",
+        state->files_check = CreateWindowW(L"BUTTON",
+            L"Delete completely downloaded files from your hard disk as well. Be careful !",
             WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX,
-            16, 42, 300, 22, hwnd, reinterpret_cast<HMENU>(501), nullptr,
-            nullptr);
-        SendMessageW(state->check, WM_SETFONT,
+            px(16), px(50), px(368), px(22), hwnd,
+            reinterpret_cast<HMENU>(501), nullptr, nullptr);
+        SendMessageW(state->files_check, WM_SETFONT,
                      reinterpret_cast<WPARAM>(font), TRUE);
-        EnableWindow(state->check, state->can_recycle);
-        HWND hint = CreateWindowW(L"STATIC",
-            L"Files from the previous version always stay on disk.",
-            WS_CHILD | WS_VISIBLE, 16, 68, 340, 20, hwnd, nullptr, nullptr,
-            nullptr);
-        SendMessageW(hint, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
+        // Disk deletion only applies to completed native rows; legacy rows
+        // always keep their files on disk.
+        EnableWindow(state->files_check, state->can_delete_files);
+        state->dont_show_check = CreateWindowW(L"BUTTON",
+            L"Don't show this dialog again",
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX,
+            px(16), px(76), px(368), px(22), hwnd,
+            reinterpret_cast<HMENU>(504), nullptr, nullptr);
+        SendMessageW(state->dont_show_check, WM_SETFONT,
+                     reinterpret_cast<WPARAM>(font), TRUE);
+        // IDM keeps "No" as the safe default so Enter never deletes.
         HWND yes = CreateWindowW(L"BUTTON", L"Yes",
-            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON,
-            162, 98, 90, 26, hwnd, reinterpret_cast<HMENU>(502), nullptr,
-            nullptr);
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP,
+            px(104), px(126), px(90), px(26), hwnd,
+            reinterpret_cast<HMENU>(502), nullptr, nullptr);
         SendMessageW(yes, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
         HWND no = CreateWindowW(L"BUTTON", L"No",
-            WS_CHILD | WS_VISIBLE | WS_TABSTOP, 260, 98, 90, 26, hwnd,
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON,
+            px(206), px(126), px(90), px(26), hwnd,
             reinterpret_cast<HMENU>(503), nullptr, nullptr);
         SendMessageW(no, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
         return 0;
@@ -14102,8 +14412,17 @@ LRESULT CALLBACK remove_confirm_proc(HWND hwnd, UINT msg, WPARAM wparam,
     if (msg == WM_COMMAND) {
         if (LOWORD(wparam) == 502) {
             state->yes = true;
-            state->recycle = state->check &&
-                SendMessageW(state->check, BM_GETCHECK, 0, 0) == BST_CHECKED;
+            state->recycle = state->files_check &&
+                IsWindowEnabled(state->files_check) &&
+                SendMessageW(state->files_check, BM_GETCHECK, 0, 0) ==
+                    BST_CHECKED;
+            if (state->store && state->dont_show_check &&
+                SendMessageW(state->dont_show_check, BM_GETCHECK, 0, 0) ==
+                    BST_CHECKED) {
+                state->store->set_setting("remove_confirm_dont_show", L"1");
+                state->store->set_setting("remove_confirm_last_delete_files",
+                    state->recycle ? L"1" : L"0");
+            }
             DestroyWindow(hwnd);
             return 0;
         }
@@ -14118,7 +14437,14 @@ LRESULT CALLBACK remove_confirm_proc(HWND hwnd, UINT msg, WPARAM wparam,
     }
     return DefWindowProcW(hwnd, msg, wparam, lparam);
 }
-bool show_remove_confirm(HWND parent, int count, bool can_recycle, bool& recycle) {
+bool show_remove_confirm(HWND parent, Store& store, int count,
+                         bool can_delete_files, bool& recycle) {
+    recycle = false;
+    // "Don't show this dialog again" replays the remembered disk choice.
+    if (store.setting("remove_confirm_dont_show") == L"1") {
+        recycle = store.setting("remove_confirm_last_delete_files") == L"1";
+        return true;
+    }
     static bool registered = [] {
         WNDCLASSW klass{};
         klass.lpfnWndProc = remove_confirm_proc;
@@ -14128,23 +14454,28 @@ bool show_remove_confirm(HWND parent, int count, bool can_recycle, bool& recycle
         klass.lpszClassName = L"MyDMNativeRemoveConfirm";
         return RegisterClassW(&klass) != 0;
     }();
-    recycle = false;
     if (!registered) return false;
     RemoveConfirmState state;
+    state.store = &store;
     state.count = count;
-    state.can_recycle = can_recycle;
+    state.can_delete_files = can_delete_files;
     RECT area{};
     GetWindowRect(parent, &area);
-    const int width = px_for(parent, 372), height = px_for(parent, 142);
+    const DWORD style = WS_POPUPWINDOW | WS_DLGFRAME | WS_CLIPSIBLINGS |
+                        WS_SYSMENU;
+    RECT frame{};
+    AdjustWindowRectExForDpi(&frame, style, FALSE, WS_EX_DLGMODALFRAME,
+                             dpi_for_window(parent));
+    const int width = px_for(parent, 400) + (frame.right - frame.left);
+    const int height = px_for(parent, 170) + (frame.bottom - frame.top);
     HWND dialog = CreateWindowExW(
         WS_EX_DLGMODALFRAME, L"MyDMNativeRemoveConfirm",
-        L"Remove downloads",
-        WS_POPUPWINDOW | WS_DLGFRAME | WS_CLIPSIBLINGS | WS_SYSMENU,
+        L"Confirm deletion of downloads",
+        style,
         area.left + ((area.right - area.left) - width) / 2,
         area.top + ((area.bottom - area.top) - height) / 3,
         width, height, parent, nullptr, GetModuleHandleW(nullptr), &state);
     if (!dialog) return false;
-    dialog_layout::fit(dialog, parent, 372, 138, 96);
     theme_popup(dialog, native_theme_controls::current_dark(parent));
     EnableWindow(parent, FALSE);
     ShowWindow(dialog, SW_SHOW);
@@ -14222,6 +14553,47 @@ void finish_download_removals(App* app) {
             : L"Could not remove a download entry.",
             L"MyDM", MB_ICONERROR);
     app->finishing_removals = false;
+}
+
+// Real exit path shared by the deferred completion action. WM_CLOSE is left
+// untouched: it may hide to the tray, while an explicit "Exit MyDM when done"
+// must terminate. Mirrors WM_CLOSE's exit branch.
+void exit_application(App* app) {
+    if (!app || !app->window) return;
+    app->shutdown = true;
+    app->stop_all();
+    app->join_all();
+    finish_download_removals(app);
+    DestroyWindow(app->window);
+}
+
+// WM_TIMER handler for kCompletionActionTimer: re-check that nothing is still
+// downloading/queued (state can change during the delay), then fire the
+// remembered action. A busy queue drops the action.
+void run_pending_completion_action(App* app) {
+    if (!app || !app->window) return;
+    KillTimer(app->window, kCompletionActionTimer);
+    if (!app->pending_completion.pending) return;
+    completion_actions::CompletionOptions options =
+        app->pending_completion.options;
+    const std::wstring scope_queue = app->pending_completion.scope_queue;
+    app->pending_completion.pending = false;
+    if (app->shutdown) return;
+    Store native(app->native_path);
+    if (!scope_queue.empty()) {
+        // Queue-scoped action: only that queue must have drained; another
+        // queue may legitimately still be running.
+        if (native.queue_active_count(scope_queue) > 0) return;
+    } else if (native.active_download_count() > 0) {
+        return;
+    }
+    if (!options.open_file.empty())
+        completion_actions::open_file_after_completion(options.open_file);
+    if (options.exit_app) {
+        exit_application(app);
+    } else if (options.power != completion_actions::PowerAction::none) {
+        completion_actions::perform_power_action(options.power, options.force);
+    }
 }
 
 bool prompt_number(HWND parent, const std::wstring& current, std::wstring& result,
@@ -16043,7 +16415,7 @@ ui_windows::SchedulerDialogInput build_scheduler_input(
     sqlite3_stmt* st = nullptr;
     const char* query =
         "SELECT q.name,q.running,q.max_active,q.max_retries,q.schedule_json,"
-        "j.id,j.filename,j.status,j.size FROM native_queues q "
+        "j.id,j.filename,j.status,j.size,j.done FROM native_queues q "
         "LEFT JOIN native_jobs j ON j.queue=q.name AND j.status!='completed' "
         "ORDER BY q.name,CASE WHEN j.status IN ('downloading','probing') THEN 0 "
         "WHEN j.status='error' THEN 2 ELSE 1 END,"
@@ -16069,6 +16441,13 @@ ui_windows::SchedulerDialogInput build_scheduler_input(
                     std::strtod(interval->text.c_str(), nullptr));
                 if (value > 0) data.sync_interval = int(value);
             }
+            queue_persistence::CompletionExtras extras;
+            if (queue_persistence::parse_completion_extras(schedule, extras)) {
+                data.exit_when_done = extras.exit_when_done;
+                data.power_when_done = extras.power_when_done;
+                data.force_terminate = extras.force_terminate;
+                data.open_file_when_done = extras.open_file_when_done;
+            }
         }
         input.queues.push_back(std::move(data));
     };
@@ -16079,9 +16458,20 @@ ui_windows::SchedulerDialogInput build_scheduler_input(
             if (input.queues.empty() || input.queues.back().name != name)
                 read_queue(name);
             if (sql.sqlite3_column_type(st, 5) == 5) continue; // empty queue
-            input.queues.back().jobs.push_back({
-                sql.sqlite3_column_int64(st, 5), text(st, 6), text(st, 7),
-                utf8(format_bytes(sql.sqlite3_column_int64(st, 8)))});
+            const long long job_id = sql.sqlite3_column_int64(st, 5);
+            const std::string status = text(st, 7);
+            const long long size = sql.sqlite3_column_int64(st, 8);
+            const long long done = sql.sqlite3_column_int64(st, 9);
+            std::string time_left;
+            if (status == "downloading" && size > done &&
+                app->samples.count(job_id) &&
+                app->samples.at(job_id).rate > 0) {
+                const double seconds =
+                    double(size - done) / double(app->samples.at(job_id).rate);
+                time_left = ui_dialogs2::format_eta_display(seconds);
+            }
+            input.queues.back().jobs.push_back({job_id, text(st, 6), status,
+                utf8(format_bytes(size)), time_left});
         }
         if (rc != SQLITE_DONE) input.queues.clear(); // never publish a partial order
     }
@@ -16110,6 +16500,14 @@ void open_scheduler_dialog(App* app, const std::wstring& queue_name) {
     ui_windows::SchedulerDialogInput input =
         build_scheduler_input(app, target);
     if (input.queues.empty()) return;
+    // Probe once per dialog open; unavailable choices stay listed with a
+    // suffix and map to none when collected.
+    input.sleep_available = completion_actions::suspend_available();
+    input.hibernate_available = completion_actions::hibernate_available();
+    input.show_help = [app]() {
+        ui_dialogs2::show_help_topic(app->window,
+            ui_dialogs2::HelpTopicId::scheduler_queues);
+    };
     input.refresh_queues = [app]() {
         return build_scheduler_input(app, L"").queues;
     };
@@ -16133,7 +16531,10 @@ void open_scheduler_dialog(App* app, const std::wstring& queue_name) {
     // startup/sync extras injected, then removals and reorder.
     auto apply_one = [&](const std::wstring& name, int limit, int retries,
                          const std::string& schedule_json, bool startup,
-                         bool sync, int interval,
+                         bool sync, int interval, bool exit_when_done,
+                         const std::string& power_when_done,
+                         bool force_terminate,
+                         const std::string& open_file_when_done,
                          const std::vector<long long>& remove_ids,
                          const std::vector<long long>& reorder_ids) {
         Store store(app->native_path);
@@ -16153,6 +16554,18 @@ void open_scheduler_dialog(App* app, const std::wstring& queue_name) {
             if (sync) extra += ",\"sync_enabled\":true";
             if (interval != 3600)
                 extra += ",\"sync_interval\":" + std::to_string(interval);
+            if (exit_when_done) extra += ",\"exit_when_done\":true";
+            if (!power_when_done.empty()) {
+                auto action = completion_actions::power_action_from_name(
+                    wide(power_when_done));
+                if (action != completion_actions::PowerAction::none)
+                    extra += ",\"power_when_done\":" + json_quote(utf8(
+                        completion_actions::power_action_name(action)));
+            }
+            if (force_terminate) extra += ",\"force_terminate\":true";
+            if (!open_file_when_done.empty())
+                extra += ",\"open_file_when_done\":" +
+                         json_quote(open_file_when_done);
             if (!extra.empty() && merged.size() > 1 && merged.back() == '}')
                 merged = merged.substr(0, merged.size() - 1) + extra + "}";
         }
@@ -16200,7 +16613,9 @@ void open_scheduler_dialog(App* app, const std::wstring& queue_name) {
             return false;
         return apply_one(wide(data.name), data.limit, data.retries, json,
                          data.start_on_startup, data.sync_enabled,
-                         data.sync_interval, {}, {});
+                         data.sync_interval, data.exit_when_done,
+                         data.power_when_done, data.force_terminate,
+                         data.open_file_when_done, {}, {});
     };
     input.remove_jobs = [app, &to_long_long, &detach](
                             const std::string& name,
@@ -16250,6 +16665,8 @@ void open_scheduler_dialog(App* app, const std::wstring& queue_name) {
         apply_one(wide(apply.name), apply.limit, apply.retries,
                   apply.schedule_json, apply.start_on_startup,
                   apply.sync_enabled, apply.sync_interval,
+                  apply.exit_when_done, apply.power_when_done,
+                  apply.force_terminate, apply.open_file_when_done,
                   to_long_long(apply.remove_from_queue_ids),
                   to_long_long(apply.reorder_job_ids));
     }
@@ -16276,7 +16693,10 @@ void open_scheduler_dialog(App* app, const std::wstring& queue_name) {
         if (name.empty()) name = target;
         apply_one(name, result.limit, result.retries, result.schedule_json,
                   result.start_on_startup, result.sync_enabled,
-                  result.sync_interval, to_long_long(result.remove_from_queue_ids),
+                  result.sync_interval, result.exit_when_done,
+                  result.power_when_done, result.force_terminate,
+                  result.open_file_when_done,
+                  to_long_long(result.remove_from_queue_ids),
                   to_long_long(result.reorder_job_ids));
     }
     if (result.changed) {
@@ -18389,6 +18809,10 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
             return 0;
         }
         case WM_TIMER:
+            if (wparam == kCompletionActionTimer) {
+                run_pending_completion_action(app);
+                return 0;
+            }
             app->refresh();
             // Modeless drop target: harvest submitted URLs here (the
             // header submits into the model on Add and destroys itself).
@@ -18636,10 +19060,27 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
                         ? double(std::min(row->done, row->size)) /
                               double(row->size) : 0.0;
                     input.initial.threads = row->threads > 0 ? row->threads : 1;
+                    input.initial.speed_limit_bytes = double(row->speed_limit);
+                    input.initial.save_path = utf8(row->path);
+                    input.initial.show_dialog = row->completion_show_dialog == -1
+                        ? app->completion_notifications
+                        : row->completion_show_dialog != 0;
+                    input.initial.exit_app = row->completion_exit_app;
+                    input.initial.power =
+                        completion_actions::power_action_from_name(
+                            row->completion_power);
+                    input.initial.force = row->completion_force;
+                    input.initial.open_file = utf8(row->completion_open_file);
+                    input.initial.sleep_available = app->suspend_allowed;
+                    input.initial.hibernate_available = app->hibernate_allowed;
                     input.callback_context = app;
                     input.toggle_pause_callback = &progress_toggle_pause;
                     input.cancel_callback = &progress_cancel;
                     input.info_callback = &progress_info_box;
+                    input.set_speed_limit_callback = &progress_set_speed_limit;
+                    input.set_completion_callback = &progress_set_completion;
+                    input.sleep_available = app->suspend_allowed;
+                    input.hibernate_available = app->hibernate_allowed;
                     if (!ui_dialogs2::show_progress_dialog(hwnd, win, input))
                         app->progress_windows.erase(row->id);
                 }
@@ -19388,10 +19829,24 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
                         history.push_back(app->shown[i].legacy_key);
                 }
                 if (ids.empty() && history.empty()) return 0;
+                // Disk deletion is offered only when a selected native row is
+                // completed; legacy rows always keep their files on disk.
+                bool can_delete_files = false;
+                for (long long id : ids) {
+                    auto row = std::find_if(app->shown.begin(), app->shown.end(),
+                        [id](const Row& item) { return item.id == id; });
+                    if (row != app->shown.end() && !row->legacy &&
+                        row->status == L"completed") {
+                        can_delete_files = true;
+                        break;
+                    }
+                }
                 bool recycle = false;
-                if (show_remove_confirm(hwnd, int(ids.size() + history.size()),
-                                        !ids.empty(), recycle) && !app->shutdown) {
-                    Store native(app->native_path);
+                Store native(app->native_path);
+                if (show_remove_confirm(hwnd, native,
+                                        int(ids.size() + history.size()),
+                                        can_delete_files, recycle) &&
+                    !app->shutdown) {
                     bool failed = false;
                     for (const auto& key : history)
                         failed = !native.hide_history_entry(key) || failed;
@@ -19943,6 +20398,7 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
             return 0;
         case WM_DESTROY:
             KillTimer(hwnd, 1);
+            KillTimer(hwnd, kCompletionActionTimer);
             // A drag is synchronous, but never leak a handle if the window is
             // destroyed while one is still held.
             close_dragged_files(app);
@@ -20569,6 +21025,15 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t*, int show) {
         native.recover_interrupted();
         app.completion_notifications =
             native.setting("show_completion_notifications") != L"0";
+        // Power capabilities are probed once: the completion tab lists
+        // unavailable actions with a suffix instead of failing at click time.
+        app.suspend_allowed = completion_actions::suspend_available();
+        app.hibernate_allowed = completion_actions::hibernate_available();
+        // A crash right after a queue completed can leave the drain marker
+        // behind; it is only meaningful in the session that wrote it, so
+        // clear it once at startup instead of powering off at next boot.
+        if (!native.setting("queue_drain_candidate").empty())
+            native.set_setting("queue_drain_candidate", L"");
         load_font_setting(&app, native);
         app.site_logins = load_site_logins(native);
         app.dark_theme = native.setting("theme") != L"light";

@@ -233,11 +233,11 @@ void schedule_datetime_text() {
 
 void scheduler_reorder_sections() {
     std::vector<SchedulerJobRow> rows = {
-        {1, "a.mp4", "downloading", "1 MB"},
-        {2, "b.mp4", "paused", "2 MB"},
-        {3, "c.mp4", "paused", "3 MB"},
-        {4, "d.mp4", "error", "4 MB"},
-        {5, "e.mp4", "error", "5 MB"},
+        {1, "a.mp4", "downloading", "1 MB", ""},
+        {2, "b.mp4", "paused", "2 MB", ""},
+        {3, "c.mp4", "paused", "3 MB", ""},
+        {4, "d.mp4", "error", "4 MB", ""},
+        {5, "e.mp4", "error", "5 MB", ""},
     };
     // Move paused row 3 up: swaps with 2; active row 1 and errors pinned.
     auto moved = move_jobs_in_queue(rows, {3}, -1);
@@ -381,8 +381,8 @@ void dialog_layout_and_selection() {
     SchedulerState scheduler;
     SchedulerQueueData queue;
     queue.name = "Default";
-    queue.jobs = {{1, "a", "paused", ""}, {2, "b", "paused", ""},
-                  {3, "c", "paused", ""}};
+    queue.jobs = {{1, "a", "paused", "", ""}, {2, "b", "paused", "", ""},
+                  {3, "c", "paused", "", ""}};
     scheduler.input.queues = {queue};
     scheduler.input.refresh_queues = [&] { return std::vector<SchedulerQueueData>{queue}; };
     window = create_dialog(nullptr, L"MyDMNativeSchedulerDialog", L"Scheduler",
@@ -505,12 +505,18 @@ class NativeUiWindowsTests(unittest.TestCase):
         # Exact Python tab names and key Python control labels.
         for label in ("General", "File Types", "Connection", "Save To",
                       "Downloads", "HTTP Proxy", "Site Logins", "Sounds",
-                      "One-time download", "Daily / selected days",
-                      "Enable schedule for this queue",
-                      "Remove from queue", "Files at once",
+                      "One-time downloading", "Periodic synchronization",
+                      "Daily / selected days",
+                      "Start download on MyDM startup", "Start download at",
+                      "Stop download at",
+                      "Number of retries for each file if downloading failed :",
+                      "Remove from queue", "Download",
+                      "files at the same time", "File Name", "Time left",
+                      "Start now", "Stop", "Help",
                       "Remember the last folder used for each category"):
             self.assertIn(label, text)
-        for weekday in ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"):
+        for weekday in ("Monday", "Tuesday", "Wednesday", "Thursday", "Friday",
+                        "Saturday", "Sunday"):
             self.assertIn('L"' + weekday + '"', text)
         # No credential entry field exists anywhere in the header.
         self.assertNotIn("Password:", text)

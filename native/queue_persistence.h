@@ -15,6 +15,7 @@
 // manual_stopped/schedule_last_fired_key/schedule_auto_running.
 
 #include "queue_parity.h"
+#include "json.h"
 
 #include <algorithm>
 #include <cmath>
@@ -35,6 +36,57 @@ using Status = queue_parity::Status;
 using Schedule = queue_parity::Schedule;
 using ScheduleDecision = queue_parity::ScheduleDecision;
 using ScheduleAction = queue_parity::ScheduleAction;
+
+// Additive completion-action keys carried inside a queue's schedule_json,
+// alongside start_on_startup / sync_enabled. Pure: no Win32, no SQLite.
+struct CompletionExtras {
+    bool exit_when_done = false;
+    std::string power_when_done;  // "", "shutdown", "sleep", "hibernate"
+    bool force_terminate = false;
+    std::string open_file_when_done;
+};
+
+// Absent, wrongly typed or unknown values keep the defaults (power names are
+// validated). Returns false only when the root is not a JSON object; callers
+// treat that as "no extras" exactly like an absent schedule.
+inline bool parse_completion_extras(const Json& root, CompletionExtras& out) {
+    out = CompletionExtras{};
+    if (root.type != Json::Type::object) return false;
+    auto boolean = [&](const char* key) {
+        const Json* value = root.get(key);
+        return value && value->type == Json::Type::boolean &&
+               value->text == "true";
+    };
+    out.exit_when_done = boolean("exit_when_done");
+    out.force_terminate = boolean("force_terminate");
+    const Json* power = root.get("power_when_done");
+    if (power && power->type == Json::Type::string &&
+        (power->text == "shutdown" || power->text == "sleep" ||
+         power->text == "hibernate"))
+        out.power_when_done = power->text;
+    const Json* open = root.get("open_file_when_done");
+    if (open && open->type == Json::Type::string)
+        out.open_file_when_done = open->text;
+    return true;
+}
+
+// Splice the extras into an existing schedule object text ("{...}"), the
+// same way main.cpp appends start_on_startup/sync_enabled.
+inline std::string splice_completion_extras(const std::string& schedule_json,
+                                            const CompletionExtras& extras) {
+    std::string extra;
+    if (extras.exit_when_done) extra += ",\"exit_when_done\":true";
+    if (!extras.power_when_done.empty())
+        extra += ",\"power_when_done\":" + json_quote(extras.power_when_done);
+    if (extras.force_terminate) extra += ",\"force_terminate\":true";
+    if (!extras.open_file_when_done.empty())
+        extra += ",\"open_file_when_done\":" +
+                 json_quote(extras.open_file_when_done);
+    if (extra.empty() || schedule_json.size() < 2 ||
+        schedule_json.back() != '}')
+        return schedule_json;
+    return schedule_json.substr(0, schedule_json.size() - 1) + extra + "}";
+}
 
 // ------------------------------------------------------------------ //
 // Schema migration definitions (proposed for Store ctor in main.cpp) //

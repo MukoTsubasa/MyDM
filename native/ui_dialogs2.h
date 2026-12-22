@@ -1,5 +1,8 @@
 #pragma once
 #include "native_theme_controls.h"
+#include "completion_actions.h"
+#include <cstdio>
+#include <cstdlib>
 
 // Win32 dialogs + pure helpers for the remaining Python UI surfaces that
 // ui_dialogs.h / ui_windows.h do not cover. Header-only and self-contained,
@@ -526,10 +529,24 @@ struct ProgressSnapshot {
     std::int64_t downloaded = 0;
     double progress = 0.0;
     double speed = 0.0;
+    // Per-job limiter in bytes/s (Row::speed_limit); 0 = unlimited.
+    double speed_limit_bytes = 0.0;
     double eta = 0.0;
     int threads = 1;
     bool ranges = false;
     std::vector<ProgressSegmentInfo> segments;
+    // "Options on completion" tab. show_dialog is already resolved by the
+    // caller (-1 inherit is folded into the global setting there); the tab
+    // only edits the per-job override afterwards.
+    std::string save_path;
+    bool show_dialog = true;
+    bool exit_app = false;
+    completion_actions::PowerAction power =
+        completion_actions::PowerAction::none;
+    bool force = false;
+    std::string open_file;
+    bool sleep_available = true;
+    bool hibernate_available = true;
 };
 
 struct SegmentSpan {
@@ -591,6 +608,42 @@ inline const std::array<const char*, 3>& progress_tab_names() {
     static const std::array<const char*, 3> names = {
         "Download status", "Speed Limiter", "Options on completion"};
     return names;
+}
+
+// IDM-style transfer rate: one KB is 1024 bytes, shown with three decimals
+// ("75.707 KB/sec"). Below 1 KiB/s the byte count is shown instead
+// ("512 B/sec"), because KB would round to 0.000; 0 renders as "0 B/sec".
+inline std::string format_idm_rate(double bytes_per_second) {
+    char buffer[64];
+    if (bytes_per_second < 1024.0)
+        std::snprintf(buffer, sizeof(buffer), "%.0f B/sec",
+                      bytes_per_second < 0 ? 0.0 : bytes_per_second);
+    else
+        std::snprintf(buffer, sizeof(buffer), "%.3f KB/sec",
+                      bytes_per_second / 1024.0);
+    return buffer;
+}
+
+// "Maximum download speed" edit text: KB/s. Empty, malformed, negative or
+// zero text yields 0, which the caller treats as "refuse to enable the
+// limiter" (IDM silently ignores it too).
+inline double parse_kbps_text(const std::string& text) {
+    const char* begin = text.c_str();
+    char* end = nullptr;
+    double value = std::strtod(begin, &end);
+    if (end == begin || value <= 0.0) return 0.0;
+    while (*end == ' ' || *end == '\t') ++end;
+    if (*end != '\0') return 0.0;  // trailing garbage -> invalid
+    return value * 1024.0;
+}
+
+// Edit-field text for a stored byte limit: KB/s with up to three decimals
+// ("1500", "75.707"); 0 (unlimited) clears the field.
+inline std::string format_kbps_text(double bytes_per_second) {
+    if (bytes_per_second <= 0) return "";
+    char buffer[64];
+    std::snprintf(buffer, sizeof(buffer), "%g", bytes_per_second / 1024.0);
+    return buffer;
 }
 
 // Stateful presenter: holds the last rate/ETA and the ConnectionSlots
@@ -694,6 +747,19 @@ struct ProgressView {
     std::string size_text;
     std::string downloaded_text;
     std::string rate_text;
+    // Speed Limiter tab: live rate in IDM notation, limiter checkbox state
+    // and the KB/s edit text derived from the stored byte limit.
+    std::string speed_rate_text;
+    bool speed_limiter_checked = false;
+    std::string speed_limit_text;
+    // "Options on completion" tab.
+    std::string save_path_text;
+    bool show_dialog_checked = true;
+    bool exit_app_checked = false;
+    completion_actions::PowerAction power_action =
+        completion_actions::PowerAction::none;
+    bool force_checked = false;
+    std::string completion_open_file;
     std::string eta_text;
     std::string resume_text;
     double pct_value = 0.0;  // 0..100 scale, as the Tk bar maximum=100
@@ -732,6 +798,17 @@ inline ProgressView build_progress_view(ProgressPresenter& presenter,
     if (data.speed > 0 || (data.status != "downloading" && data.status != "paused"))
         presenter.last_rate = data.speed > 0 ? format_speed_display(data.speed) : kEmDash;
     v.rate_text = presenter.last_rate.empty() ? kEmDash : presenter.last_rate;
+    // Speed Limiter tab (IDM reference): live rate plus the persisted limit.
+    v.speed_rate_text = format_idm_rate(data.speed);
+    v.speed_limiter_checked = data.speed_limit_bytes > 0;
+    v.speed_limit_text = format_kbps_text(data.speed_limit_bytes);
+    // "Options on completion" tab.
+    v.save_path_text = data.save_path;
+    v.show_dialog_checked = data.show_dialog;
+    v.exit_app_checked = data.exit_app;
+    v.power_action = data.power;
+    v.force_checked = data.force;
+    v.completion_open_file = data.open_file;
     if (data.status == "downloading") {
         std::string candidate = format_eta_display(data.eta);
         if (!candidate.empty() && candidate != "0 sec")
@@ -778,6 +855,12 @@ inline ProgressView build_progress_view(ProgressPresenter& presenter,
     auto add = [&sig](const std::string& s) { sig += s; sig += '\x1f'; };
     add(v.title); add(v.url); add(v.status_text); add(v.size_text);
     add(v.downloaded_text); add(v.rate_text); add(v.eta_text);
+    add(v.speed_rate_text);
+    add(v.speed_limiter_checked ? "1" : "0"); add(v.speed_limit_text);
+    add(v.save_path_text); add(v.show_dialog_checked ? "1" : "0");
+    add(v.exit_app_checked ? "1" : "0");
+    add(std::to_string(static_cast<int>(v.power_action)));
+    add(v.force_checked ? "1" : "0"); add(v.completion_open_file);
     add(v.resume_text); add(v.pause_button_text);
     add(v.pause_enabled ? "1" : "0"); add(v.threads_label);
     for (const ProgressSlotRow& r : v.slot_rows) {
@@ -819,6 +902,23 @@ struct ProgressDialogInput {
     // no MessageBox in this header).
     void (*info_callback)(void* ctx, const std::string& title,
                           const std::string& body) = nullptr;
+    // Speed Limiter tab: applies a per-job limit (bytes/s, 0 = unlimited).
+    // null keeps the checkbox/edit local-only. The "Remember Speed Limiter
+    // settings" state lives on ProgressWindow and is read back by the caller
+    // through progress_remember_limit() when the user pauses/cancels, so the
+    // stored limit can be cleared there.
+    void (*set_speed_limit_callback)(void* ctx, const std::string& task_id,
+                                     double bytes_per_second,
+                                     bool remember) = nullptr;
+    // "Options on completion" tab: persists the composed per-job action.
+    // null keeps the controls local-only.
+    void (*set_completion_callback)(
+        void* ctx, const std::string& task_id,
+        const completion_actions::CompletionOptions&) = nullptr;
+    // Probed once by the caller at startup. Unavailable power actions stay
+    // listed with a " (not available)" suffix and map to none when applied.
+    bool sleep_available = true;
+    bool hibernate_available = true;
 };
 
 struct ProgressWindow {
@@ -836,9 +936,33 @@ struct ProgressWindow {
     HWND details_button = nullptr, pause_button = nullptr;
     HWND threads_label = nullptr, segment_bar = nullptr, slot_list = nullptr;
     HWND tab_strip = nullptr, tab_message = nullptr;
+    // Speed Limiter tab panel (inside the same info frame as the grid).
+    HWND speed_rate_label = nullptr, speed_rate_value = nullptr;
+    HWND speed_use_check = nullptr, speed_max_label = nullptr;
+    HWND speed_limit_edit = nullptr, speed_unit_label = nullptr;
+    HWND speed_remember_check = nullptr, speed_hide_button = nullptr;
+    bool speed_tab_removed = false;  // "Hide tab"; session-only
+    bool speed_panel_visible = false;
+    bool remember_limit = true;     // "Remember ..." checkbox state
+    // "Options on completion" tab panel.
+    HWND options_save_label = nullptr, options_save_edit = nullptr;
+    HWND options_show_check = nullptr, options_show_hint = nullptr;
+    HWND options_divider = nullptr, options_hint = nullptr;
+    HWND options_exit_check = nullptr, options_power_check = nullptr;
+    HWND options_power_combo = nullptr, options_force_check = nullptr;
+    HWND options_hide_button = nullptr;
+    bool options_tab_removed = false;   // "Hide tab"; session-only
+    std::wstring completion_open_file;  // preserved across other edits
     RECT info_frame{};  // 1px EDGE box around the URL + metadata grid
     std::vector<HWND> detail_controls;
 };
+
+// main.cpp's pause/cancel seams read the window's "Remember Speed Limiter
+// settings" state: when it is unchecked, stopping the job clears the stored
+// per-job limit.
+inline bool progress_remember_limit(const ProgressWindow* window) {
+    return !window || window->remember_limit;
+}
 
 // ---------------------------------------------------------------------------
 // 4. Columns dialog (app/dialogs.py:1371-1452)
@@ -2001,7 +2125,12 @@ inline bool ensure_file_properties_class() {
 constexpr int kProgTab0 = 6301,
               kProgUrl = 6304, kProgBar = 6305, kProgDetails = 6306,
               kProgPause = 6307, kProgCancel = 6308, kProgSlotList = 6309,
-              kProgSegmentBar = 6310, kProgTabMessage = 6311;
+              kProgSegmentBar = 6310, kProgTabMessage = 6311,
+              kProgSpeedUse = 6312, kProgSpeedEdit = 6313,
+              kProgSpeedRemember = 6314, kProgSpeedHide = 6315,
+              kProgOptionsShow = 6316, kProgOptionsExit = 6317,
+              kProgOptionsPower = 6318, kProgOptionsCombo = 6319,
+              kProgOptionsForce = 6320, kProgOptionsHide = 6321;
 
 inline LRESULT CALLBACK segment_bar_proc(HWND hwnd, UINT msg, WPARAM wparam,
                                          LPARAM lparam) {
@@ -2193,6 +2322,37 @@ inline void progress_layout(HWND hwnd, ProgressWindow* window) {
     window->info_frame = RECT{margin - 4, px(42) + offset, right + 4,
                               px(78 + 5 * 21 + 20) + offset + 4};
     InvalidateRect(hwnd, &window->info_frame, FALSE);
+    // Speed Limiter panel: one IDM-style row per control, same frame area.
+    place(window->speed_rate_label, margin, px(50) + offset, px(120), px(18));
+    place(window->speed_rate_value, px(140), px(50) + offset, right - px(140),
+          px(18));
+    place(window->speed_use_check, margin, px(78) + offset, width, px(22));
+    place(window->speed_max_label, margin, px(108) + offset, px(160), px(20));
+    place(window->speed_limit_edit, px(178), px(105) + offset, px(90), px(24));
+    place(window->speed_unit_label, px(274), px(108) + offset, px(100), px(20));
+    place(window->speed_remember_check, margin, px(138) + offset, width,
+          px(36));
+    place(window->speed_hide_button, right - px(100), px(174) + offset,
+          px(100), px(26));
+    // "Options on completion" panel, same frame area.
+    place(window->options_save_label, margin, px(50) + offset, px(56), px(18));
+    place(window->options_save_edit, px(72), px(47) + offset, right - px(72),
+          px(22));
+    place(window->options_show_check, margin, px(72) + offset, width, px(22));
+    place(window->options_show_hint, px(32), px(92) + offset, width - px(18),
+          px(16));
+    place(window->options_divider, margin, px(108) + offset, width, px(2));
+    place(window->options_hint, margin, px(114) + offset, width - px(110),
+          px(28));
+    place(window->options_hide_button, right - px(100), px(182) + offset,
+          px(100), px(24));
+    place(window->options_exit_check, margin, px(144) + offset, width, px(22));
+    place(window->options_power_check, margin, px(166) + offset, px(200),
+          px(22));
+    place(window->options_power_combo, px(220), px(164) + offset, px(180),
+          px(140));
+    place(window->options_force_check, margin, px(186) + offset, width,
+          px(20));
     const int buttons = window->presenter.details ? px(236) + offset
                                                    : client.bottom - margin - px(28);
     place(window->bar, margin, buttons - px(26), width, px(18));
@@ -2205,6 +2365,161 @@ inline void progress_layout(HWND hwnd, ProgressWindow* window) {
     const int list_y = px(322) + offset;
     place(window->slot_list, margin, list_y, width, client.bottom - margin - list_y);
     if (window->segment_bar) InvalidateRect(window->segment_bar, nullptr, TRUE);
+}
+
+// Tab strip index -> logical page id: 0 = Download status grid, 1 = Speed
+// Limiter, 2 = Options on completion. Both extra tabs can be hidden in any
+// order, so walk the surviving pages in their original order.
+inline int progress_page_for_index(int index, bool speed_removed,
+                                   bool options_removed) {
+    int page = 0;
+    for (int candidate = 0; candidate < 3; ++candidate) {
+        if (candidate == 1 && speed_removed) continue;
+        if (candidate == 2 && options_removed) continue;
+        if (page == index) return candidate;
+        ++page;
+    }
+    return 0;
+}
+
+inline void progress_enable_speed_controls(ProgressWindow* window,
+                                           bool enabled) {
+    if (!window) return;
+    EnableWindow(window->speed_max_label, enabled);
+    EnableWindow(window->speed_limit_edit, enabled);
+    EnableWindow(window->speed_unit_label, enabled);
+}
+
+// The "Show download complete dialog" checkbox gates the completion actions
+// (IDM greys them out while the popup is on); "Force" is a child of the
+// power checkbox.
+inline void progress_enable_completion_controls(ProgressWindow* window) {
+    if (!window) return;
+    const bool dialog = window->options_show_check &&
+        SendMessageW(window->options_show_check, BM_GETCHECK, 0, 0) ==
+            BST_CHECKED;
+    const bool power = !dialog && window->options_power_check &&
+        SendMessageW(window->options_power_check, BM_GETCHECK, 0, 0) ==
+            BST_CHECKED;
+    EnableWindow(window->options_exit_check, !dialog);
+    EnableWindow(window->options_power_check, !dialog);
+    EnableWindow(window->options_hint, !dialog);
+    EnableWindow(window->options_power_combo, power);
+    EnableWindow(window->options_force_check, power);
+}
+
+// Tab page -> widgets: 0 = Download status grid, 1 = Speed Limiter panel,
+// 2 = Options on completion panel. The info frame itself is always painted.
+inline void progress_apply_tab_visibility(ProgressWindow* window, int page) {
+    if (!window) return;
+    window->speed_panel_visible = page == 1;
+    const int grid = page == 0 ? SW_SHOW : SW_HIDE;
+    if (window->url_edit) ShowWindow(window->url_edit, grid);
+    HWND values[] = {window->status_value, window->size_value,
+                     window->done_value, window->rate_value,
+                     window->eta_value, window->resume_value};
+    for (int i = 0; i < 6; ++i) {
+        if (window->labels[i]) ShowWindow(window->labels[i], grid);
+        if (values[i]) ShowWindow(values[i], grid);
+    }
+    HWND speed[] = {window->speed_rate_label, window->speed_rate_value,
+                    window->speed_use_check, window->speed_max_label,
+                    window->speed_limit_edit, window->speed_unit_label,
+                    window->speed_remember_check, window->speed_hide_button};
+    for (HWND child : speed)
+        if (child) ShowWindow(child, page == 1 ? SW_SHOW : SW_HIDE);
+    HWND options[] = {window->options_save_label, window->options_save_edit,
+                      window->options_show_check, window->options_show_hint,
+                      window->options_divider, window->options_hint,
+                      window->options_exit_check, window->options_power_check,
+                      window->options_power_combo, window->options_force_check,
+                      window->options_hide_button};
+    for (HWND child : options)
+        if (child) ShowWindow(child, page == 2 ? SW_SHOW : SW_HIDE);
+    if (page == 1) {
+        const bool on = window->speed_use_check &&
+            SendMessageW(window->speed_use_check, BM_GETCHECK, 0, 0) ==
+                BST_CHECKED;
+        progress_enable_speed_controls(window, on);
+    }
+    if (page == 2) progress_enable_completion_controls(window);
+}
+
+// "Hide tab" button: delete the tab that owns `page` from this window's
+// strip (session-only) and show whatever remains selected.
+inline void progress_hide_tab(ProgressWindow* window, int page) {
+    if (!window || !window->tab_strip) return;
+    if (page == 1 ? window->speed_tab_removed : window->options_tab_removed)
+        return;
+    int index = -1;
+    for (int i = 0; i < TabCtrl_GetItemCount(window->tab_strip); ++i)
+        if (progress_page_for_index(i, window->speed_tab_removed,
+                                    window->options_tab_removed) == page) {
+            index = i;
+            break;
+        }
+    if (index < 0) return;
+    const int selected = TabCtrl_GetCurSel(window->tab_strip);
+    TabCtrl_DeleteItem(window->tab_strip, index);
+    if (page == 1) window->speed_tab_removed = true;
+    else window->options_tab_removed = true;
+    if (selected == index) TabCtrl_SetCurSel(window->tab_strip, 0);
+    else if (selected > index)
+        TabCtrl_SetCurSel(window->tab_strip, selected - 1);
+    const int page_now = progress_page_for_index(
+        TabCtrl_GetCurSel(window->tab_strip), window->speed_tab_removed,
+        window->options_tab_removed);
+    progress_apply_tab_visibility(window, page_now);
+}
+
+// Compose the panel state into CompletionOptions. While "Show download
+// complete dialog" is checked the action controls are greyed out and their
+// values are not applied (IDM treats them as unavailable). Unavailable power
+// choices are listed in the combo but map to none here.
+inline completion_actions::CompletionOptions progress_completion_options(
+        ProgressWindow* window) {
+    using completion_actions::PowerAction;
+    completion_actions::CompletionOptions options;
+    options.show_dialog = window->options_show_check &&
+        SendMessageW(window->options_show_check, BM_GETCHECK, 0, 0) ==
+            BST_CHECKED;
+    options.exit_app = window->options_exit_check &&
+        SendMessageW(window->options_exit_check, BM_GETCHECK, 0, 0) ==
+            BST_CHECKED;
+    if (window->options_power_check &&
+        SendMessageW(window->options_power_check, BM_GETCHECK, 0, 0) ==
+            BST_CHECKED) {
+        int index = int(SendMessageW(window->options_power_combo,
+                                     CB_GETCURSEL, 0, 0));
+        if (index >= 0) {
+            options.power = static_cast<PowerAction>(SendMessageW(
+                window->options_power_combo, CB_GETITEMDATA, index, 0));
+            if ((options.power == PowerAction::sleep &&
+                 !window->input.sleep_available) ||
+                (options.power == PowerAction::hibernate &&
+                 !window->input.hibernate_available))
+                options.power = PowerAction::none;
+        }
+    }
+    options.force = window->options_force_check &&
+        SendMessageW(window->options_force_check, BM_GETCHECK, 0, 0) ==
+            BST_CHECKED;
+    // No open-file control in this tab: keep the last shown value so an
+    // unrelated toggle never erases it.
+    options.open_file = window->completion_open_file;
+    if (options.show_dialog) {
+        options.exit_app = false;
+        options.power = PowerAction::none;
+        options.force = false;
+    }
+    return options;
+}
+
+inline void progress_apply_completion_options(ProgressWindow* window) {
+    if (window->input.set_completion_callback)
+        window->input.set_completion_callback(
+            window->input.callback_context, window->input.task_id,
+            progress_completion_options(window));
 }
 
 inline void progress_apply_details_visibility(ProgressWindow* window) {
@@ -2275,6 +2590,82 @@ inline LRESULT CALLBACK progress_proc(HWND hwnd, UINT msg, WPARAM wparam,
             window->labels[i] = control(L"STATIC", labels[i], SS_LEFT, 0);
             *values[i] = control(L"STATIC", L"", SS_LEFT, 0);
         }
+        // Speed Limiter tab panel (IDM reference): hidden until its tab is
+        // selected; the same info frame surrounds it.
+        window->speed_rate_label = control(L"STATIC", L"Transfer rate",
+                                           SS_LEFT, 0);
+        window->speed_rate_value = control(L"STATIC", L"0 B/sec", SS_LEFT, 0);
+        window->speed_use_check = control(L"BUTTON", L"Use Speed Limiter",
+            WS_TABSTOP | BS_AUTOCHECKBOX, kProgSpeedUse);
+        window->speed_max_label = control(L"STATIC",
+            L"Maximum download speed:", SS_LEFT, 0);
+        window->speed_limit_edit = control(L"EDIT", L"",
+            WS_TABSTOP | ES_AUTOHSCROLL, kProgSpeedEdit, WS_EX_CLIENTEDGE);
+        if (window->speed_limit_edit)
+            SendMessageW(window->speed_limit_edit, EM_SETCUEBANNER, TRUE,
+                         reinterpret_cast<LPARAM>(L"1500"));
+        window->speed_unit_label = control(L"STATIC", L"KBytes/sec",
+                                           SS_LEFT, 0);
+        window->speed_remember_check = control(L"BUTTON",
+            L"Remember Speed Limiter settings for this file\non download stop/resume",
+            WS_TABSTOP | BS_AUTOCHECKBOX | BS_MULTILINE, kProgSpeedRemember);
+        if (window->speed_remember_check)
+            SendMessageW(window->speed_remember_check, BM_SETCHECK,
+                         BST_CHECKED, 0);
+        window->speed_hide_button = control(L"BUTTON", L"Hide tab",
+                                            WS_TABSTOP, kProgSpeedHide);
+        // "Options on completion" tab panel.
+        window->options_save_label = control(L"STATIC", L"Save To:",
+                                             SS_LEFT, 0);
+        window->options_save_edit = control(L"EDIT", L"",
+            WS_TABSTOP | ES_READONLY | ES_AUTOHSCROLL, 0, WS_EX_CLIENTEDGE);
+        window->options_show_check = control(L"BUTTON",
+            L"Show download complete dialog", WS_TABSTOP | BS_AUTOCHECKBOX,
+            kProgOptionsShow);
+        window->options_show_hint = control(L"STATIC",
+            L"Unchecked: never show the completion popup for this download.",
+            SS_LEFT, 0);
+        window->options_divider = control(L"STATIC", L"", SS_ETCHEDHORZ, 0);
+        window->options_hint = control(L"STATIC",
+            L"These settings are unavailable when \u201CShow download complete dialog\u201D is turned on",
+            SS_LEFT, 0);
+        window->options_exit_check = control(L"BUTTON",
+            L"Exit MyDM when done", WS_TABSTOP | BS_AUTOCHECKBOX,
+            kProgOptionsExit);
+        window->options_power_check = control(L"BUTTON",
+            L"Turn off computer when done", WS_TABSTOP | BS_AUTOCHECKBOX,
+            kProgOptionsPower);
+        window->options_power_combo = control(L"COMBOBOX", L"",
+            WS_TABSTOP | CBS_DROPDOWNLIST | WS_VSCROLL, kProgOptionsCombo);
+        if (window->options_power_combo) {
+            struct { const wchar_t* text;
+                     completion_actions::PowerAction action; } items[] = {
+                {L"Shut down", completion_actions::PowerAction::shutdown},
+                {L"Sleep", completion_actions::PowerAction::sleep},
+                {L"Hibernate", completion_actions::PowerAction::hibernate}};
+            for (const auto& item : items) {
+                // Unavailable actions stay listed but are suffixed; the
+                // apply step maps them to PowerAction::none.
+                std::wstring label = item.text;
+                if ((item.action == completion_actions::PowerAction::sleep &&
+                     !window->input.sleep_available) ||
+                    (item.action ==
+                         completion_actions::PowerAction::hibernate &&
+                     !window->input.hibernate_available))
+                    label += L" (not available)";
+                int index = int(SendMessageW(window->options_power_combo,
+                    CB_ADDSTRING, 0,
+                    reinterpret_cast<LPARAM>(label.c_str())));
+                SendMessageW(window->options_power_combo, CB_SETITEMDATA,
+                             index, static_cast<LPARAM>(item.action));
+            }
+            SendMessageW(window->options_power_combo, CB_SETCURSEL, 0, 0);
+        }
+        window->options_force_check = control(L"BUTTON",
+            L"Force processes to terminate", WS_TABSTOP | BS_AUTOCHECKBOX,
+            kProgOptionsForce);
+        window->options_hide_button = control(L"BUTTON", L"Hide tab",
+                                              WS_TABSTOP, kProgOptionsHide);
         window->bar = control(PROGRESS_CLASSW, L"", PBS_SMOOTH, kProgBar);
         if (window->bar) {
             SendMessageW(window->bar, PBM_SETRANGE32, 0, 10000);
@@ -2309,6 +2700,7 @@ inline LRESULT CALLBACK progress_proc(HWND hwnd, UINT msg, WPARAM wparam,
             window->detail_controls.push_back(window->slot_list);
         }
         progress_set_dpi(hwnd, dpi_for_window(hwnd));
+        progress_apply_tab_visibility(window, 0);
         return 0;
     }
     if (msg == WM_GETMINMAXINFO) {
@@ -2347,27 +2739,57 @@ inline LRESULT CALLBACK progress_proc(HWND hwnd, UINT msg, WPARAM wparam,
         auto* notice = reinterpret_cast<NMHDR*>(lparam);
         if (notice && notice->hwndFrom == window->tab_strip &&
             notice->code == TCN_SELCHANGE) {
-            // Python raises a modal info box for the last two tabs
-            // (app/main.py:861-867); the Download status tab is silent.
-            int page = TabCtrl_GetCurSel(window->tab_strip);
-            if (page <= 0) {
-                set_status_text(window->tab_message, "");
-            } else {
-                const char* title = page == 1 ? "Speed Limiter"
-                                             : "Options on completion";
-                std::string body = progress_tab_message(title);
-                if (window->input.info_callback)
-                    window->input.info_callback(window->input.callback_context,
-                                                title, body);
-                else
-                    set_status_text(window->tab_message, body);
-            }
+            // Both extra tabs are real panels now; map the strip index with
+            // any hidden tabs accounted for.
+            const int page = progress_page_for_index(
+                TabCtrl_GetCurSel(window->tab_strip),
+                window->speed_tab_removed, window->options_tab_removed);
+            set_status_text(window->tab_message, "");
+            progress_apply_tab_visibility(window, page);
             progress_layout(hwnd, window);
             return 0;
         }
     }
     if (msg == WM_COMMAND) {
         int id = LOWORD(wparam);
+        if (id == kProgSpeedUse) {
+            bool checked = SendMessageW(window->speed_use_check, BM_GETCHECK,
+                                        0, 0) == BST_CHECKED;
+            double rate = 0;
+            if (checked) {
+                rate = parse_kbps_text(edit_text(window->speed_limit_edit));
+                if (rate <= 0) {  // empty/invalid: stay off, no beep
+                    SendMessageW(window->speed_use_check, BM_SETCHECK,
+                                 BST_UNCHECKED, 0);
+                    checked = false;
+                }
+            }
+            progress_enable_speed_controls(window, checked);
+            if (window->input.set_speed_limit_callback)
+                window->input.set_speed_limit_callback(
+                    window->input.callback_context, window->input.task_id,
+                    checked ? rate : 0.0, window->remember_limit);
+            return 0;
+        }
+        if (id == kProgSpeedRemember) {
+            window->remember_limit =
+                SendMessageW(window->speed_remember_check, BM_GETCHECK, 0, 0)
+                == BST_CHECKED;
+            return 0;
+        }
+        if (id == kProgSpeedHide || id == kProgOptionsHide) {
+            // Session-only: drop the tab from this window's strip.
+            progress_hide_tab(window, id == kProgSpeedHide ? 1 : 2);
+            progress_layout(hwnd, window);
+            return 0;
+        }
+        if (id == kProgOptionsShow || id == kProgOptionsExit ||
+            id == kProgOptionsPower || id == kProgOptionsForce ||
+            (id == kProgOptionsCombo && HIWORD(wparam) == CBN_SELCHANGE)) {
+            progress_enable_completion_controls(window);
+            progress_apply_completion_options(window);
+            return 0;
+        }
         if (id == kProgDetails) {
             window->presenter.toggle_details();
             progress_apply_details_visibility(window);
@@ -2440,6 +2862,29 @@ inline void progress_rebuild_slot_rows(ProgressWindow* window,
         };
         set_sub(1, format_size_display(view.slot_rows[i].amount));
         set_sub(2, view.slot_rows[i].info);
+    }
+}
+
+// Snapshot -> checkbox/combo writes: only when the value actually changed
+// and the user is not interacting with that control.
+inline void progress_check_button(HWND button, bool checked) {
+    if (!button || GetFocus() == button) return;
+    const bool current = SendMessageW(button, BM_GETCHECK, 0, 0) == BST_CHECKED;
+    if (current == checked) return;
+    SendMessageW(button, BM_SETCHECK,
+                 checked ? BST_CHECKED : BST_UNCHECKED, 0);
+}
+
+inline void progress_select_power(HWND combo,
+                                  completion_actions::PowerAction action) {
+    if (!combo || GetFocus() == combo) return;
+    const int count = int(SendMessageW(combo, CB_GETCOUNT, 0, 0));
+    for (int i = 0; i < count; ++i) {
+        if (static_cast<completion_actions::PowerAction>(SendMessageW(
+                combo, CB_GETITEMDATA, i, 0)) != action) continue;
+        if (int(SendMessageW(combo, CB_GETCURSEL, 0, 0)) != i)
+            SendMessageW(combo, CB_SETCURSEL, i, 0);
+        return;
     }
 }
 
@@ -3155,6 +3600,40 @@ inline bool refresh_progress_window(ProgressWindow& window,
     detail::progress_write_text(window.size_value, view.size_text);
     detail::progress_write_text(window.done_value, view.downloaded_text);
     detail::progress_write_text(window.rate_value, view.rate_text);
+    // Speed Limiter tab: rate always follows the snapshot; the checkbox and
+    // the KB/s edit only from snapshots too (the edit never while focused,
+    // so typing is not fought).
+    detail::progress_write_text(window.speed_rate_value, view.speed_rate_text);
+    if (window.speed_use_check) {
+        bool checked = SendMessageW(window.speed_use_check, BM_GETCHECK, 0, 0)
+                       == BST_CHECKED;
+        if (checked != view.speed_limiter_checked) {
+            SendMessageW(window.speed_use_check, BM_SETCHECK,
+                         view.speed_limiter_checked ? BST_CHECKED
+                                                    : BST_UNCHECKED, 0);
+            detail::progress_enable_speed_controls(
+                &window, view.speed_limiter_checked);
+        }
+    }
+    if (window.speed_limit_edit && GetFocus() != window.speed_limit_edit)
+        detail::progress_write_text(window.speed_limit_edit,
+                                    view.speed_limit_text);
+    // "Options on completion" tab: the Save To field is read-only, the
+    // checkbox/combo states only follow snapshots and never while focused.
+    detail::progress_write_text(window.options_save_edit, view.save_path_text);
+    detail::progress_check_button(window.options_show_check,
+                                  view.show_dialog_checked);
+    detail::progress_check_button(window.options_exit_check,
+                                  view.exit_app_checked);
+    detail::progress_check_button(window.options_power_check,
+                                  view.power_action !=
+                                      completion_actions::PowerAction::none);
+    detail::progress_select_power(window.options_power_combo,
+                                  view.power_action);
+    detail::progress_check_button(window.options_force_check,
+                                  view.force_checked);
+    window.completion_open_file = detail::to_wide(view.completion_open_file);
+    detail::progress_enable_completion_controls(&window);
     detail::progress_write_text(window.eta_value, view.eta_text);
     detail::progress_write_text(window.resume_value, view.resume_text);
     if (window.bar && IsWindow(window.bar)) {

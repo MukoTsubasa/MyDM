@@ -95,7 +95,9 @@ class NativePopupSourceTests(unittest.TestCase):
         main = (ROOT / "native" / "main.cpp").read_text(encoding="utf-8")
         self.assertIn("popup_geometry::completion_popup(", main)
         self.assertNotIn("dialog_layout::fit(popup, nullptr, 480, 265, 96)", main)
-        self.assertIn("dialog_layout::fit(popup, nullptr, 480, 265, dpi)", main)
+        # The stacked Address / "The file saved as" rows need a taller
+        # client than the original 265 (completion-popup layout parity).
+        self.assertIn("dialog_layout::fit(popup, nullptr, 480, 285, dpi)", main)
 
     def test_file_info_and_progress_share_activation(self):
         dialogs = (ROOT / "native" / "ui_dialogs.h").read_text(encoding="utf-8")
