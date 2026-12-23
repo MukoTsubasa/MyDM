@@ -2229,10 +2229,22 @@ inline LRESULT CALLBACK flat_progress_proc(HWND hwnd, UINT msg, WPARAM wparam,
     if (msg == WM_ERASEBKGND) return 1;
     if (msg == WM_PAINT) {
         PAINTSTRUCT paint{};
-        HDC dc = BeginPaint(hwnd, &paint);
-        if (!dc) return 0;
+        HDC target = BeginPaint(hwnd, &paint);
+        if (!target) return 0;
         RECT rect{};
         GetClientRect(hwnd, &rect);
+        HDC dc = CreateCompatibleDC(target);
+        HBITMAP buffer =
+            dc ? CreateCompatibleBitmap(target, rect.right, rect.bottom) : nullptr;
+        HGDIOBJ old_buffer = nullptr;
+        if (dc && buffer) {
+            old_buffer = SelectObject(dc, buffer);
+        } else {
+            if (dc) DeleteDC(dc);
+            if (buffer) DeleteObject(buffer);
+            dc = target;
+            buffer = nullptr;
+        }
         auto colors = native_theme_controls::palette(
             native_theme_controls::current_dark(hwnd));
         HBRUSH track = CreateSolidBrush(RGB(0xe6, 0xe6, 0xe6));
@@ -2260,6 +2272,12 @@ inline LRESULT CALLBACK flat_progress_proc(HWND hwnd, UINT msg, WPARAM wparam,
         HBRUSH edge = CreateSolidBrush(colors.edge);
         FrameRect(dc, &rect, edge);
         DeleteObject(edge);
+        if (dc != target) {
+            BitBlt(target, 0, 0, rect.right, rect.bottom, dc, 0, 0, SRCCOPY);
+            if (old_buffer) SelectObject(dc, old_buffer);
+            DeleteDC(dc);
+        }
+        if (buffer) DeleteObject(buffer);
         EndPaint(hwnd, &paint);
         return 0;
     }
@@ -2267,8 +2285,11 @@ inline LRESULT CALLBACK flat_progress_proc(HWND hwnd, UINT msg, WPARAM wparam,
 }
 
 // WS_MINIMIZEBOX gives the progress window a minimize button beside close.
+// WS_CLIPCHILDREN keeps parent background/frame paints from covering the
+// child controls (the full-client WM_PAINT fill only paints uncovered areas).
 constexpr DWORD kProgressStyle = WS_POPUPWINDOW | WS_DLGFRAME | WS_CLIPSIBLINGS |
-                                 WS_SYSMENU | WS_MINIMIZEBOX | WS_THICKFRAME;
+                                 WS_CLIPCHILDREN | WS_SYSMENU | WS_MINIMIZEBOX |
+                                 WS_THICKFRAME;
 
 // The presenter sizes describe the client. Allow the connections list to
 // shrink on smaller monitors, keeping its header and first rows accessible.
@@ -2710,6 +2731,7 @@ inline LRESULT CALLBACK progress_proc(HWND hwnd, UINT msg, WPARAM wparam,
         window->slot_list = control(WC_LISTVIEWW, L"", WS_TABSTOP | LVS_REPORT | LVS_SINGLESEL,
                                     kProgSlotList, WS_EX_CLIENTEDGE);
         if (window->slot_list) {
+            ListView_SetExtendedListViewStyle(window->slot_list, LVS_EX_DOUBLEBUFFER);
             const wchar_t* cols[] = {L"N.", L"Downloaded", L"Info"};
             for (int i = 0; i < 3; ++i) {
                 LVCOLUMNW column{};

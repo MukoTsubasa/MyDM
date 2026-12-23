@@ -107,6 +107,9 @@ class NativePopupSourceTests(unittest.TestCase):
         self.assertIn("activate_owned_window(window.hwnd)", dialogs2)
         # Owned top-level windows, never children of the main GUI.
         self.assertIn("kProgressStyle = WS_POPUPWINDOW", dialogs2)
+        progress_style = dialogs2.split("kProgressStyle =", 1)[1].split(";", 1)[0]
+        # Parent full-client fills must not paint over child controls.
+        self.assertIn("WS_CLIPCHILDREN", progress_style)
         self.assertIn('L"MyDMNativeFileInfoDialog"', dialogs)
         # Modeless progress keeps the main window enabled.
         show = dialogs2.split("inline bool show_progress_dialog", 1)[1]
