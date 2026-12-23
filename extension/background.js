@@ -1006,44 +1006,6 @@ async function cookieHeader(url) {
   } catch (e) { return ''; }
 }
 
-let notificationsPermission = 'unknown'; // 'unknown' | 'granted' | 'denied'
-
-async function ensureNotificationsPermission() {
-  if (notificationsPermission === 'granted') return true;
-  if (notificationsPermission === 'denied') return false;
-  let granted = false;
-  try {
-    const perms = chrome.permissions;
-    if (perms && typeof perms.request === 'function') {
-      granted = await new Promise((resolve) => {
-        let settled = false;
-        const done = (ok) => { if (!settled) { settled = true; resolve(!!ok); } };
-        try {
-          const maybe = perms.request({ permissions: ['notifications'] }, done);
-          if (maybe && typeof maybe.then === 'function') {
-            maybe.then((ok) => done(ok), () => done(false));
-          }
-        } catch (e) { done(false); }
-      });
-    }
-  } catch (e) { granted = false; }
-  notificationsPermission = granted ? 'granted' : 'denied';
-  return granted;
-}
-
-async function notify(message) {
-  try {
-    if (!(await ensureNotificationsPermission())) return;
-    if (!chrome.notifications || typeof chrome.notifications.create !== 'function') return;
-    await chrome.notifications.create({
-      type: 'basic',
-      iconUrl: chrome.runtime.getURL('icons/icon48.png'),
-      title: 'MyDM',
-      message
-    });
-  } catch (e) { /* optional */ }
-}
-
 async function checkIncognitoAccess() {
   let allowed = false;
   try {
@@ -1166,7 +1128,6 @@ async function enqueueManual(options) {
     manual: !ev
   });
   const result = await postToApp('enqueue', dto);
-  if (result && result.ok) await notify('Queued in MyDM');
   return result;
 }
 
@@ -1366,7 +1327,6 @@ chrome.downloads.onDeterminingFilename.addListener((download, suggest) => {
           await chrome.downloads.cancel(download.id);
           await chrome.downloads.erase({ id: download.id });
         } catch (e) { /* already finished */ }
-        await notify('Download handed to MyDM');
       } finally {
         if (shelfHidden) await setDownloadsShelf(true);
       }

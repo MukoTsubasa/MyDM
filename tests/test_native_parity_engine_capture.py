@@ -129,6 +129,32 @@ class CaptureMetadataPersistenceTests(unittest.TestCase):
         self.assertIn('store.add_capture(row, capture.capture_id,',
                       enqueue)
 
+    def test_enqueue_uses_prompt_helper_while_manifest_stays_silent(self):
+        host = function(source(), "std::string native_message(")
+        action = host[host.index('if (action != "enqueue")'):]
+        manifest = block(action, "if (capture_looks_like_manifest(source))",
+                         "return persist_capture_with_prompt")
+        self.assertIn("enqueue_manifest_capture(store, profile, source",
+                      manifest)
+        self.assertIn('\\"taskId\\":', manifest)
+        self.assertIn('\\"accepted_for_display\\":false', manifest)
+        self.assertNotIn("prompt_required", manifest)
+        self.assertIn(
+            "return persist_capture_with_prompt(store, profile, source, true, prefix);",
+            action)
+
+    def test_prompt_acks_use_task_id_without_duplicating_echoed_id(self):
+        text = source()
+        self.assertNotIn('\\"ok\\":true,\\"id\\":', text)
+        helper = function(text, "std::string persist_capture_with_prompt(")
+        self.assertEqual(
+            helper.count('\\"ok\\":true,\\"taskId\\":'), 3)
+        host = function(text, "std::string native_message(")
+        file_info = block(host, 'if (action == "fileInfo")',
+                          'if (action == "streamSizes")')
+        self.assertIn('return prefix + "\\"ok\\":true,\\"taskId\\":"',
+                      file_info)
+
     def test_capture_sync_enablement_is_independent_of_file_info(self):
         host = function(source(), "std::string native_message(")
         sync = block(host, 'if (action == "sync")', 'if (action == "status"')
@@ -299,8 +325,8 @@ class IsolatedNativeHostTests(unittest.TestCase):
     def jobs(self):
         with closing(sqlite3.connect(self.db)) as connection:
             return connection.execute(
-                "SELECT capture_id,status,size,threads FROM native_jobs "
-                "ORDER BY id").fetchall()
+                "SELECT capture_id,status,size,threads,prompt_kind "
+                "FROM native_jobs ORDER BY id").fetchall()
 
     def test_sync_enabled_is_independent_of_file_info(self):
         self.host([{"id": 1, "action": "ping"}])
@@ -333,14 +359,21 @@ class IsolatedNativeHostTests(unittest.TestCase):
         ])
         self.assertTrue(first["ok"] and second["ok"] and file_info["ok"],
                         (first, second, file_info))
-        # Idempotent capture: one row, both acks name it.
+        # Default settings prompt: both enqueue and fileInfo persist an
+        # awaiting placeholder and acknowledge it as persisted, while the
+        # duplicate captureId resolves to the same job.
+        for answer in (first, second, file_info):
+            self.assertTrue(answer["accepted_for_display"], answer)
+            self.assertTrue(answer["download_persisted"], answer)
+            self.assertTrue(answer["prompt_required"], answer)
         self.assertEqual(first["taskId"], second["taskId"])
         self.assertTrue(file_info["prompt_required"], file_info)
         self.assertEqual(self.jobs(), [
-            ("engine-size-id", "queued", 4242, 5),
-            ("", "awaiting", 777, 5),
+            ("engine-size-id", "awaiting", 4242, 5, "file_info"),
+            ("", "awaiting", 777, 5, "file_info"),
         ])
-        # Without a saved setting the engine default (8) applies.
+        # Without a saved setting the engine default (8) applies and the
+        # default-on prompt still awaits the user.
         self.clear_setting("threads")
         default, = self.host([
             {"id": 5, "action": "enqueue",
@@ -349,8 +382,26 @@ class IsolatedNativeHostTests(unittest.TestCase):
              "filename": "default.bin"},
         ])
         self.assertTrue(default["ok"], default)
+        self.assertTrue(default["prompt_required"], default)
         self.assertEqual(self.jobs()[-1],
-                         ("engine-default-threads", "queued", 0, 8))
+                         ("engine-default-threads", "awaiting", 0, 8,
+                          "file_info"))
+        # Explicit show_file_info=0 keeps the silent bypass: queued row and
+        # accepted_for_display=false without a prompt marker.
+        self.settings(show_file_info="0")
+        bypass, = self.host([
+            {"id": 6, "action": "enqueue",
+             "captureId": "engine-bypass-threads",
+             "url": "https://example.test/bypass.bin",
+             "filename": "bypass.bin", "fileSize": 99},
+        ])
+        self.assertTrue(bypass["ok"], bypass)
+        self.assertFalse(bypass["accepted_for_display"], bypass)
+        self.assertTrue(bypass["download_persisted"], bypass)
+        self.assertNotIn("prompt_required", bypass)
+        self.assertTrue(bypass["taskId"])
+        self.assertEqual(self.jobs()[-1],
+                         ("engine-bypass-threads", "queued", 99, 8, ""))
 
 
 if __name__ == "__main__":

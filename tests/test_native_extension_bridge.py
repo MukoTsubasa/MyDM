@@ -28,7 +28,9 @@ class NativeExtensionBridgeTests(unittest.TestCase):
             self.assertEqual(reply["filename"], "café.bin")
             db = pathlib.Path(temp) / "MyDM/native-preview.sqlite3"
             with closing(sqlite3.connect(db)) as conn:
-                rows = conn.execute("SELECT capture_id,origin,filename,url FROM native_jobs"
-                                    ).fetchall()
-            self.assertEqual(rows, [(reply["captureId"], "captured", "café.bin",
-                                     "https://example.invalid/file.bin")])
+                rows = conn.execute(
+                    "SELECT capture_id,origin,filename,url,status,prompt_kind "
+                    "FROM native_jobs").fetchall()
+            self.assertEqual(rows, [(
+                reply["captureId"], "captured", "café.bin",
+                "https://example.invalid/file.bin", "awaiting", "file_info")])

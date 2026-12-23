@@ -927,6 +927,7 @@ struct ProgressWindow {
     ProgressPresenter presenter;
     ProgressDialogInput input;
     ProgressView last_view;
+    ULONGLONG last_refresh_tick = 0;
     int span_width = 1;
     HWND labels[6]{};
     HWND url_edit = nullptr;
@@ -2139,19 +2140,34 @@ inline LRESULT CALLBACK segment_bar_proc(HWND hwnd, UINT msg, WPARAM wparam,
         auto* window = reinterpret_cast<ProgressWindow*>(
             GetWindowLongPtrW(hwnd, GWLP_USERDATA));
         PAINTSTRUCT paint{};
-        HDC dc = BeginPaint(hwnd, &paint);
+        HDC target = BeginPaint(hwnd, &paint);
+        if (!target) return 0;
         RECT rect{};
         GetClientRect(hwnd, &rect);
+        HDC dc = CreateCompatibleDC(target);
+        HBITMAP buffer =
+            dc ? CreateCompatibleBitmap(target, rect.right, rect.bottom) : nullptr;
+        HGDIOBJ old_buffer = nullptr;
+        if (dc && buffer) {
+            old_buffer = SelectObject(dc, buffer);
+        } else {
+            if (dc) DeleteDC(dc);
+            if (buffer) DeleteObject(buffer);
+            dc = target;
+            buffer = nullptr;
+        }
         auto colors = native_theme_controls::palette(
             native_theme_controls::current_dark(hwnd));
         HBRUSH bg = CreateSolidBrush(colors.bg);
         FillRect(dc, &rect, bg);
-        DeleteObject(bg);
+        // Each worker slice is a blue two-tone block (lighter top half,
+        // darker bottom half) with a 1px red start-position divider.
+        HBRUSH light = CreateSolidBrush(RGB(0x28, 0x90, 0xe8));
+        HBRUSH deep = CreateSolidBrush(RGB(0x0d, 0x5c, 0xb0));
+        HBRUSH red = CreateSolidBrush(RGB(0xd9, 0x2b, 0x2b));
         RECT inner = rect;
         InflateRect(&inner, -1, -1);
         if (window && inner.right > inner.left && inner.bottom > inner.top) {
-            // Each worker slice is a blue two-tone block (lighter top half,
-            // darker bottom half) with a 1px red start-position divider.
             const int width = (std::max)(1, int(inner.right - inner.left));
             const int middle = (inner.top + inner.bottom) / 2;
             for (const SegmentSpan& span : window->last_view.spans) {
@@ -2160,16 +2176,10 @@ inline LRESULT CALLBACK segment_bar_proc(HWND hwnd, UINT msg, WPARAM wparam,
                 if (x1 <= x0) x1 = x0 + 1;
                 RECT top{x0, inner.top, x1, middle};
                 RECT bottom{x0, middle, x1, inner.bottom};
-                HBRUSH light = CreateSolidBrush(RGB(0x28, 0x90, 0xe8));
                 FillRect(dc, &top, light);
-                DeleteObject(light);
-                HBRUSH deep = CreateSolidBrush(RGB(0x0d, 0x5c, 0xb0));
                 FillRect(dc, &bottom, deep);
-                DeleteObject(deep);
                 RECT divider{x0, inner.top, x0 + 1, inner.bottom};
-                HBRUSH red = CreateSolidBrush(RGB(0xd9, 0x2b, 0x2b));
                 FillRect(dc, &divider, red);
-                DeleteObject(red);
             }
         }
         if (window) {
@@ -2177,6 +2187,16 @@ inline LRESULT CALLBACK segment_bar_proc(HWND hwnd, UINT msg, WPARAM wparam,
             FrameRect(dc, &rect, edge);
             DeleteObject(edge);
         }
+        DeleteObject(red);
+        DeleteObject(deep);
+        DeleteObject(light);
+        DeleteObject(bg);
+        if (dc != target) {
+            BitBlt(target, 0, 0, rect.right, rect.bottom, dc, 0, 0, SRCCOPY);
+            if (old_buffer) SelectObject(dc, old_buffer);
+            DeleteDC(dc);
+        }
+        if (buffer) DeleteObject(buffer);
         EndPaint(hwnd, &paint);
         return 0;
     }
@@ -2197,8 +2217,8 @@ inline bool ensure_segment_bar_class() {
     return registered;
 }
 
-// Overall progress: flat vivid-green fill over a crisp track with a 1px
-// EDGE frame, replacing the Aero shimmer of the stock progress bar.
+// Overall progress: flat blue fill over a crisp track with a 1px EDGE frame,
+// replacing the Aero shimmer of the stock progress bar.
 inline LRESULT CALLBACK flat_progress_proc(HWND hwnd, UINT msg, WPARAM wparam,
                                           LPARAM lparam, UINT_PTR id,
                                           DWORD_PTR) {
@@ -2233,9 +2253,9 @@ inline LRESULT CALLBACK flat_progress_proc(HWND hwnd, UINT msg, WPARAM wparam,
             fill.right = fill.left +
                 MulDiv(fill.right - fill.left, fraction, span);
         if (span > 0 && fill.right > fill.left && fill.bottom > fill.top) {
-            HBRUSH green = CreateSolidBrush(RGB(0x10, 0xa3, 0x2c));
-            FillRect(dc, &fill, green);
-            DeleteObject(green);
+            HBRUSH blue = CreateSolidBrush(RGB(0x23, 0x74, 0xb8));
+            FillRect(dc, &fill, blue);
+            DeleteObject(blue);
         }
         HBRUSH edge = CreateSolidBrush(colors.edge);
         FrameRect(dc, &rect, edge);
@@ -2364,7 +2384,7 @@ inline void progress_layout(HWND hwnd, ProgressWindow* window) {
     place(window->segment_bar, margin, px(298) + offset, width, px(16));
     const int list_y = px(322) + offset;
     place(window->slot_list, margin, list_y, width, client.bottom - margin - list_y);
-    if (window->segment_bar) InvalidateRect(window->segment_bar, nullptr, TRUE);
+    if (window->segment_bar) InvalidateRect(window->segment_bar, nullptr, FALSE);
 }
 
 // Tab strip index -> logical page id: 0 = Download status grid, 1 = Speed
@@ -2550,6 +2570,7 @@ inline LRESULT CALLBACK progress_proc(HWND hwnd, UINT msg, WPARAM wparam,
         return DefWindowProcW(hwnd, msg, wparam, lparam);
     }
     if (!window) return DefWindowProcW(hwnd, msg, wparam, lparam);
+    if (msg == WM_ERASEBKGND) return 1;
     if (msg == WM_ACTIVATE && LOWORD(wparam) == WA_INACTIVE) {
         // The progress window is a peer, not an owner: when another window
         // (the main GUI, or any app) takes activation, drop behind it instead
@@ -2715,6 +2736,15 @@ inline LRESULT CALLBACK progress_proc(HWND hwnd, UINT msg, WPARAM wparam,
     if (msg == WM_PAINT) {
         PAINTSTRUCT paint{};
         HDC dc = BeginPaint(hwnd, &paint);
+        if (dc) {
+            // Erase is suppressed, so repaint the full client before the frame.
+            RECT client{};
+            GetClientRect(hwnd, &client);
+            HBRUSH background = CreateSolidBrush(native_theme_controls::palette(
+                native_theme_controls::current_dark(hwnd)).bg);
+            FillRect(dc, &client, background);
+            DeleteObject(background);
+        }
         if (dc && window->info_frame.right > window->info_frame.left) {
             HBRUSH edge = CreateSolidBrush(native_theme_controls::palette(
                 native_theme_controls::current_dark(hwnd)).edge);
@@ -2841,27 +2871,43 @@ inline void progress_write_text(HWND control, const std::string& text) {
 inline void progress_rebuild_slot_rows(ProgressWindow* window,
                                        const ProgressView& view) {
     if (!window->slot_list || !IsWindow(window->slot_list)) return;
-    ListView_DeleteAllItems(window->slot_list);
-    for (size_t i = 0; i < view.slot_rows.size(); ++i) {
+    HWND list = window->slot_list;
+    auto set_cell = [list](int row, int sub, const std::wstring& text) {
+        std::wstring current(512, L'\0');
+        LVITEMW query{};
+        query.mask = LVIF_TEXT;
+        query.iItem = row;
+        query.iSubItem = sub;
+        query.pszText = current.data();
+        query.cchTextMax = static_cast<int>(current.size());
+        LRESULT length = SendMessageW(list, LVM_GETITEMTEXTW,
+                                      static_cast<WPARAM>(row),
+                                      reinterpret_cast<LPARAM>(&query));
+        current.resize(length > 0 ? static_cast<size_t>(length) : 0);
+        if (current == text) return;
+        std::wstring value = text;
+        LVITEMW set{};
+        set.iSubItem = sub;
+        set.pszText = value.data();
+        SendMessageW(list, LVM_SETITEMTEXTW, static_cast<WPARAM>(row),
+                     reinterpret_cast<LPARAM>(&set));
+    };
+    const int wanted = static_cast<int>(view.slot_rows.size());
+    while (ListView_GetItemCount(list) > wanted)
+        ListView_DeleteItem(list, ListView_GetItemCount(list) - 1);
+    const int existing = ListView_GetItemCount(list);
+    for (int i = existing; i < wanted; ++i) {
+        std::wstring number = std::to_wstring(i + 1);
         LVITEMW item{};
         item.mask = LVIF_TEXT;
-        item.iItem = static_cast<int>(i);
-        std::wstring number = std::to_wstring(i + 1);
+        item.iItem = i;
         item.pszText = number.data();
-        ListView_InsertItem(window->slot_list, &item);
-        auto set_sub = [&](int sub, const std::string& value) {
-            std::wstring wide = to_wide(value);
-            LVITEMW sub_item{};
-            sub_item.mask = LVIF_TEXT;
-            sub_item.iItem = static_cast<int>(i);
-            sub_item.iSubItem = sub;
-            sub_item.pszText = wide.data();
-            SendMessageW(window->slot_list, LVM_SETITEMTEXTW,
-                         static_cast<WPARAM>(i),
-                         reinterpret_cast<LPARAM>(&sub_item));
-        };
-        set_sub(1, format_size_display(view.slot_rows[i].amount));
-        set_sub(2, view.slot_rows[i].info);
+        ListView_InsertItem(list, &item);
+    }
+    for (int i = 0; i < wanted; ++i) {
+        set_cell(i, 0, std::to_wstring(i + 1));
+        set_cell(i, 1, to_wide(format_size_display(view.slot_rows[i].amount)));
+        set_cell(i, 2, to_wide(view.slot_rows[i].info));
     }
 }
 
@@ -3548,6 +3594,7 @@ inline bool show_progress_dialog(HWND parent, ProgressWindow& window,
         if (details_changed) detail::progress_apply_details_visibility(&window);
         window.visible = true;
         ui_dialogs::detail::activate_owned_window(window.hwnd);
+        window.last_refresh_tick = 0;
         return refresh_progress_window(window, input.initial);
     }
     const SIZE size = detail::progress_outer_size(input.details_visible, dpi_for_window(parent));
@@ -3557,7 +3604,8 @@ inline bool show_progress_dialog(HWND parent, ProgressWindow& window,
     // button. No owner: an owned window is always kept above its owner, which
     // is exactly what made it sit over the main GUI even when maximized.
     HWND dialog = CreateWindowExW(
-        WS_EX_APPWINDOW, L"MyDMNativeProgressDialog", L"Download status",
+        WS_EX_APPWINDOW | WS_EX_COMPOSITED, L"MyDMNativeProgressDialog",
+        L"Download status",
         detail::kProgressStyle, x, y, size.cx, size.cy, nullptr, nullptr,
         GetModuleHandleW(nullptr), &window);
     if (!dialog) return false;
@@ -3570,6 +3618,7 @@ inline bool show_progress_dialog(HWND parent, ProgressWindow& window,
         native_theme_controls::current_dark(parent));
     window.visible = true;
     ui_dialogs::detail::activate_owned_window(dialog);
+    window.last_refresh_tick = 0;
     return refresh_progress_window(window, input.initial);
 }
 
@@ -3579,6 +3628,12 @@ inline bool show_progress_dialog(HWND parent, ProgressWindow& window,
 inline bool refresh_progress_window(ProgressWindow& window,
                                     const ProgressSnapshot& snapshot) {
     if (!window.hwnd || !IsWindow(window.hwnd)) return false;
+    const ULONGLONG now = GetTickCount64();
+    const bool completed = snapshot.status == "completed";
+    if (window.last_refresh_tick != 0 &&
+        now - window.last_refresh_tick < 100 && !completed)
+        return true;
+    window.last_refresh_tick = now;
     int bar_width = 700;
     if (window.segment_bar && IsWindow(window.segment_bar)) {
         RECT rect{};
@@ -3649,7 +3704,7 @@ inline bool refresh_progress_window(ProgressWindow& window,
     detail::progress_write_text(window.threads_label, view.threads_label);
     detail::progress_rebuild_slot_rows(&window, view);
     if (window.segment_bar && IsWindow(window.segment_bar))
-        InvalidateRect(window.segment_bar, nullptr, TRUE);
+        InvalidateRect(window.segment_bar, nullptr, FALSE);
     if (view.finished)
         PostMessageW(window.hwnd, WM_CLOSE, 0, 0);  // hides, like withdraw
     return true;

@@ -453,10 +453,12 @@ inline DuplicateOutcome apply_duplicate_choice(const DuplicateDecision& d,
 // Capture prompt decision (show_file_info / FileInfoDialog / _add_capture)
 // ---------------------------------------------------------------------------
 
-// file_info: explicit in-page button (/file-info) or a manual refresh-offer
-// separation; only this channel can prompt.
-// direct_enqueue: observed takeover, manual context-menu, bulk and HLS
-// media (/enqueue, /media, /batch) -- always auto-accepted by the engine.
+// file_info: explicit in-page button (/file-info), native /enqueue captures
+// (persist_capture_with_prompt), or a manual refresh-offer separation; only
+// this channel can prompt.
+// direct_enqueue: legacy pure-model channel for observed takeover, manual
+// context-menu, bulk and HLS media -- always auto-accepted by the model.
+// Native /media and /batch remain silent direct enqueues.
 enum class CaptureChannel { file_info, direct_enqueue };
 enum class CapturePromptAction { prompt_required, auto_accept_start, auto_reject };
 enum class CaptureRejectReason {

@@ -4727,9 +4727,11 @@ struct App {
         EnableWindow(open, row && row->status == L"completed");
         EnableWindow(folder_button, row != nullptr);
         EnableWindow(remove, can_remove_selection());
-        EnableWindow(pause, running);
+        EnableWindow(pause, row && !row->legacy &&
+            (running || row->status == L"queued"));
         EnableWindow(resume, row && !row->legacy && !running &&
-            (row->status == L"paused" || row->status == L"error") &&
+            (row->status == L"paused" || row->status == L"error" ||
+             row->status == L"canceled" || row->status == L"queued") &&
             active.load() < max_concurrent);
     }
     void refresh() {
@@ -5833,49 +5835,63 @@ LRESULT CALLBACK done_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
         return 0;
     }
     if (!state) return DefWindowProcW(hwnd, msg, wparam, lparam);
-    auto remember_dont_show = [&]() {
-        if (SendMessageW(GetDlgItem(hwnd, ID_DONE_DONTSHOW), BM_GETCHECK, 0, 0)
-            != BST_CHECKED) return;
-        state->app->completion_notifications = false;
-        Store native(state->app->native_path);
+    auto apply_dont_show = [](App* app, bool dont_show) {
+        if (!dont_show || !app) return;
+        app->completion_notifications = false;
+        Store native(app->native_path);
         native.set_setting("show_completion_notifications", L"0");
-        CheckMenuItem(GetMenu(state->app->window),
-                      ID_COMPLETION_NOTIFICATIONS,
-                      MF_BYCOMMAND | MF_UNCHECKED);
+        if (app->window)
+            CheckMenuItem(GetMenu(app->window), ID_COMPLETION_NOTIFICATIONS,
+                          MF_BYCOMMAND | MF_UNCHECKED);
     };
     switch (msg) {
         case WM_COMMAND:
             if (LOWORD(wparam) == ID_DONE_OPEN) {
-                ShellExecuteW(hwnd, L"open", state->path.c_str(), nullptr, nullptr,
+                std::wstring path = state->path;
+                HWND owner = state->app ? state->app->window : nullptr;
+                DestroyWindow(hwnd);
+                ShellExecuteW(owner, L"open", path.c_str(), nullptr, nullptr,
                               SW_SHOWNORMAL);
-                DestroyWindow(hwnd);
             } else if (LOWORD(wparam) == ID_OPEN_WITH) {
-                ShellExecuteW(hwnd, L"openas", state->path.c_str(), nullptr,
-                              nullptr, SW_SHOWNORMAL);
+                std::wstring path = state->path;
+                HWND owner = state->app ? state->app->window : nullptr;
                 DestroyWindow(hwnd);
+                ShellExecuteW(owner, L"openas", path.c_str(), nullptr, nullptr,
+                              SW_SHOWNORMAL);
             } else if (LOWORD(wparam) == ID_DONE_FOLDER) {
                 std::wstring folder = state->path.substr(
                     0, state->path.find_last_of(L'\\'));
-                ShellExecuteW(hwnd, L"open", folder.c_str(), nullptr, nullptr,
-                              SW_SHOWNORMAL);
+                HWND owner = state->app ? state->app->window : nullptr;
                 DestroyWindow(hwnd);
+                ShellExecuteW(owner, L"open", folder.c_str(), nullptr, nullptr,
+                              SW_SHOWNORMAL);
             } else if (LOWORD(wparam) == ID_DONE_DONTSHOW) {
                 // Footer checkbox: the choice is applied when the popup closes.
             } else if (LOWORD(wparam) == ID_DONE_VERIFY) {
                 std::wstring text = sounds_checksum::checksum_verified_text_wide(
                     utf8(state->checksum_result));
-                MessageBoxW(hwnd, text.c_str(), L"MyDM",
+                HWND owner = state->app ? state->app->window : nullptr;
+                DestroyWindow(hwnd);
+                MessageBoxW(owner, text.c_str(), L"MyDM",
                             MB_OK | MB_ICONINFORMATION);
-                DestroyWindow(hwnd);
             } else if (LOWORD(wparam) == ID_DONE_CLOSE) {
-                remember_dont_show();
+                bool dont_show =
+                    SendMessageW(GetDlgItem(hwnd, ID_DONE_DONTSHOW),
+                                 BM_GETCHECK, 0, 0) == BST_CHECKED;
+                App* app = state->app;
                 DestroyWindow(hwnd);
+                apply_dont_show(app, dont_show);
             }
             return 0;
-        case WM_CLOSE:
-            remember_dont_show();
+        case WM_CLOSE: {
+            bool dont_show =
+                SendMessageW(GetDlgItem(hwnd, ID_DONE_DONTSHOW),
+                             BM_GETCHECK, 0, 0) == BST_CHECKED;
+            App* app = state->app;
             DestroyWindow(hwnd);
+            apply_dont_show(app, dont_show);
             return 0;
+        }
         case WM_DESTROY: {
             KillTimer(hwnd, 1);
             if (state->icon) {
@@ -12675,9 +12691,91 @@ std::string enqueue_capture(Store& store, const Capture& capture,
     if (saved_row.id != id) return "could not read saved capture";
     task_id = std::to_string(id);
     filename = utf8(saved_row.filename);
+    static std::atomic<bool> gui_launch_attempted{false};
     HWND window = FindWindowW(L"MyDMNativePreview", nullptr);
-    if (window) PostMessageW(window, WM_UPDATED, 0, 0);
+    if (window) {
+        PostMessageW(window, WM_UPDATED, 0, 0);
+    } else if (!gui_launch_attempted.exchange(true)) {
+        // Bulk captures persist before the GUI window exists: launch once per
+        // process rather than spawning a mutex-blocked duplicate per capture.
+        // Nothing is running to drain the queue or show an awaiting prompt:
+        // open the GUI engine for this profile without inheriting handles.
+        wchar_t module[MAX_PATH]{};
+        DWORD count = GetModuleFileNameW(nullptr, module, MAX_PATH);
+        if (count && count < MAX_PATH) {
+            std::wstring command = L"\"" + std::wstring(module, count) + L"\"";
+            STARTUPINFOW startup{};
+            startup.cb = sizeof(startup);
+            PROCESS_INFORMATION process{};
+            if (CreateProcessW(module, command.data(), nullptr, nullptr, FALSE,
+                               0, nullptr, nullptr, &startup, &process)) {
+                CloseHandle(process.hThread);
+                CloseHandle(process.hProcess);
+            }
+        }
+    }
     return "";
+}
+
+// Persist a browser capture and build its ack. `file_info` runs the
+// show_file_info decision (awaiting placeholder before the ack, or bypass
+// auto-start); both fileInfo and enqueue use it (manifest captures stay on
+// the silent media route before reaching here). Success acks carry the job id
+// under `taskId`, leaving prefix's echoed message id as the only `id` key.
+std::string persist_capture_with_prompt(Store& store,
+                                        const std::wstring& profile,
+                                        const Json& source, bool file_info,
+                                        const std::string& prefix) {
+    Capture capture;
+    std::string error = file_info
+        ? normalize_capture(source, capture, true, false)
+        : normalize_capture(source, capture);
+    if (!error.empty())
+        return prefix + "\"ok\":false,\"error\":" + json_quote(error) + "}";
+    std::string task, filename;
+    if (!file_info) {
+        error = enqueue_capture(store, capture, profile, task, filename);
+        if (!error.empty())
+            return prefix + "\"ok\":false,\"error\":" + json_quote(error) + "}";
+        return prefix + "\"ok\":true,\"taskId\":" + json_quote(task) +
+            ",\"accepted_for_display\":false,\"download_persisted\":true,"
+            "\"filename\":" + json_quote(filename) + "}";
+    }
+    auto prompt_settings = load_prompt_settings(store);
+    ui_parity::CapturePromptDecision decision =
+        ui_parity::decide_capture_prompt(
+            make_capture_for_prompt(capture),
+            capture_prompt_service::to_ui_parity_settings(
+                prompt_settings, utf8(profile + L"\\Downloads"), true),
+            ui_parity::CaptureChannel::file_info);
+    if (decision.action == ui_parity::CapturePromptAction::auto_reject)
+        return prefix + "\"ok\":false,\"error\":\"" +
+            std::string(decision.reason ==
+                        ui_parity::CaptureRejectReason::unsupported_manifest
+                ? "stream manifests are not supported" : "invalid capture") +
+            "\"}";
+    if (decision.prompt_required()) {
+        auto acceptance = ui_parity::apply_capture_prompt_choice(
+            decision, ui_parity::CapturePromptChoice::start,
+            decision.fields);
+        auto info = capture_prompt_service::job_info_from_acceptance(
+            acceptance, static_cast<long long>(epoch_seconds()));
+        error = enqueue_capture(store, capture, profile, task, filename,
+                                true, &info);
+        if (!error.empty())
+            return prefix + "\"ok\":false,\"error\":" + json_quote(error) + "}";
+        return prefix + "\"ok\":true,\"taskId\":" + json_quote(task) +
+            ",\"accepted_for_display\":true,\"download_persisted\":true,"
+            "\"prompt_required\":true,\"filename\":" +
+            json_quote(filename) + "}";
+    }
+    // show_file_info off: Python bypass auto-starts this one download.
+    error = enqueue_capture(store, capture, profile, task, filename);
+    if (!error.empty())
+        return prefix + "\"ok\":false,\"error\":" + json_quote(error) + "}";
+    return prefix + "\"ok\":true,\"taskId\":" + json_quote(task) +
+        ",\"accepted_for_display\":false,\"download_persisted\":true,"
+        "\"filename\":" + json_quote(filename) + "}";
 }
 
 // One manifest predicate for the enqueue/media routing decision. The durable
@@ -12972,55 +13070,22 @@ std::string native_message(const Json& request, const std::wstring& db_path,
         if (!capture_id.empty()) {
             long long existing = store.find_capture(capture_id, url);
             if (existing)
-                return prefix + "\"ok\":true,\"id\":" +
+                return prefix + "\"ok\":true,\"taskId\":" +
                     json_quote(std::to_string(existing)) +
                     ",\"accepted_for_display\":false,\"download_persisted\":true}";
         }
-        // Persist-before-ack (capture_prompt_service.h): normalize the full
-        // capture (extension fileInfo payloads carry no captureId, hence
-        // require_capture_id=false), decide prompt vs bypass from the
-        // persisted show_file_info setting, and commit the placeholder row
-        // BEFORE acking. The ack never blocks on a dialog: an awaiting row
-        // is shown by the GUI's DB poll; if no GUI ever answers it simply
-        // stays awaiting (never auto-started, never silently deleted).
+        // Persist-before-ack (capture_prompt_service.h): the shared helper
+        // normalizes the full capture (extension fileInfo payloads carry no
+        // captureId, hence require_capture_id=false), decides prompt vs bypass
+        // from the persisted show_file_info setting, and commits the
+        // placeholder row BEFORE acking. The ack never blocks on a dialog: an
+        // awaiting row is shown by the GUI's DB poll; if no GUI ever answers
+        // it simply stays awaiting (never auto-started, never deleted).
         const Json* data = request.get("data");
         const Json& source =
             data && data->type == Json::Type::object ? *data : request;
-        Capture capture;
-        std::string error = normalize_capture(source, capture, true, false);
-        if (!error.empty()) return fail(error);
-        auto prompt_settings = load_prompt_settings(store);
-        ui_parity::CapturePromptDecision decision =
-            ui_parity::decide_capture_prompt(
-                make_capture_for_prompt(capture),
-                capture_prompt_service::to_ui_parity_settings(
-                    prompt_settings, utf8(profile + L"\\Downloads"), true),
-                ui_parity::CaptureChannel::file_info);
-        if (decision.action == ui_parity::CapturePromptAction::auto_reject)
-            return fail(decision.reason ==
-                        ui_parity::CaptureRejectReason::unsupported_manifest
-                ? "stream manifests are not supported" : "invalid capture");
-        std::string task, filename;
-        if (decision.prompt_required()) {
-            auto acceptance = ui_parity::apply_capture_prompt_choice(
-                decision, ui_parity::CapturePromptChoice::start,
-                decision.fields);
-            auto info = capture_prompt_service::job_info_from_acceptance(
-                acceptance, static_cast<long long>(epoch_seconds()));
-            error = enqueue_capture(store, capture, profile, task, filename,
-                                    true, &info);
-            if (!error.empty()) return fail(error);
-            return prefix + "\"ok\":true,\"id\":" + json_quote(task) +
-                ",\"accepted_for_display\":true,\"download_persisted\":true,"
-                "\"prompt_required\":true,\"filename\":" +
-                json_quote(filename) + "}";
-        }
-        // show_file_info off: Python bypass auto-starts this one download.
-        error = enqueue_capture(store, capture, profile, task, filename);
-        if (!error.empty()) return fail(error);
-        return prefix + "\"ok\":true,\"id\":" + json_quote(task) +
-            ",\"accepted_for_display\":false,\"download_persisted\":true,"
-            "\"filename\":" + json_quote(filename) + "}";
+        return persist_capture_with_prompt(store, profile, source, true,
+                                           prefix);
     }
     if (action == "streamSizes") {
         std::wstring url = wide(request.string("url"));
@@ -13195,19 +13260,16 @@ std::string native_message(const Json& request, const std::wstring& db_path,
     const Json* data = request.get("data");
     if (data && data->type != Json::Type::object) return fail("invalid capture body");
     const Json& source = data && data->type == Json::Type::object ? *data : request;
-    std::string task, filename;
-    std::string error = capture_looks_like_manifest(source)
-        ? enqueue_manifest_capture(store, profile, source, task, filename)
-        : [&] {
-            Capture capture;
-            std::string result = normalize_capture(source, capture);
-            if (result.empty())
-                result = enqueue_capture(store, capture, profile, task, filename);
-            return result;
-        }();
-    if (!error.empty()) return fail(error);
-    return prefix + "\"ok\":true,\"taskId\":" + json_quote(task) +
-        ",\"filename\":" + json_quote(filename) + "}";
+    if (capture_looks_like_manifest(source)) {
+        std::string task, filename;
+        std::string error = enqueue_manifest_capture(store, profile, source,
+                                                     task, filename);
+        if (!error.empty()) return fail(error);
+        return prefix + "\"ok\":true,\"taskId\":" + json_quote(task) +
+            ",\"accepted_for_display\":false,\"download_persisted\":true,"
+            "\"filename\":" + json_quote(filename) + "}";
+    }
+    return persist_capture_with_prompt(store, profile, source, true, prefix);
 }
 int native_host() {
     HANDLE input = GetStdHandle(STD_INPUT_HANDLE);
@@ -19720,7 +19782,15 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
             if (LOWORD(wparam) == ID_PAUSE) {
                 const Row* row = app->selected();
                 if (row && !row->legacy) {
-                    app->pause_job(row->id);
+                    if (!app->pause_job(row->id)) {
+                        Store native(app->native_path);
+                        Row current = native.find(row->id);
+                        if (current.id == row->id &&
+                            (current.status == L"queued" ||
+                             current.status == L"downloading"))
+                            native.update(row->id, "paused", current.done,
+                                          current.size);
+                    }
                     app->refresh();
                 }
                 return 0;
@@ -19843,10 +19913,12 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
                 }
                 bool recycle = false;
                 Store native(app->native_path);
-                if (show_remove_confirm(hwnd, native,
-                                        int(ids.size() + history.size()),
-                                        can_delete_files, recycle) &&
-                    !app->shutdown) {
+                bool proceed = true;
+                if (can_delete_files || !history.empty())
+                    proceed = show_remove_confirm(hwnd, native,
+                                                  int(ids.size() + history.size()),
+                                                  can_delete_files, recycle);
+                if (proceed && !app->shutdown) {
                     bool failed = false;
                     for (const auto& key : history)
                         failed = !native.hide_history_entry(key) || failed;

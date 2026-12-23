@@ -103,7 +103,10 @@ function makeEnv(opts = {}) {
             } else if (state.enqueueMode === 'displayOnly') {
               ok(msg, { accepted_for_display: true, download_persisted: false });
             } else {
-              ok(msg, { taskId: 'T' + (++state.taskSeq), filename: msg.filename || 'file.bin' });
+              // Default host settings prompt: persisted awaiting placeholder.
+              ok(msg, { taskId: 'T' + (++state.taskSeq), filename: msg.filename || 'file.bin',
+                        accepted_for_display: true, download_persisted: true,
+                        prompt_required: true });
             }
             break;
           case 'media':
@@ -124,9 +127,8 @@ function makeEnv(opts = {}) {
             break;
           }
           case 'fileInfo':
-            // Simulates a duplicated JSON `id` key: after JSON.parse the id
-            // is the job id, not the messaging id echoed by the host.
-            ok(msg, { id: 'persist-1', accepted_for_display: false,
+            // The echoed message id stays under `id`; job identity is taskId.
+            ok(msg, { taskId: 'persist-1', accepted_for_display: false,
                       download_persisted: true, filename: msg.filename });
             break;
           default: ok(msg, {});
@@ -410,7 +412,7 @@ test('bulk results stay indexed to original items and count means accepted jobs'
   assert.equal(env.state.nativeRequests.filter((m) => m.action === 'batch').length, 0);
 });
 
-test('fileInfo reply with a duplicated JSON id key resolves to the persisted job', async () => {
+test('fileInfo reply resolves to the persisted job by taskId', async () => {
   const env = makeEnv();
   await env.tick();
   const res = await env.fireMessage({
@@ -419,7 +421,7 @@ test('fileInfo reply with a duplicated JSON id key resolves to the persisted job
   });
   assert.equal(res.ok, true);
   assert.equal(res.download_persisted, true);
-  assert.equal(res.id, 'persist-1');
+  assert.equal(res.taskId, 'persist-1');
 
   const fis = env.state.nativeRequests.filter((m) => m.action === 'fileInfo');
   assert.equal(fis.length, 1);
@@ -584,6 +586,26 @@ test('cold worker offline fails open and the user toggle skips before any sync',
   await toggled.tick(400);
   assert.equal(enqueues(toggled).length, 0);
   assert.equal(toggled.state.cancels.length, 0);
+});
+
+test('provesPersistedJob accepts both prompt and bypass task-id acks', async () => {
+  const env = makeEnv();
+  await env.tick();
+  const proves = vm.runInContext('provesPersistedJob', env.context);
+  assert.equal(proves({
+    ok: true, taskId: '7', accepted_for_display: true,
+    download_persisted: true, prompt_required: true
+  }), true);
+  assert.equal(proves({
+    ok: true, taskId: '8', accepted_for_display: false, download_persisted: true
+  }), true);
+  assert.equal(proves({ ok: true, taskId: '9' }), true);
+  assert.equal(proves({
+    ok: true, taskId: '10', accepted_for_display: true,
+    download_persisted: false, prompt_required: true
+  }), false);
+  assert.equal(proves({ ok: true, accepted_for_display: true,
+                        download_persisted: true, prompt_required: true }), false);
 });
 
 test('packaged generic enqueue ack is not a manual or bulk success', async () => {

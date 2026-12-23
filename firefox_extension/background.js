@@ -109,12 +109,6 @@ async function enqueue({ url, filename, referer, source }) {
     cookies: await cookiesFor(url),
     media: false
   });
-  if (result && result.ok && browser.notifications) {
-    browser.notifications.create({
-      type: 'basic', iconUrl: browser.runtime.getURL('icons/icon48.png'),
-      title: 'MyDM', message: `Queued: ${clean(filename) || new URL(url).hostname}`
-    });
-  }
   return result;
 }
 

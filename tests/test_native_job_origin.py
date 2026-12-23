@@ -102,14 +102,16 @@ class NativeJobOriginTests(unittest.TestCase):
              "filename": "file-info.bin"},
         ])
         self.assertTrue(all(answer["ok"] for answer in answers), answers)
+        self.assertTrue(answers[0]["prompt_required"], answers[0])
+        self.assertTrue(answers[1]["prompt_required"], answers[1])
         self.assertEqual(answers[0]["taskId"], answers[1]["taskId"])
         self.assertEqual(self.origins(), [
-            ("origin-id", "captured", "queued"),
+            ("origin-id", "captured", "awaiting"),
             ("", "captured", "awaiting"),
         ])
         self.cli("--recover")
         self.assertEqual(self.origins(), [
-            ("origin-id", "captured", "queued"),
+            ("origin-id", "captured", "awaiting"),
             ("", "captured", "awaiting"),
         ])
 
@@ -178,27 +180,33 @@ class NativeJobOriginTests(unittest.TestCase):
         # The normal executable cannot opt out of capture policy, even if
         # launched from a shell that used a private-host test fixture.
         self.env["MYDM_NATIVE_ALLOW_PRIVATE_HOSTS"] = "1"
-        url = f"http://127.0.0.1:{server.server_port}/captured"
+        url = f"http://127.0.0.1:{server.server_port}/captured-enqueue"
+        url_info = f"http://127.0.0.1:{server.server_port}/captured-fileinfo"
         answers = self.host([
             {"id": 1, "action": "enqueue", "captureId": "captured-private",
              "url": url, "filename": "captured.bin"},
-            {"id": 2, "action": "fileInfo", "url": url,
+            {"id": 2, "action": "fileInfo", "url": url_info,
              "filename": "file-info-private.bin"},
         ])
         self.assertTrue(all(answer["ok"] for answer in answers), answers)
+        self.assertTrue(answers[0]["prompt_required"], answers[0])
+        self.assertTrue(answers[1]["prompt_required"], answers[1])
         self.assertEqual([origin for _, origin, _ in self.origins()],
                          ["captured", "captured"])
-        # File Info is awaiting a user decision; simulate "later" in this
-        # isolated preview DB to exercise the same worker policy after restart.
+        # Both captures are awaiting a user decision; simulate "later" in
+        # this isolated preview DB to exercise the same worker policy after
+        # restart.
         with closing(sqlite3.connect(self.db)) as connection:
-            file_info_id = connection.execute(
-                "SELECT id FROM native_jobs WHERE status='awaiting'"
-            ).fetchone()[0]
+            awaiting = connection.execute(
+                "SELECT id FROM native_jobs WHERE status='awaiting' "
+                "AND prompt_kind='file_info' ORDER BY id"
+            ).fetchall()
+            self.assertEqual(len(awaiting), 2, awaiting)
             connection.execute(
-                "UPDATE native_jobs SET status='paused' WHERE id=?",
-                (file_info_id,))
+                "UPDATE native_jobs SET status='paused' "
+                "WHERE status='awaiting' AND prompt_kind='file_info'")
             connection.commit()
-        for task_id in (answers[0]["taskId"], file_info_id):
+        for task_id in (answers[0]["taskId"], answers[1]["taskId"]):
             attempt = subprocess.run(
                 [str(EXE), "--resume", str(task_id), str(self.db)],
                 env=self.env, capture_output=True, timeout=30)

@@ -171,23 +171,30 @@ class HostLauncherTests(unittest.TestCase):
 
     def test_enqueue_and_dedup_persist(self):
         url = "https://example.test/launcher.bin"
+        url_other = "https://example.test/launcher-other.bin"
         answers = self.exchange([
             {"id": 1, "action": "enqueue", "captureId": "launcher-dup",
              "url": url, "filename": "launcher.bin"},
             {"id": 2, "action": "enqueue", "captureId": "launcher-dup",
              "url": url, "filename": "launcher.bin"},
             {"id": 3, "action": "enqueue", "captureId": "launcher-other",
-             "url": url, "filename": "launcher.bin"},
+             "url": url_other, "filename": "launcher.bin"},
         ])
         self.assertTrue(all(answer["ok"] for answer in answers), answers)
+        self.assertEqual([answer["id"] for answer in answers], [1, 2, 3])
+        for answer in answers:
+            self.assertTrue(answer["accepted_for_display"], answer)
+            self.assertTrue(answer["download_persisted"], answer)
+            self.assertTrue(answer["prompt_required"], answer)
         self.assertEqual(answers[0]["taskId"], answers[1]["taskId"])
         self.assertNotEqual(answers[0]["taskId"], answers[2]["taskId"])
         with closing(sqlite3.connect(self.database())) as connection:
             rows = connection.execute(
-                "SELECT capture_id, status FROM native_jobs ORDER BY id"
+                "SELECT capture_id, status, prompt_kind FROM native_jobs "
+                "ORDER BY id"
             ).fetchall()
-        self.assertEqual(rows, [("launcher-dup", "queued"),
-                                ("launcher-other", "queued")])
+        self.assertEqual(rows, [("launcher-dup", "awaiting", "file_info"),
+                                ("launcher-other", "awaiting", "file_info")])
 
     # -- child lifecycle -------------------------------------------------
     def test_child_exit_status_is_propagated(self):

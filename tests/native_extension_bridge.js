@@ -12,6 +12,8 @@ const args = preview ? ['chrome-extension://nihibmlkjbinhokgdnchoennmdihbije/', 
 const host = spawn(process.argv[2], args, {stdio: ['pipe', 'pipe', 'inherit']});
 const exited = once(host, 'exit');
 let receive, disconnect, onMessage, capture;
+const enqueueRequests = [];
+const rawReplies = [];
 let frames = Buffer.alloc(0);
 let fallbacks = 0;
 const noopEvent = {addListener() {}};
@@ -19,7 +21,10 @@ const port = {
   onMessage: {addListener(fn) {receive = fn;}},
   onDisconnect: {addListener(fn) {disconnect = fn;}},
   postMessage(message) {
-    if (message.action === 'enqueue') capture = message;
+    if (message.action === 'enqueue') {
+      capture = message;
+      enqueueRequests.push(message);
+    }
     const payload = Buffer.from(JSON.stringify(message));
     const header = Buffer.alloc(4);
     header.writeUInt32LE(payload.length);
@@ -32,7 +37,9 @@ host.stdout.on('data', data => {
     const size = frames.readUInt32LE();
     assert.ok(size > 0 && size <= 1024 * 1024);
     if (frames.length < size + 4) return;
-    receive(JSON.parse(frames.subarray(4, size + 4).toString()));
+    const reply = JSON.parse(frames.subarray(4, size + 4).toString());
+    rawReplies.push(reply);
+    receive(reply);
     frames = frames.subarray(size + 4);
   }
 });
@@ -94,6 +101,19 @@ async function run() {
     type: 'download', url: 'https://example.invalid/file.bin', filename: 'café.bin',
   }, {tab: {url: 'https://example.invalid/page'}}, resolve));
   assert.ok(result.ok, JSON.stringify(result));
+  assert.equal(result.accepted_for_display, true);
+  assert.equal(result.download_persisted, true);
+  assert.equal(result.prompt_required, true);
+  const firstRequest = enqueueRequests[0];
+  assert.ok(firstRequest, 'enqueue request was sent');
+  const firstReply = rawReplies.find(reply =>
+    reply.id === firstRequest.id && reply.taskId !== undefined);
+  assert.ok(firstReply, JSON.stringify(rawReplies));
+  // The parsed reply must keep the echoed messaging id as `id`; the job id is
+  // carried separately under `taskId` so exact pending-request binding works.
+  assert.equal(firstReply.id, firstRequest.id);
+  assert.notEqual(String(firstReply.id), String(firstReply.taskId));
+  assert.equal(result.taskId, firstReply.taskId);
   assert.equal(capture.manual, true);
   assert.ok(capture.captureId);
   // The capture ring is written asynchronously; wait for the first entry.
@@ -112,6 +132,14 @@ async function run() {
   assert.equal(typeof status.counts.queued, 'number');
   const duplicate = await context.postToApp('enqueue', capture);
   assert.equal(duplicate.taskId, result.taskId);
+  assert.equal(duplicate.prompt_required, true);
+  assert.equal(enqueueRequests.length, 2);
+  const duplicateRequest = enqueueRequests[1];
+  const duplicateReply = rawReplies.find(reply =>
+    reply.id === duplicateRequest.id && reply.taskId !== undefined);
+  assert.ok(duplicateReply, JSON.stringify(rawReplies));
+  assert.equal(duplicateReply.id, duplicateRequest.id);
+  assert.equal(duplicateReply.taskId, result.taskId);
   if (preview) {
     const failed = await context.postToApp('unsupported', {});
     assert.equal(failed.ok, false);

@@ -2949,6 +2949,8 @@ class NativePreviewTests(unittest.TestCase):
             path.mkdir()
             env[name] = str(path)
         url = "https://example.test/browser.bin"
+        url_two = "https://example.test/two.bin"
+        url_three = "https://example.test/three/browser.bin"
         messages = [
             {"id": 1, "action": "sync"},
             {"id": 2, "action": "enqueue", "captureId": "capture-one",
@@ -2957,9 +2959,9 @@ class NativePreviewTests(unittest.TestCase):
             {"id": 3, "action": "enqueue", "captureId": "capture-one",
              "url": url, "filename": "café.bin"},
             {"id": 4, "action": "enqueue", "captureId": "capture-two",
-             "url": url, "filename": "café.bin"},
+             "url": url_two, "filename": "café.bin"},
             {"id": 5, "action": "enqueue", "captureId": "capture-three",
-             "url": url, "requestHeaders": {"Cookie": "secret"}},
+             "url": url_three, "requestHeaders": {"Cookie": "secret"}},
             {"id": 6, "action": "enqueue", "captureId": "capture-four",
              "url": "https://example.test/video.m3u8"},
             {"id": 7, "action": "enqueue", "captureId": "capture-five",
@@ -2993,19 +2995,30 @@ class NativePreviewTests(unittest.TestCase):
         self.assertEqual(answers[0]["blocked_sites"], [])
         self.assertEqual(answers[0]["blocked_urls"], [])
         self.assertTrue(all(answer["ok"] for answer in answers[1:5]))
+        # Default show_file_info=true: enqueue persists an awaiting
+        # placeholder and acks with the job id plus prompt markers.
+        for answer in answers[1:5]:
+            self.assertTrue(answer["accepted_for_display"], answer)
+            self.assertTrue(answer["download_persisted"], answer)
+            self.assertTrue(answer["prompt_required"], answer)
         self.assertEqual(answers[1]["taskId"], answers[2]["taskId"])
         self.assertNotEqual(answers[1]["taskId"], answers[3]["taskId"])
         self.assertEqual(answers[1]["filename"], "café.bin")
         self.assertEqual(answers[3]["filename"], "café (1).bin")
         self.assertEqual(answers[4]["filename"], "browser.bin")
-        # answers[5] is the .m3u8 enqueue, now routed to media and accepted;
-        # an invalid URL and a non-manifest media action still fail.
+        # answers[5] is the .m3u8 enqueue, still routed to the silent media
+        # path with taskId (no prompt); an invalid URL and a non-manifest
+        # media action still fail.
         self.assertTrue(answers[5]["ok"])
+        self.assertFalse(answers[5]["accepted_for_display"])
+        self.assertTrue(answers[5]["download_persisted"])
+        self.assertNotIn("prompt_required", answers[5])
+        self.assertTrue(answers[5]["taskId"])
         self.assertTrue(all(not answer["ok"] for answer in answers[6:]))
         db = pathlib.Path(env["LOCALAPPDATA"]) / "MyDM" / "native-preview.sqlite3"
         with closing(sqlite3.connect(db)) as conn:
             rows = conn.execute(
-                "SELECT capture_id,filename,path,status,headers "
+                "SELECT capture_id,filename,path,status,headers,prompt_kind "
                 "FROM native_jobs ORDER BY id"
             ).fetchall()
         self.assertEqual(len(rows), 4)
@@ -3013,7 +3026,9 @@ class NativePreviewTests(unittest.TestCase):
                          ["capture-one", "capture-two", "capture-three",
                           "capture-four"])
         self.assertEqual([row[3] for row in rows],
-                         ["queued", "queued", "queued", "queued"])
+                         ["awaiting", "awaiting", "awaiting", "queued"])
+        self.assertEqual([row[5] for row in rows],
+                         ["file_info", "file_info", "file_info", ""])
         # A Cookie header is not replayed; only the dedicated cookies field is.
         self.assertEqual(rows[2][4], "")
         self.assertTrue(all(not pathlib.Path(row[2]).exists() for row in rows))
@@ -3032,6 +3047,45 @@ class NativePreviewTests(unittest.TestCase):
         answer = json.loads(launched.stdout[4:4 + length])
         self.assertEqual(answer["id"], "manifest")
         self.assertTrue(answer["ok"])
+
+    def test_native_host_enqueue_show_file_info_off_bypasses_prompt(self):
+        env = os.environ.copy()
+        for name in ("APPDATA", "LOCALAPPDATA", "USERPROFILE"):
+            path = pathlib.Path(self.temp.name) / ("bypass-" + name)
+            path.mkdir()
+            env[name] = str(path)
+        db = pathlib.Path(env["LOCALAPPDATA"]) / "MyDM" / "native-preview.sqlite3"
+
+        def ask(message):
+            data = json.dumps(message).encode("utf-8")
+            proc = subprocess.run(
+                (str(EXE), "--native-host"),
+                input=struct.pack("<I", len(data)) + data,
+                capture_output=True, timeout=20, env=env, check=False)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            (length,) = struct.unpack("<I", proc.stdout[:4])
+            return json.loads(proc.stdout[4:4 + length])
+
+        self.assertTrue(ask({"id": 1, "action": "sync"})["ok"])
+        with closing(sqlite3.connect(db)) as conn:
+            conn.execute(
+                "INSERT OR REPLACE INTO native_settings(key,value) VALUES(?,?)",
+                ("show_file_info", "0"))
+            conn.commit()
+        answer = ask({"id": 2, "action": "enqueue",
+                      "captureId": "bypass-capture",
+                      "url": "https://example.test/bypass.bin",
+                      "filename": "bypass.bin"})
+        self.assertTrue(answer["ok"], answer)
+        self.assertTrue(answer["download_persisted"], answer)
+        self.assertFalse(answer["accepted_for_display"], answer)
+        self.assertNotIn("prompt_required", answer)
+        self.assertTrue(answer["taskId"])
+        with closing(sqlite3.connect(db)) as conn:
+            row = conn.execute(
+                "SELECT status,prompt_kind FROM native_jobs WHERE capture_id=?",
+                ("bypass-capture",)).fetchone()
+        self.assertEqual(row, ("queued", ""))
 
     def test_native_host_uses_mime_for_extensionless_capture(self):
         env = os.environ.copy()
@@ -3056,8 +3110,10 @@ class NativePreviewTests(unittest.TestCase):
         db = pathlib.Path(env["LOCALAPPDATA"]) / "MyDM" / "native-preview.sqlite3"
         with closing(sqlite3.connect(db)) as conn:
             names = conn.execute(
-                "SELECT filename FROM native_jobs ORDER BY id").fetchall()
-        self.assertEqual(names, [("get.pdf",), ("download.png",)])
+                "SELECT filename,status,prompt_kind FROM native_jobs "
+                "ORDER BY id").fetchall()
+        self.assertEqual(names, [("get.pdf", "awaiting", "file_info"),
+                                 ("download.png", "awaiting", "file_info")])
 
     def test_native_host_resolves_empty_worker_filename_from_page_title(self):
         env = os.environ.copy()
@@ -3096,12 +3152,14 @@ class NativePreviewTests(unittest.TestCase):
         db = pathlib.Path(env["LOCALAPPDATA"]) / "MyDM" / "native-preview.sqlite3"
         with closing(sqlite3.connect(db)) as conn:
             rows = conn.execute(
-                "SELECT capture_id,filename,description FROM native_jobs ORDER BY id"
+                "SELECT capture_id,filename,description,status,prompt_kind "
+                "FROM native_jobs ORDER BY id"
             ).fetchall()
         self.assertEqual(rows, [
             ("worker-title-only", "Human Page Title - Site.mp4",
-             "Human Page Title | Site"),
-            ("worker-explicit", "Chosen Name.mp4", "Ignored Title"),
+             "Human Page Title | Site", "awaiting", "file_info"),
+            ("worker-explicit", "Chosen Name.mp4", "Ignored Title",
+             "awaiting", "file_info"),
         ])
 
     def test_native_host_replays_safe_headers_cookies_and_referer(self):
@@ -3138,15 +3196,18 @@ class NativePreviewTests(unittest.TestCase):
         (length,) = struct.unpack("<I", proc.stdout[:4])
         answer = json.loads(proc.stdout[4:4 + length])
         self.assertTrue(answer["ok"], answer)
+        self.assertTrue(answer["prompt_required"], answer)
         # Credentials are persisted for replay but never echoed to the browser.
         self.assertNotIn("headers", answer)
         self.assertNotIn("cookies", answer)
         db = pathlib.Path(env["LOCALAPPDATA"]) / "MyDM" / "native-preview.sqlite3"
         with closing(sqlite3.connect(db)) as conn:
-            job, target, headers = conn.execute(
-                "SELECT id,path,headers FROM native_jobs").fetchone()
+            job, target, headers, status, prompt_kind = conn.execute(
+                "SELECT id,path,headers,status,prompt_kind FROM native_jobs"
+            ).fetchone()
             conn.execute("UPDATE native_jobs SET status='paused' WHERE id=?", (job,))
             conn.commit()
+        self.assertEqual((status, prompt_kind), ("awaiting", "file_info"))
         self.assertIn("User-Agent: MyDM-Capture/1.0", headers)
         self.assertIn("Accept: text/plain, */*", headers)
         self.assertIn("Cookie: session=abc", headers)
@@ -3193,6 +3254,9 @@ class NativePreviewTests(unittest.TestCase):
             "method": "POST", "cookies": "k=v",
         })
         self.assertTrue(answer["ok"], answer)
+        self.assertTrue(answer["prompt_required"], answer)
+        self.assertTrue(answer["accepted_for_display"], answer)
+        self.assertTrue(answer["download_persisted"], answer)
         self.assertNotIn("cookies", answer)
         task_id = int(answer["taskId"])
 
@@ -3200,7 +3264,7 @@ class NativePreviewTests(unittest.TestCase):
                               "captureId": "bad-method", "url": "https://example.test/x",
                               "method": "PUT"})["ok"])
         # A manifest-looking enqueue is routed to the media action instead of
-        # being rejected, so it persists as a normal job.
+        # being rejected or prompted, so it persists as a silent queued job.
         manifest = ask({
             "id": 5, "action": "enqueue", "captureId": "manifest",
             "url": "https://example.test/list.m3u8",
@@ -3208,6 +3272,8 @@ class NativePreviewTests(unittest.TestCase):
         })
         self.assertTrue(manifest["ok"], manifest)
         self.assertTrue(int(manifest["taskId"]) > 0)
+        self.assertFalse(manifest["accepted_for_display"])
+        self.assertNotIn("prompt_required", manifest)
 
         answer = ask({"id": 6, "action": "batch", "items": [
             {"captureId": "batch-ok", "url": "https://example.test/one.bin"},
@@ -3240,6 +3306,15 @@ class NativePreviewTests(unittest.TestCase):
             self.assertEqual(conn.execute(
                 "SELECT count(*) FROM native_jobs WHERE capture_id LIKE 'batch-%'"
             ).fetchone()[0], 1)
+            self.assertEqual(conn.execute(
+                "SELECT status,prompt_kind FROM native_jobs WHERE capture_id=?",
+                ("alias-capture",)).fetchone(), ("awaiting", "file_info"))
+            self.assertEqual(conn.execute(
+                "SELECT status,prompt_kind FROM native_jobs WHERE capture_id=?",
+                ("manifest",)).fetchone(), ("queued", ""))
+            self.assertEqual(conn.execute(
+                "SELECT status,prompt_kind FROM native_jobs WHERE capture_id=?",
+                ("batch-ok",)).fetchone(), ("queued", ""))
 
     def test_user_agent_and_temp_dir_settings(self):
         SlowHandler.seen = []
@@ -3359,20 +3434,23 @@ class NativePreviewTests(unittest.TestCase):
         self.assertEqual(media["filename"], "master.m3u8")
 
         # fileInfo for an unknown capture now persists an awaiting
-        # placeholder BEFORE acking (download_persisted true, with id);
+        # placeholder BEFORE acking (download_persisted true, with taskId);
         # once the capture is known it reports the existing download.
         info = ask({"id": 6, "action": "fileInfo", "captureId": "fi-1",
                     "url": base + "/big.bin", "filename": "big.bin"})
         self.assertTrue(info["ok"])
         self.assertTrue(info["download_persisted"])
-        self.assertIn("id", info)
+        self.assertIn("taskId", info)
         added = ask({"id": 7, "action": "enqueue", "captureId": "fi-1",
                      "url": base + "/big.bin", "filename": "big.bin"})
         self.assertTrue(added["ok"], added)
+        self.assertTrue(added["prompt_required"], added)
+        self.assertTrue(added["accepted_for_display"], added)
+        self.assertTrue(added["download_persisted"], added)
         info = ask({"id": 8, "action": "fileInfo", "captureId": "fi-1",
                     "url": base + "/big.bin", "filename": "big.bin"})
         self.assertTrue(info["download_persisted"])
-        self.assertEqual(info["id"], added["taskId"])
+        self.assertEqual(info["taskId"], added["taskId"])
 
     def test_native_host_fileinfo_coalesces_by_url_and_sync_emits_classification(self):
         env = os.environ.copy()
@@ -3413,9 +3491,9 @@ class NativePreviewTests(unittest.TestCase):
             {"id": 4, "action": "sync"},
         ])
         self.assertTrue(first["ok"] and second["ok"] and other["ok"])
-        self.assertEqual(second["id"], first["id"],
+        self.assertEqual(second["taskId"], first["taskId"],
                          "one pending placeholder per URL")
-        self.assertNotEqual(other["id"], first["id"])
+        self.assertNotEqual(other["taskId"], first["taskId"])
         # Classification lists are part of the sync snapshot (empty by default;
         # the extension applies its built-in defaults for empty lists).
         for key in ("media_exts", "segment_exts", "manifest_exts",

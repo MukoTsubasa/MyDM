@@ -93,8 +93,8 @@ class CaptureUnificationTests(unittest.TestCase):
     def rows(self):
         with closing(sqlite3.connect(self.db)) as conn:
             return conn.execute(
-                "SELECT capture_id,filename,path,status,threads,category "
-                "FROM native_jobs ORDER BY id").fetchall()
+                "SELECT capture_id,filename,path,status,threads,category,"
+                "prompt_kind FROM native_jobs ORDER BY id").fetchall()
 
     def enqueue(self, capture_id, url, filename=None, **extra):
         message = {"id": 1, "action": "enqueue", "captureId": capture_id,
@@ -139,11 +139,16 @@ class CaptureUnificationTests(unittest.TestCase):
                   categories=json.dumps([{"name": name, "folder": folder}
                                          for name, folder in categories]))
         for index, (name, _folder) in enumerate(categories):
-            self.enqueue(f"unsafe-{index}", "https://example.test/x.bin",
-                         f"x{index}.bin", category=name)
+            answer = self.enqueue(
+                f"unsafe-{index}", f"https://example.test/x{index}.bin",
+                f"x{index}.bin", category=name)
+            self.assertTrue(answer["ok"], answer)
+            self.assertTrue(answer["prompt_required"], answer)
         paths = [norm(row[2]) for row in self.rows()]
         self.assertEqual(paths, [norm(self.root / "x0.bin"),
                                  norm(self.root / "x1.bin")])
+        self.assertEqual([row[3] for row in self.rows()],
+                         ["awaiting", "awaiting"])
 
     # -- threads ---------------------------------------------------------
     def test_threads_persist_configured_default_for_capture(self):
@@ -177,8 +182,29 @@ class CaptureUnificationTests(unittest.TestCase):
                              "idem.bin")
         second = self.enqueue("idem-1", "https://example.test/idem.bin",
                               "idem.bin")
+        for answer in (first, second):
+            self.assertTrue(answer["accepted_for_display"], answer)
+            self.assertTrue(answer["download_persisted"], answer)
+            self.assertTrue(answer["prompt_required"], answer)
         self.assertEqual(first["taskId"], second["taskId"])
-        self.assertEqual(len(self.rows()), 1)
+        rows = self.rows()
+        self.assertEqual(len(rows), 1)
+        self.assertEqual((rows[0][3], rows[0][6]), ("awaiting", "file_info"))
+
+    def test_show_file_info_off_bypasses_prompt_into_queued_job(self):
+        self.seed(download_dir=str(self.root), show_file_info="0")
+        answer = self.enqueue("bypass-1", "https://example.test/bypass.bin",
+                              "bypass.bin")
+        self.assertTrue(answer["ok"], answer)
+        self.assertFalse(answer["accepted_for_display"], answer)
+        self.assertTrue(answer["download_persisted"], answer)
+        self.assertNotIn("prompt_required", answer)
+        self.assertTrue(answer["taskId"])
+        rows = self.rows()
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0][0], "bypass-1")
+        self.assertEqual(rows[0][3], "queued")
+        self.assertEqual(rows[0][6], "")
 
     def test_self_test_and_s9_unify_hook(self):
         # The normal self-test stays green, and the S9 hook asserts the shared
@@ -206,6 +232,7 @@ class CaptureUnificationTests(unittest.TestCase):
         url = f"http://127.0.0.1:{server.server_port}/clip.mp4"
         answer = self.enqueue("loopback-1", url, "clip.mp4")
         self.assertTrue(answer["ok"], answer)
+        self.assertTrue(answer["prompt_required"], answer)
         job, path = None, None
         with closing(sqlite3.connect(self.db)) as conn:
             job, path = conn.execute(

@@ -41,6 +41,25 @@ class RemoveConfirmDialogTest(unittest.TestCase):
         self.assertIn("EnableWindow(state->files_check, "
                       "state->can_delete_files)", self.region)
 
+    def test_confirm_gate_skips_purely_incomplete_native_selection(self):
+        start = SOURCE.index('if (LOWORD(wparam) == ID_REMOVE) {')
+        end = SOURCE.index('if (LOWORD(wparam) == ID_CLEAR_HOST_PROFILES)',
+                           start)
+        remove = SOURCE[start:end]
+        # A selection with only incomplete native rows (no legacy history)
+        # must remove without confirmation and never delete files on disk.
+        self.assertIn("bool recycle = false;", remove)
+        self.assertIn("bool proceed = true;", remove)
+        self.assertIn("if (can_delete_files || !history.empty())", remove)
+        self.assertEqual(remove.count("show_remove_confirm("), 1)
+        gate = remove.index("if (can_delete_files || !history.empty())")
+        self.assertLess(remove.index("bool proceed = true;"), gate)
+        self.assertLess(gate, remove.index("show_remove_confirm("))
+        self.assertLess(remove.index("show_remove_confirm("),
+                        remove.index("if (proceed && !app->shutdown)"))
+        self.assertIn("app->pending_removals.emplace(id, recycle);", remove)
+        self.assertIn("for (const auto& key : history)", remove)
+
     def test_remembered_choice_settings(self):
         self.assertIn('"remove_confirm_dont_show"', SOURCE)
         self.assertIn('"remove_confirm_last_delete_files"', SOURCE)
