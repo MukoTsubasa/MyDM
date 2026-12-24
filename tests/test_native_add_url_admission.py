@@ -133,18 +133,21 @@ class SourceInvariantTests(unittest.TestCase):
         # The row's parent is never fabricated as a download root.
         self.assertNotIn("probe.folder = row.path.substr", resume)
 
-    def test_add_url_uses_queue_admission_not_direct_start(self):
+    def test_add_url_starts_manually_not_through_queue(self):
         submit = self.slice("void submit_link(",
                             "LRESULT CALLBACK add_link_proc")
         self.assertIn("store.request_start(id)", submit)
-        self.assertIn("app->resume_override.insert(id)", submit)
-        self.assertIn("advance_queue(app)", submit)
+        self.assertIn("manual_start_job(app, id)", submit)
         self.assertNotIn("app->start(", submit)
+        # Manual starts ignore scheduler capacity and never occupy a queue
+        # slot, so Add URL does not take a queue override or advance the queue.
+        self.assertNotIn("resume_override", submit)
+        self.assertNotIn("advance_queue(app)", submit)
         # A stopped queue's persisted running flag must not be flipped here.
         self.assertNotIn("apply_manual_queue_state", submit)
         self.assertNotIn("save_queue", submit)
 
-    def test_every_start_entry_point_goes_through_advance_queue(self):
+    def test_manual_start_entries_use_manual_launch_and_only_queue_uses_start(self):
         entries = {
             "add_url": self.slice("void submit_link(",
                                   "LRESULT CALLBACK add_link_proc"),
@@ -165,14 +168,62 @@ class SourceInvariantTests(unittest.TestCase):
         for label, body in entries.items():
             with self.subTest(entry=label):
                 self.assertIn("request_start(", body)
-        # advance_queue is the only place allowed to launch a worker.
+        # advance_queue is the only place queue/scheduler capacity is checked
+        # and the only place allowed to call the queue-mode worker launch.
         advance = self.slice("void advance_queue(App* app)",
                              "// Python _start_queue_named")
         self.assertEqual(self.text.count("app->start("), 3)
         outside = self.text.replace(advance, "")
         self.assertNotIn("app->start(", outside)
-        for label in ("add_url", "main_add", "resume", "redownload"):
-            self.assertIn("advance_queue(app)", entries[label])
+        # User-started paths launch manually, bypassing limits and not taking
+        # a queue slot. File Info starts from the dialog's applied result.
+        for label in ("add_url", "main_add", "progress_start", "resume",
+                      "redownload"):
+            self.assertIn("manual_start_job(app", entries[label])
+        start_at = self.text.index("bool applied_start = false;")
+        file_info = self.text[
+            start_at:self.text.index("return outcome;", start_at)]
+        self.assertIn("manual_start_job(app, applied_start_id)", file_info)
+
+    def test_manual_launch_bypasses_limits_and_does_not_occupy_slots(self):
+        queue_start = self.slice("bool App::start(long long id)",
+                                 "bool App::start_manual(long long id)")
+        self.assertIn("active.load() >= max_concurrent", queue_start)
+        self.assertIn("job->manual = false", queue_start)
+        manual_start = self.slice(
+            "bool App::start_manual(long long id)",
+            "// Launch a user-requested start")
+        self.assertNotIn("active.load()", manual_start)
+        self.assertNotIn("active_in_queue", manual_start)
+        self.assertIn("job->manual = true", manual_start)
+        self.assertIn("manual_active.fetch_add(1)", manual_start)
+        download = self.slice("void download(App* app, long long id,",
+                              "bool App::start(long long id)")
+        self.assertIn("if (manual) app->manual_active.fetch_sub(1);", download)
+        self.assertIn("else app->active.fetch_sub(1);", download)
+        in_queue = self.slice("int active_in_queue(", "bool is_running(")
+        self.assertIn("!entry.second->manual", in_queue)
+        self.assertIn("return active.load() > 0 || manual_active.load() > 0;",
+                      self.slice("bool busy() const", "int active_in_queue("))
+
+    def test_manual_start_helper_presents_progress_and_defers_stopping_resume(self):
+        helper = self.slice("bool manual_start_job(App* app, long long id)",
+                            "// Consume pending manual starts")
+        self.assertIn("app->start_manual(id)", helper)
+        self.assertIn("present_progress_window(app, id)", helper)
+        self.assertIn("app->pending_manual_starts.insert(id)", helper)
+        consume = self.slice("void consume_pending_manual_starts(App* app)",
+                             "void progress_toggle_pause")
+        self.assertIn("native.request_start(id)", consume)
+        self.assertIn("manual_start_job(app, id)", consume)
+        present = self.slice("void present_progress_window(App* app,",
+                             "// Whether an enabled schedule")
+        self.assertIn('native.setting("progress_view") == L"none"', present)
+        self.assertIn("open_progress_window_for_job(app, native, row, true, false)",
+                      present)
+        timer = self.slice("case WM_TIMER:", "case WM_UPDATE_OFFER:")
+        self.assertIn("app->reap();\n            consume_pending_manual_starts(app);",
+                      timer)
 
     def test_advance_queue_enforces_global_and_queue_limits(self):
         advance = self.slice("void advance_queue(App* app)",

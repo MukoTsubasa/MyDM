@@ -3,8 +3,9 @@
 Source-level checks pin the Add URL dialog behaviour in native/main.cpp:
 the preview worker is detached (closing the dialog never blocks on slow
 network I/O), stale results are generation-guarded, the size label resets
-on edit like app/main.py:251-255, and Add goes through queue admission
-(request_start + one-job resume override) instead of App::start.
+on edit like app/main.py:251-255, and Add starts manually (request_start +
+manual_start_job, ignoring queue/global limits and not occupying a slot)
+instead of App::start.
 
 The compiled harness exercises the File Info dialog's nonblocking size
 poll (app/main.py:464-499): a caller-owned worker result is picked up by
@@ -127,11 +128,14 @@ class AddLinkSourceTests(unittest.TestCase):
         self.assertIn("reset_link_preview(state)", self.add_link)
         self.assertIn(r'L"Size: \u2014"', self.add_link)
 
-    def test_add_uses_queue_admission_not_direct_start(self):
+    def test_add_starts_manually_without_queue_admission(self):
         self.assertIn("store.request_start(id)", self.submit)
         self.assertNotIn("app->start(id)", self.submit)
-        self.assertIn("app->resume_override.insert(id)", self.submit)
-        self.assertIn("advance_queue(app)", self.submit)
+        self.assertIn("manual_start_job(app, id)", self.submit)
+        # Manual Add URL ignores queue/global capacity and takes no slot, so
+        # it does not use a queue override or advance the scheduler.
+        self.assertNotIn("resume_override", self.submit)
+        self.assertNotIn("advance_queue(app)", self.submit)
         # A stopped queue's persisted running flag must not be flipped here.
         self.assertNotIn("apply_manual_queue_state", self.submit)
         self.assertNotIn("save_queue", self.submit)

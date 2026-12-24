@@ -926,6 +926,102 @@ function pickCaptureFilename(options) {
   return '';
 }
 
+// --- media filename derivation -------------------------------------------
+// Saved extension video/audio captures prefer the human tab title plus the
+// media's real extension over an opaque server filename. A generic or missing
+// title falls back to the existing server/explicit name rules in
+// pickCaptureFilename. Bulk/"Add all detected media" and browser-download
+// takeover deliberately keep their source names and do not call this.
+const MEDIA_TITLE_EXT = /\.(?:mp4|m4v|webm|mkv|mov|avi|flv|ts|mp3|m4a|aac|wav|ogg|opus|flac|m3u8|mpd)$/i;
+const MEDIA_URL_EXT = /\.(m3u8|mpd|mp4|m4v|webm|mkv|mov|avi|flv|ts|mp3|m4a|aac|wav|ogg|opus|flac)(?=$|[&#/?\s])/i;
+const MEDIA_EXT_BY_MIME = {
+  'video/mp4': 'mp4',
+  'video/webm': 'webm',
+  'video/x-matroska': 'mkv',
+  'video/quicktime': 'mov',
+  'video/x-msvideo': 'avi',
+  'video/x-flv': 'flv',
+  'video/x-m4v': 'm4v',
+  'video/mp2t': 'ts',
+  'audio/flac': 'flac',
+  'audio/x-flac': 'flac',
+  'audio/mpeg': 'mp3',
+  'audio/mp3': 'mp3',
+  'audio/mp4': 'm4a',
+  'audio/x-m4a': 'm4a',
+  'audio/m4a': 'm4a',
+  'audio/aac': 'aac',
+  'audio/wav': 'wav',
+  'audio/x-wav': 'wav',
+  'audio/ogg': 'ogg',
+  'audio/opus': 'opus'
+};
+
+function mediaExtensionForSource(url, mime, body) {
+  const text = String(mime || '').toLowerCase();
+  const base = text.split(';')[0].trim();
+  const kind = typeof manifestKind === 'function' ? manifestKind(body || '') : '';
+  if (kind === 'hls') return 'm3u8';
+  if (kind === 'dash') return 'mpd';
+  if (/dash\+xml/.test(base)) return 'mpd';
+  if (/mpegurl/.test(base)) return 'm3u8';
+  if (Object.prototype.hasOwnProperty.call(MEDIA_EXT_BY_MIME, base)) {
+    return MEDIA_EXT_BY_MIME[base];
+  }
+  if (/^(?:video|audio)\//.test(base)) {
+    const sub = base.slice(base.indexOf('/') + 1);
+    if (/^(?:mp4|m4v|webm|mkv|mov|avi|flv|ts|mp3|m4a|aac|wav|ogg|opus|flac)$/.test(sub)) return sub;
+  }
+  let decoded = String(url || '');
+  try { decoded = decodeURIComponent(decoded); } catch (e) { /* keep raw */ }
+  const m = MEDIA_URL_EXT.exec(decoded);
+  return m ? m[1].toLowerCase() : '';
+}
+
+// Referrers and request initiators are usually cut down to the bare origin, so
+// take the first address that still has a path or query.
+function fullPageUrl(...addresses) {
+  let origin = '';
+  for (const address of addresses) {
+    const u = parseUrl(address || '');
+    if (!u || !/^https?:$/.test(u.protocol)) continue;
+    if (u.pathname !== '/' || u.search) return u.href;
+    origin = origin || u.href;
+  }
+  return origin;
+}
+
+function isGenericMediaTitle(title) {
+  const text = cleanFileName(title).replace(/[.\s]+$/, '').trim();
+  const lower = text.toLowerCase();
+  if (!lower) return true;
+  if (/^(?:untitled|video|audio|media|video player|media player|player|stream|streaming|download|downloads|page|watch|index|default|file|new tab|loading|captured stream|unknown|home|web page|auto|hd|sd|\d{3,4}p?|\d+x\d+)$/.test(lower)) {
+    return true;
+  }
+  // A URL/domain is a page location, not a human media title.
+  if (/^(?:https?:\/\/|www\.)/.test(lower)) return true;
+  if (/^[a-z0-9-]+(?:\.[a-z0-9-]+)+(?::\d+)?(?:\/.*)?$/.test(lower)) return true;
+  return false;
+}
+
+function mediaCaptureFilename(options) {
+  const opts = options || {};
+  const headers = opts.headers || {};
+  const mime = opts.mime || headerValue(headers, 'content-type') || '';
+  const fallback = pickCaptureFilename(opts);
+  const ext = mediaExtensionForSource(opts.url || '', mime, opts.body || '');
+  if (!ext) return fallback;
+  const title = opts.title || '';
+  if (isGenericMediaTitle(title)) return fallback;
+  let stem = cleanFileName(String(title).replace(/^\(\d+\)\s*/, ''))
+    .replace(MEDIA_TITLE_EXT, '').trim();
+  if (!stem || stem === '.' || stem === '..' || isOpaqueFilename(stem)) return fallback;
+  const suffix = '.' + ext;
+  const maxStem = Math.max(1, 140 - suffix.length);
+  if (stem.length > maxStem) stem = stem.slice(0, maxStem).trim();
+  return stem ? stem + suffix : fallback;
+}
+
 function buildCapture(o) {
   // Never replay a captured partial Range (bytes=N-); the native transfer
   // generates its own ranges. Guard here as well as in the watcher/native.
@@ -1093,13 +1189,30 @@ async function enqueueManual(options) {
   const ctx = await tabContext(options.tabId, ref);
   const ev = observedEvidence(u.href);
   const split = durableSplit(u, ev);
-  const filename = pickCaptureFilename({
-    explicit: options.filename || '',
-    headers: ev ? ev.responseHeaders : {},
-    url: split.url,
-    title: options.title || '',
-    mime: options.mime || (ev && ev.mimeType) || ''
-  });
+  let filename;
+  if (options.useTitle) {
+    const tabTitle = (!isGenericMediaTitle(ctx.tabTitle) && ctx.tabTitle)
+      ? ctx.tabTitle
+      : (options.tabTitle || ctx.tabTitle || options.title || '');
+    filename = mediaCaptureFilename({
+      explicit: options.filename || '',
+      headers: ev ? ev.responseHeaders : {},
+      url: split.url || u.href,
+      title: tabTitle,
+      mime: options.mime || (ev && ev.mimeType) || '',
+      body: options.manifestBody || options.body || ''
+    });
+  } else {
+    // Right-click/link downloads keep the pre-existing source-name logic and
+    // never substitute the tab title for the server/URL name.
+    filename = pickCaptureFilename({
+      explicit: options.filename || '',
+      headers: ev ? ev.responseHeaders : {},
+      url: split.url,
+      title: options.title || '',
+      mime: options.mime || (ev && ev.mimeType) || ''
+    });
+  }
   const senderTabId = (typeof options.tabId === 'number' && options.tabId >= 0)
     ? options.tabId : -1;
   const evSize = validSize(options.fileSize);
@@ -1109,7 +1222,8 @@ async function enqueueManual(options) {
     url: split.url,
     originalUrl: (ev && ev.originUrl && ev.originUrl !== split.url) ? ev.originUrl : '',
     finalUrl: split.finalUrl || undefined,
-    sourceUrl: ctx.tabUrl || options.pageUrl || ref || split.url,
+    sourceUrl: fullPageUrl(ctx.tabUrl, options.pageUrl, ref) ||
+      ctx.tabUrl || options.pageUrl || ref || split.url,
     referer: options.frameUrl || ref,
     tabUrl: ctx.tabUrl || ref,
     tabTitle: ctx.tabTitle || options.tabTitle || '',
@@ -1264,7 +1378,8 @@ chrome.downloads.onDeterminingFilename.addListener((download, suggest) => {
       }
 
       const frameUrl = candidate.frameUrl || '';
-      const ctx = await tabContext(candidate.tabId, download.referrer || candidate.initiator);
+      const ctx = await tabContext(candidate.tabId,
+        frameUrl || download.referrer || candidate.initiator);
       const sizeInfo = pickSize(download,
         sizeFromHeaders(candidate.responseHeaders, candidate.status, candidate.url || url), null, null);
       const dto = buildCapture({
@@ -1272,7 +1387,10 @@ chrome.downloads.onDeterminingFilename.addListener((download, suggest) => {
         method: candidate.method || 'GET',
         url: candidate.url || url,
         originalUrl: (candidate.originUrl && candidate.originUrl !== url) ? candidate.originUrl : '',
-        sourceUrl: candidate.initiator || ctx.tabUrl || frameUrl || download.referrer || '',
+        // Save the tab's full page address (what Refresh Address re-reads),
+        // never the bare request origin from initiator.
+        sourceUrl: fullPageUrl(ctx.tabUrl, frameUrl, download.referrer,
+          candidate.initiator),
         referer: frameUrl || download.referrer || (candidate.requestHeaders && candidate.requestHeaders.Referer) || '',
         tabUrl: ctx.tabUrl || download.referrer || '',
         tabTitle: ctx.tabTitle || '',
@@ -1660,7 +1778,7 @@ function storeHlsBody(tabId, url, body) {
   });
 }
 
-async function tryPairHls(tabId, url) {
+async function tryPairHls(tabId, url, senderTitle, senderUrl) {
   const u = parseUrl(url);
   if (!u) return;
   if (hasNonPublicLiteralHost(u)) return; // browser HLS captures are public-only too
@@ -1676,8 +1794,10 @@ async function tryPairHls(tabId, url) {
   // ad player) is never enqueued. Duplicates are already in the capture list.
   if (activeMediaFor(tabId) && !offerCapture(tabId, u.href, { source: 'hlsBody' })) return;
 
-  const ctx = await tabContext(tabId, observed.initiator || '');
+  const ctx = await tabContext(tabId, senderUrl || observed.initiator || '');
   const pair = currentMediaPair(tabId);
+  const manifestMime = manifestKind(stored.body) === 'dash'
+    ? 'application/dash+xml' : 'application/vnd.apple.mpegurl';
   const dto = buildCapture({
     captureId: newCaptureId(),
     method: observed.method || 'GET',
@@ -1685,11 +1805,19 @@ async function tryPairHls(tabId, url) {
     manifestUrl: (pair && pair.manifestUrl) || u.href,
     segmentCount: pair ? pair.segments.size : 0,
     originalUrl: (observed.originUrl && observed.originUrl !== u.href) ? observed.originUrl : '',
-    sourceUrl: observed.initiator || observed.originUrl || ctx.tabUrl,
+    sourceUrl: fullPageUrl(ctx.tabUrl, observed.initiator) ||
+      observed.originUrl || '',
     referer: (observed.requestHeaders && observed.requestHeaders.Referer) || ctx.tabUrl || '',
     tabUrl: ctx.tabUrl,
     tabTitle: ctx.tabTitle,
-    filename: '',
+    filename: mediaCaptureFilename({
+      explicit: '',
+      headers: observed.responseHeaders || {},
+      url: observed.url || u.href,
+      title: senderTitle || ctx.tabTitle || '',
+      mime: manifestMime,
+      body: stored.body
+    }),
     // The sniffed body decides the manifest type, not the URL.
     mimeType: manifestKind(stored.body) === 'dash'
       ? 'application/dash+xml' : 'application/vnd.apple.mpegurl',
@@ -1960,12 +2088,15 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
             url: message.url,
             filename: message.filename,
             title: message.title,
+            tabTitle: (senderTab && senderTab.title) || message.tabTitle || '',
+            useTitle: true,
             mime: message.mime,
             fileSize: message.fileSize,
             sizeKind: message.sizeKind,
             referer: senderTab && senderTab.url ? senderTab.url : pageUrl,
             pageUrl,
-            tabId: senderTab && senderTab.id
+            tabId: (senderTab && typeof senderTab.id === 'number')
+              ? senderTab.id : message.tabId
           });
           sendResponse(result);
           break;
@@ -1984,11 +2115,14 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           const ev = observedEvidence(u.href);
           const split = durableSplit(u, ev);
           const senderTabId = (senderTab && typeof senderTab.id === 'number') ? senderTab.id : -1;
-          const filename = pickCaptureFilename({
+          const tabTitle = (senderTab && senderTab.title) || message.title || '';
+          const pageSource = fullPageUrl(senderTab && senderTab.url, pageUrl) ||
+            pageUrl;
+          const filename = mediaCaptureFilename({
             explicit: message.filename || '',
             headers: ev ? ev.responseHeaders : {},
-            url: split.url,
-            title: message.title || '',
+            url: split.url || u.href,
+            title: tabTitle,
             mime: message.mime || (ev && ev.mimeType) || ''
           });
           // Deterministic idempotency key: the same tab + durable URL maps to
@@ -2000,11 +2134,11 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
             captureId,
             url: split.url,
             title: message.title || '',
-            tabTitle: (senderTab && senderTab.title) || message.title || '',
+            tabTitle,
             filename,
             mime: message.mime || (ev && ev.mimeType) || '',
             referer: pageUrl,
-            source_url: pageUrl,
+            source_url: pageSource,
             cookies: (ev && ev.cookies) || await cookieHeader(split.url),
             page_url: pageUrl
           };
@@ -2105,7 +2239,8 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           const tabId = (senderTab && senderTab.id) ||
             (typeof message.tabId === 'number' ? message.tabId : -1);
           storeHlsBody(tabId, message.url, message.body);
-          tryPairHls(tabId, message.url);
+          tryPairHls(tabId, message.url,
+            senderTab && senderTab.title, senderTab && senderTab.url);
           sendResponse({ ok: true });
           break;
         }

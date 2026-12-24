@@ -280,6 +280,8 @@ document.addEventListener('DOMContentLoaded', async () => {
           url: chosen[0].url,
           filename: chosen[0].filename || '',
           title: chosen[0].label || chosen[0].quality || 'captured stream',
+          tabId: tab && tab.id,
+          tabTitle: (tab && tab.title) || '',
           pageUrl
         });
       } else {

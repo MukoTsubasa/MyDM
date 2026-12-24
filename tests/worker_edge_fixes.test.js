@@ -1169,10 +1169,9 @@ test('showFileInfo attaches observed evidence and keeps the durable URL', async 
   // Exact size from the 206 Content-Range total.
   assert.equal(fi.fileSize, 6291456);
   assert.equal(fi.sizeKind, 'EXACT');
-  // The observed Content-Disposition name is an opaque hex token, not a human
-  // name: the worker leaves filename empty so the native resolver can derive
-  // one from the page title it already receives.
-  assert.equal(fi.filename, '');
+  // The observed Content-Disposition name is an opaque hex token; the media
+  // capture uses the human tab title plus the real extension instead.
+  assert.equal(fi.filename, 'Some Title - Extra.mp4');
   assert.equal(fi.tabTitle, 'Some Title | Extra');
   // Deterministic idempotency key for retries and double clicks.
   assert.match(fi.captureId, /^mydm-fi-[0-9a-z]+$/);
@@ -1421,7 +1420,7 @@ test('showFileInfo reuses one deterministic captureId and shares overlapping dup
     'one in-flight native fileInfo frame for the same captureId');
 });
 
-test('showFileInfo prefers observed Content-Disposition over the page title', async () => {
+test('showFileInfo uses media tab title plus extension ahead of server filename', async () => {
   const env = makeEnv();
   await env.tick();
   const url = 'https://cdn.site.test/video/opaque';
@@ -1435,7 +1434,7 @@ test('showFileInfo prefers observed Content-Disposition over the page title', as
   await env.fireMessage({ type: 'showFileInfo', url, title: 'Page | Title' },
     { tab: { id: 7, title: 'Page | Title' } });
   const fi = env.state.nativeRequests.filter((m) => m.action === 'fileInfo')[0];
-  assert.equal(fi.filename, 'Real Name.mp4');
+  assert.equal(fi.filename, 'Page - Title.mp4');
 });
 
 test('isOpaqueFilename mirrors the native opaque-stem rules', async () => {
@@ -1492,7 +1491,8 @@ test('showFileInfo leaves an opaque Content-Disposition name to the native resol
   await env.fireMessage({ type: 'showFileInfo', url, title: 'Human Page Title' },
     { tab: { id: 7, title: 'Human Page Title' } });
   const fi = env.state.nativeRequests.filter((m) => m.action === 'fileInfo')[0];
-  assert.equal(fi.filename, '', 'opaque hex CD name is dropped');
+  assert.equal(fi.filename, 'Human Page Title.mp4',
+    'opaque hex CD name is replaced by the human title plus the media extension');
   assert.equal(fi.tabTitle, 'Human Page Title', 'the human title is still sent');
 });
 
@@ -1512,7 +1512,8 @@ test('showFileInfo ignores an empty filename* instead of using the charset token
   await env.fireMessage({ type: 'showFileInfo', url, title: 'Human Page Title' },
     { tab: { id: 7, title: 'Human Page Title' } });
   const fi = env.state.nativeRequests.filter((m) => m.action === 'fileInfo')[0];
-  assert.equal(fi.filename, '', 'empty filename* yields no name, not `UTF-8`');
+  assert.equal(fi.filename, 'Human Page Title.mp4',
+    'empty filename* yields no server name; the media tab title is used, never `UTF-8`');
   assert.equal(fi.tabTitle, 'Human Page Title', 'the real tab title is still sent');
 });
 
@@ -1535,7 +1536,7 @@ test('dispositionFilename parses filename* strictly and falls back to filename',
   assert.equal(parse(`attachment; filename*=iso-8859-1''r%E9sum%E9.mp4`), 'résumé.mp4');
 });
 
-test('showFileInfo discards generic explicit names and title-only candidates', async () => {
+test('showFileInfo uses the media tab title for generic explicit and title-only candidates', async () => {
   const env = makeEnv();
   await env.tick();
   await env.fireMessage({
@@ -1550,10 +1551,234 @@ test('showFileInfo discards generic explicit names and title-only candidates', a
   }, { tab: { id: 8, title: 'Human Page Title' } });
   const fis = env.state.nativeRequests.filter((m) => m.action === 'fileInfo');
   assert.equal(fis.length, 2);
-  assert.equal(fis[0].filename, '', 'generic script-stem explicit name is dropped');
-  assert.equal(fis[1].filename, '', 'title-only candidate is left to native');
+  assert.equal(fis[0].filename, 'Human Page Title.mp4',
+    'generic script-stem explicit name is replaced by the tab title');
+  assert.equal(fis[1].filename, 'Human Page Title.mp4',
+    'title-only media capture gets the tab title plus the media extension');
   assert.equal(fis[0].tabTitle, 'Human Page Title');
   assert.equal(fis[1].tabTitle, 'Human Page Title');
+});
+
+test('media filename title synthesis covers HLS and DASH and falls back for generic titles', async () => {
+  const env = makeEnv();
+  await env.tick();
+  await env.fireMessage({
+    type: 'showFileInfo',
+    url: 'https://cdn.site.test/master.m3u8', mime: 'application/vnd.apple.mpegurl'
+  }, { tab: { id: 7, title: 'My HLS Stream' } });
+  await env.fireMessage({
+    type: 'showFileInfo',
+    url: 'https://cdn.site.test/manifest.mpd', mime: 'application/dash+xml'
+  }, { tab: { id: 8, title: 'My DASH Movie' } });
+  // Generic/missing title falls back to the existing server name rules.
+  await env.fireMessage({
+    type: 'showFileInfo',
+    url: 'https://cdn.site.test/get_file/0/token/4687',
+    title: 'Video', mime: 'video/mp4'
+  }, { tab: { id: 9, title: 'Video' } });
+  env.observeGet({
+    url: 'https://cdn.site.test/video/opaque',
+    headers: [
+      { name: 'Content-Type', value: 'video/mp4' },
+      { name: 'Content-Disposition', value: 'attachment; filename="Real Name.mp4"' }
+    ]
+  });
+  await env.fireMessage({
+    type: 'showFileInfo', url: 'https://cdn.site.test/video/opaque', title: 'www.site.test'
+  }, { tab: { id: 10, title: 'www.site.test' } });
+  const fis = env.state.nativeRequests.filter((m) => m.action === 'fileInfo');
+  assert.equal(fis[0].filename, 'My HLS Stream.m3u8');
+  assert.equal(fis[1].filename, 'My DASH Movie.mpd');
+  assert.equal(fis[2].filename, '', 'generic title and no server name stay empty');
+  assert.equal(fis[3].filename, 'Real Name.mp4',
+    'domain-like generic title falls back to the existing server filename');
+});
+
+test('HLS/DASH body bridge names captures from the tab title and keeps source names in bulk', async () => {
+  const env = makeEnv();
+  await env.tick();
+  env.observeGet({ url: 'https://site.test/master.m3u8' });
+  await env.fireMessage(
+    { type: 'hlsBody', tabId: 7, url: 'https://site.test/master.m3u8',
+      body: '#EXTM3U\n#EXTINF:1,\nx.ts\n' },
+    { tab: { id: 7, title: 'My HLS Stream', url: 'https://site.test/watch/1' } });
+  await env.tick(120);
+  const hls = env.state.nativeRequests.filter((m) => m.action === 'media');
+  assert.equal(hls.length, 1);
+  assert.equal(hls[0].filename, 'My HLS Stream.m3u8');
+
+  const dashEnv = makeEnv();
+  await dashEnv.tick();
+  dashEnv.observeGet({ url: 'https://site.test/stream.php?id=1' });
+  await dashEnv.fireMessage(
+    { type: 'hlsBody', tabId: 7, url: 'https://site.test/stream.php?id=1',
+      body: '<?xml version="1.0"?>\n<MPD></MPD>' },
+    { tab: { id: 7, title: 'My DASH Movie', url: 'https://site.test/watch/2' } });
+  await dashEnv.tick(120);
+  const dash = dashEnv.state.nativeRequests.filter((m) => m.action === 'media');
+  assert.equal(dash.length, 1);
+  assert.equal(dash[0].filename, 'My DASH Movie.mpd');
+
+  // "Add all detected media" keeps the source names rather than deriving a
+  // filename from the page title.
+  const bulk = await env.context.bulkEnqueue(
+    [{ url: 'https://site.test/clip.mp4', filename: 'source-name.mp4' }],
+    'https://site.test/watch/1', 'My HLS Stream');
+  assert.equal(bulk.count, 1);
+  const bulkDto = env.state.nativeRequests.filter((m) => m.action === 'enqueue').pop();
+  assert.ok(bulkDto);
+  assert.equal(bulkDto.filename, 'source-name.mp4');
+});
+
+test('fullPageUrl prefers a full page address over origin-only referrers', async () => {
+  const env = makeEnv();
+  await env.tick();
+  const full = (...args) => vm.runInContext(
+    `fullPageUrl(${args.map((a) => JSON.stringify(a)).join(', ')})`, env.context);
+  assert.equal(full('https://site.test/', 'https://site.test/watch/4687?episode=2'),
+    'https://site.test/watch/4687?episode=2');
+  assert.equal(full('https://site.test/watch/1', 'https://other.test/frame'),
+    'https://site.test/watch/1');
+  assert.equal(full('https://site.test/'), 'https://site.test/');
+  assert.equal(full('', 'about:blank'), '');
+});
+
+test('showFileInfo saves the full tab address for a video in an embedded player', async () => {
+  const env = makeEnv();
+  await env.tick();
+  const url = 'https://cdn.site.test/remote_control.php?file=4687.mp4&token=abc';
+  env.observeGet({
+    url,
+    headers: [
+      { name: 'Content-Type', value: 'video/mp4' },
+      { name: 'Content-Disposition', value: 'attachment; filename="Server.mp4"' }
+    ]
+  });
+  await env.fireMessage({
+    type: 'showFileInfo', url, title: 'Embedded Player',
+    pageUrl: 'https://site.test/embed/player?id=4687', mime: 'video/mp4'
+  }, {
+    tab: { id: 7, title: 'My Embedded Video',
+           url: 'https://site.test/watch/4687?episode=2#player' }
+  });
+  const fi = env.state.nativeRequests.filter((m) => m.action === 'fileInfo')[0];
+  assert.ok(fi);
+  assert.equal(fi.source_url, 'https://site.test/watch/4687?episode=2#player',
+    'the full top-level tab address wins over the embedded-frame pageUrl');
+  assert.equal(fi.filename, 'My Embedded Video.mp4');
+  assert.equal(fi.tabTitle, 'My Embedded Video');
+});
+
+test('popup download carries tab title and full tab address for media naming', async () => {
+  const env = makeEnv();
+  await env.tick();
+  env.chrome.tabs.get = async (id) => ({
+    id, url: 'https://site.test/watch/4687?episode=2', title: 'Popup Tab Title'
+  });
+  const url = 'https://cdn.site.test/remote_control.php?file=4687.mp4&token=abc';
+  env.observeGet({
+    url,
+    headers: [
+      { name: 'Content-Type', value: 'video/mp4' },
+      { name: 'Content-Disposition', value: 'attachment; filename="Server.mp4"' }
+    ]
+  });
+  const result = await env.fireMessage({
+    type: 'download', url, filename: '', title: 'captured stream',
+    tabTitle: 'Popup Tab Title', tabId: 7,
+    pageUrl: 'https://site.test/watch/4687?episode=2'
+  }, {});
+  assert.equal(result.ok, true);
+  const dto = enqueues(env)[0];
+  assert.ok(dto);
+  assert.equal(dto.filename, 'Popup Tab Title.mp4');
+  assert.equal(dto.sourceUrl, 'https://site.test/watch/4687?episode=2');
+  assert.equal(dto.tabUrl, 'https://site.test/watch/4687?episode=2');
+});
+
+test('right-click link download keeps the existing name logic, not the tab title', async () => {
+  const env = makeEnv();
+  await env.tick();
+  env.chrome.tabs.get = async (id) => ({
+    id, url: 'https://site.test/watch/4687', title: 'Human Tab Title'
+  });
+  const url = 'https://cdn.site.test/remote_control.php?file=4687.mp4&token=abc';
+  env.observeGet({
+    url,
+    headers: [
+      { name: 'Content-Type', value: 'video/mp4' },
+      { name: 'Content-Disposition', value: 'attachment; filename="Server Name.mp4"' }
+    ]
+  });
+  env.chrome.contextMenus.onClicked.fire({
+    menuItemId: 'mydm-download', linkUrl: url
+  }, {
+    id: 7, url: 'https://site.test/watch/4687', title: 'Human Tab Title'
+  });
+  await env.tick(100);
+  const dto = enqueues(env)[0];
+  assert.ok(dto, 'right-click download must enqueue');
+  assert.equal(dto.tabTitle, 'Human Tab Title');
+  assert.equal(dto.filename, 'Server Name.mp4',
+    'right-click link download keeps the server/source name, not the tab title');
+});
+
+test('media title naming skips quality labels and supports FLAC/TS extensions', async () => {
+  const env = makeEnv();
+  await env.tick();
+  env.observeGet({
+    url: 'https://cdn.site.test/download?file=track.flac',
+    headers: [
+      { name: 'Content-Type', value: 'audio/flac' },
+      { name: 'Content-Disposition', value: 'attachment; filename="Server Track.flac"' }
+    ]
+  });
+  await env.fireMessage({
+    type: 'showFileInfo', url: 'https://cdn.site.test/download?file=track.flac',
+    title: '1080p', mime: 'audio/flac'
+  }, { tab: { id: 7, title: '1080p' } });
+  await env.fireMessage({
+    type: 'showFileInfo', url: 'https://cdn.site.test/stream.ts',
+    title: '(1) My Recording', mime: 'video/mp2t'
+  }, { tab: { id: 8, title: '(1) My Recording' } });
+  const fis = env.state.nativeRequests.filter((m) => m.action === 'fileInfo');
+  assert.equal(fis[0].filename, 'Server Track.flac',
+    'quality label title falls back to the server filename');
+  assert.equal(fis[1].filename, 'My Recording.ts',
+    'leading numbering is stripped and TS keeps its extension');
+});
+
+test('browser download saves the full tab address and keeps browser naming', async () => {
+  const env = makeEnv();
+  await env.tick();
+  env.chrome.tabs.get = async (id) => ({
+    id, url: 'https://site.test/watch/4687?episode=2#player',
+    title: 'Human Tab Title'
+  });
+  const url = 'https://cdn.site.test/video/4687.mp4';
+  env.web.onSendHeaders.fire({
+    requestId: 'fix5', url, method: 'GET', type: 'media', tabId: 7, frameId: 0,
+    initiator: 'https://origin.site.test', documentUrl: 'https://site.test/frame',
+    requestHeaders: [{ name: 'Referer', value: 'https://site.test/frame' }]
+  });
+  env.web.onHeadersReceived.fire({
+    requestId: 'fix5', url, method: 'GET', type: 'media', tabId: 7, frameId: 0,
+    statusCode: 200, responseHeaders: [
+      { name: 'Content-Type', value: 'video/mp4' },
+      { name: 'Content-Disposition', value: 'attachment; filename="Server Name.mp4"' }
+    ]
+  });
+  env.fireDownload({
+    url, finalUrl: url, filename: 'Server Name.mp4',
+    referrer: 'https://referrer.site.test/page', mime: 'video/mp4'
+  });
+  await env.tick(100);
+  const dto = enqueues(env)[0];
+  assert.ok(dto);
+  assert.equal(dto.sourceUrl, 'https://site.test/watch/4687?episode=2#player',
+    'full tab address beats origin initiator and referrer');
+  assert.equal(dto.filename, 'Server Name.mp4',
+    'browser-download takeover keeps its existing server/browser name');
 });
 
 test('bulk title-only candidate sends empty filename to the native resolver', async () => {

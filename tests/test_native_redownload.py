@@ -39,10 +39,12 @@ class RedownloadSourceTests(unittest.TestCase):
         # A stale refresh wait is abandoned and the old signed hint dropped.
         self.assertIn("stop_refresh_wait(app, false)", body)
         self.assertIn("clear_signed_hint(native, row.id)", body)
-        # Same start/refresh admission as Resume.
+        # Same manual start/refresh contract as Resume: ignores queue/global
+        # limits and does not occupy a queue slot.
         self.assertIn("resumed_for_error.insert(row.id)", body)
         self.assertIn("request_start(row.id)", body)
-        self.assertIn("advance_queue(app)", body)
+        self.assertIn("manual_start_job(app, row.id)", body)
+        self.assertNotIn("advance_queue(app)", body)
 
     def test_restart_transaction_discards_identity_and_checkpoints(self):
         restart = self.slice("bool restart_from_scratch(",

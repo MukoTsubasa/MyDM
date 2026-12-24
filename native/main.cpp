@@ -4297,10 +4297,20 @@ struct App {
         int value = static_cast<int>(std::clamp(percent, 0.0, 100.0) * 100.0);
         list->SetProgressValue(hwnd, static_cast<ULONGLONG>(value), 10000);
     }
-    // In-memory Connecting / Send GET overlay (never persisted). kind: 0 none,
-    // 1 connecting, 2 send_get. baseline is row.done when the attempt began, so
-    // the overlay hides once payload bytes arrive.
+    // In-memory activity overlay (never persisted). kind: 0 none,
+    // 1 connecting, 2 send_get, 3 refreshing link, 4 server-busy wait,
+    // 5 refresh: connecting, 6 refresh: reading web page,
+    // 7 refresh: testing link N, 8 refresh: requesting address again.
+    // baseline is row.done when the attempt began, so connect overlays hide
+    // once payload bytes arrive; refresh stages stay visible even with saved
+    // bytes because they describe work on the link, not payload progress.
     struct ConnectPhase { int kind = 0; int attempt = 0; int max = 0; long long baseline = 0; };
+    static bool refresh_phase_kind(int kind) {
+        return kind == 3 || kind == 5 || kind == 6 || kind == 7 || kind == 8;
+    }
+    bool refresh_phase_active(long long id) {
+        return refresh_phase_kind(connect_phase(id).kind);
+    }
     std::mutex connect_phase_mutex;
     std::map<long long, ConnectPhase> connect_phases;
     void set_connect_phase(long long id, int kind, int attempt = 0, int max = 0,
@@ -4333,6 +4343,11 @@ struct App {
         if (phase.kind == 4)
             return L"Waiting (server busy) - retrying in " +
                    std::to_wstring(phase.attempt) + L" s";
+        if (phase.kind == 5) return L"Connecting\u2026";
+        if (phase.kind == 6) return L"Reading web page\u2026";
+        if (phase.kind == 7)
+            return L"Testing link " + std::to_wstring(phase.attempt) + L"\u2026";
+        if (phase.kind == 8) return L"Requesting address again\u2026";
         return L"";
     }
     ui_dialogs2::DropTargetWindow drop_window;
@@ -4549,10 +4564,17 @@ struct App {
         std::atomic<bool> done{false};
         std::wstring queue;
         int max_retries = 0;
+        bool manual = false;  // user-started: bypasses and does not occupy slots
     };
     std::mutex jobs_mutex;
     std::unordered_map<long long, std::unique_ptr<Job>> jobs;
+    // Queue-managed workers only. Manual (user-started) workers are tracked
+    // separately so they never consume queue/global scheduler capacity.
     std::atomic<int> active{0};
+    std::atomic<int> manual_active{0};
+    // Resume pressed while the previous worker of the same job is still
+    // unwinding: launched once that worker is reaped.
+    std::unordered_set<long long> pending_manual_starts;
     std::atomic<bool> shutdown{false};
     ~App() {
         shutdown = true;
@@ -4563,17 +4585,25 @@ struct App {
             taskbar = nullptr;
         }
     }
-    bool busy() const { return active.load() > 0; }
+    bool busy() const {
+        return active.load() > 0 || manual_active.load() > 0;
+    }
     int active_in_queue(const std::wstring& name) {
         std::lock_guard<std::mutex> lock(jobs_mutex);
         int count = 0;
         for (const auto& entry : jobs)
-            if (entry.second->queue == name) ++count;
+            if (!entry.second->manual && entry.second->queue == name) ++count;
         return count;
     }
     bool is_running(long long id) {
         std::lock_guard<std::mutex> lock(jobs_mutex);
         return jobs.count(id) != 0;
+    }
+    bool is_stopping(long long id) {
+        std::lock_guard<std::mutex> lock(jobs_mutex);
+        auto it = jobs.find(id);
+        return it != jobs.end() &&
+            (it->second->stop->load() || it->second->done.load());
     }
     void stop_all() {
         std::lock_guard<std::mutex> lock(jobs_mutex);
@@ -4729,10 +4759,14 @@ struct App {
         EnableWindow(remove, can_remove_selection());
         EnableWindow(pause, row && !row->legacy &&
             (running || row->status == L"queued"));
-        EnableWindow(resume, row && !row->legacy && !running &&
+        // A manual resume ignores scheduler capacity; a worker that is only
+        // still unwinding after Pause/Stop is also resumable (queued until it
+        // exits).
+        EnableWindow(resume, row && !row->legacy &&
+            (!running || is_stopping(row->id)) &&
             (row->status == L"paused" || row->status == L"error" ||
-             row->status == L"canceled" || row->status == L"queued") &&
-            active.load() < max_concurrent);
+             row->status == L"canceled" || row->status == L"queued" ||
+             row->status == L"downloading"));
     }
     void refresh() {
         decay_host_limits();
@@ -4895,7 +4929,8 @@ struct App {
             if (!row.legacy) {
                 ConnectPhase phase = connect_phase(row.id);
                 if (phase.kind != 0 && row.status != L"completed" &&
-                    (row.done <= phase.baseline || row.status == L"error"))
+                    (refresh_phase_kind(phase.kind) ||
+                     row.done <= phase.baseline || row.status == L"error"))
                     status_text = connect_phase_text(phase);
             }
             if (!row.legacy && pending_removals.count(row.id))
@@ -5042,6 +5077,20 @@ struct App {
                     continue;
                 }
                 if (row.status == L"error") {
+                    // Transient connect/refresh activity is not a final
+                    // failure: keep the progress window open and fall through
+                    // to display the activity instead of announcing an error.
+                    const bool show_activity =
+                        connect_phase(row.id).kind != 0 &&
+                        (refresh_phase_active(row.id) || is_running(row.id));
+                    if (show_activity) {
+                        if (existing == progress_windows.end()) {
+                            if (auto_open && running)
+                                open_progress_window_for_job(this, native, row,
+                                                             false, minimized);
+                            continue;
+                        }
+                    } else {
                     // Python refresh loop: close the progress window if one is
                     // open, then announce the failure exactly once per attempt
                     // even when no window exists (progress_view=none, a closed
@@ -5065,6 +5114,7 @@ struct App {
                             pending_error_prompts.end())
                         pending_error_prompts.push_back(row.id);
                     continue;
+                    }
                 }
                 if (existing == progress_windows.end()) {
                     if (!auto_open || !running) continue;
@@ -5076,6 +5126,11 @@ struct App {
                 snap.url = utf8(row.url);
                 snap.filename = utf8(row.filename);
                 snap.status = utf8(row.status);
+                {
+                    ConnectPhase phase = connect_phase(row.id);
+                    if (phase.kind != 0 && row.status != L"completed")
+                        snap.phase_text = utf8(connect_phase_text(phase));
+                }
                 snap.size = row.size;
                 snap.downloaded = row.done;
                 snap.progress = row.size > 0
@@ -5125,6 +5180,7 @@ struct App {
         }
     }
     bool start(long long id);
+    bool start_manual(long long id);
     void check_completions(const std::vector<Row>& rows);
     void schedule_completion_action(
         const completion_actions::CompletionOptions& options,
@@ -8755,7 +8811,8 @@ bool fetch_bytes_app(App* app, const Row& row, const std::wstring& url,
                       std::atomic<bool>& stop,
                        size_t max_bytes = 512ULL * 1024 * 1024,
                        std::wstring* final_url = nullptr,
-                       int* status_out = nullptr) {
+                       int* status_out = nullptr,
+                       std::function<void()> on_headers = nullptr) {
     // Manifests, keys, segments, live reloads and refreshed-link pages all
     // enter here. A fresh pinned hop validates ALL DNS answers after the
     // production direct-route gate, then dials only the validated literal.
@@ -8813,6 +8870,7 @@ bool fetch_bytes_app(App* app, const Row& row, const std::wstring& url,
             status = code;
             if (status_out) *status_out = int(code);
             fields = headers;
+            if (on_headers) on_headers();
             auto it = headers.find("content-range");
             const std::string content_range = it == headers.end() ? "" : it->second;
             return media_parity::valid_range_response(
@@ -8860,9 +8918,11 @@ bool fetch_bytes_app(App* app, const Row& row, const std::wstring& url,
 bool fetch_text_app(App* app, const Row& row, const std::wstring& url,
                      std::string& text, std::atomic<bool>& stop,
                      size_t max_bytes = 512ULL * 1024 * 1024,
-                     std::wstring* final_url = nullptr) {
+                     std::wstring* final_url = nullptr,
+                     std::function<void()> on_headers = nullptr) {
     std::vector<char> bytes;
-    if (!fetch_bytes_app(app, row, url, L"", bytes, stop, max_bytes, final_url))
+    if (!fetch_bytes_app(app, row, url, L"", bytes, stop, max_bytes, final_url,
+                         nullptr, on_headers))
         return false;
     text.assign(bytes.begin(), bytes.end());
     return true;
@@ -10026,8 +10086,15 @@ bool refresh_expired_link(App* app, Row& row, Store& db, std::atomic<bool>& stop
     if (source.empty() || !valid_url(source))
         source = header_value(row.headers, L"Referer");
     if (source.empty() || !valid_url(source)) return false;
+    app->set_connect_phase(row.id, 5);
     std::string page;
-    if (!fetch_text_app(app, row, source, page, stop, 4 * 1024 * 1024)) return false;
+    const long long refresh_id = row.id;
+    if (!fetch_text_app(app, row, source, page, stop, 4 * 1024 * 1024, nullptr,
+                        [app, refresh_id]() {
+                            if (app) app->set_connect_phase(refresh_id, 6);
+                        }))
+        return false;
+    app->set_connect_phase(row.id, 6);
 
     // The expired job URL and the fresh page candidates may be different
     // FORMS of one resource (a durable pre-redirect link whose path stem is
@@ -10061,6 +10128,7 @@ bool refresh_expired_link(App* app, Row& row, Store& db, std::atomic<bool>& stop
         if (!link_parity::compatible_media_class(expected_class, url_class))
             continue;
         ++tried;
+        app->set_connect_phase(row.id, 7, tried);
         Row probe_row = row;
         probe_row.url = candidate;
         // The candidate is requested exactly as the browser requested the
@@ -10119,6 +10187,7 @@ bool refresh_expired_link(App* app, Row& row, Store& db, std::atomic<bool>& stop
         long long total = 0;
         std::wstring validator, content_type;
         Row durable = row;
+        app->set_connect_phase(row.id, 8);
         if (probe_segment_source(app, durable, total, validator, nullptr,
                                  nullptr, nullptr, &content_type) &&
             link_parity::compatible_media_class(
@@ -10284,10 +10353,11 @@ void run_download(App* app, long long id, std::atomic<bool>& stop) {
                                            host_profile::kMaxRows);
                 }
             }
-            // A failed hint is dropped; only an expiry-class failure retries
-            // through the durable URL (which re-resolves a fresh link).
+            // A failed hint is dropped; every failure except a local disk or
+            // I/O fault retries through the durable URL (which re-resolves a
+            // fresh link). Only an expiry-class failure teaches the EWMA above.
             clear_signed_hint(db, id);
-            run_durable = refreshable_error(row);
+            run_durable = row.error_code != L"DISK" && row.error_code != L"IO";
         } else {
             run_durable = false; // completed or paused
         }
@@ -10359,7 +10429,7 @@ void run_download(App* app, long long id, std::atomic<bool>& stop) {
 }
 
 void download(App* app, long long id, std::atomic<bool>& stop,
-              std::atomic<bool>& done, int max_retries) {
+              std::atomic<bool>& done, int max_retries, bool manual) {
     run_download(app, id, stop);
     done = true;
     app->limiter.remove_job(id);
@@ -10383,11 +10453,13 @@ void download(App* app, long long id, std::atomic<bool>& stop,
     }
     // C1: a completed job's refresh gate is forgotten; a deleted one below.
     if (row.status == L"completed") app->forget_refresh(id);
-    app->active.fetch_sub(1);
+    if (manual) app->manual_active.fetch_sub(1);
+    else app->active.fetch_sub(1);
     app->post_updated(true);
 }
 
 bool App::start(long long id) {
+    // Queue/scheduler start: obeys the global slot limit and counts as a slot.
     reap();
     if (shutdown || pending_removals.count(id)) return false;
     std::wstring job_queue;
@@ -10408,12 +10480,14 @@ bool App::start(long long id) {
         auto job = std::make_unique<Job>();
         job->queue = job_queue;
         job->max_retries = max_retries;
+        job->manual = false;
         Job* raw = job.get();
         jobs[id] = std::move(job);
         active.fetch_add(1);
         try {
             raw->thread = std::thread([this, id, raw] {
-                download(this, id, *raw->stop, raw->done, raw->max_retries);
+                download(this, id, *raw->stop, raw->done, raw->max_retries,
+                         false);
             });
         } catch (...) {
             active.fetch_sub(1);
@@ -10423,6 +10497,112 @@ bool App::start(long long id) {
     }
     refresh();
     return true;
+}
+
+bool App::start_manual(long long id) {
+    // User-started (Add URL, Resume, progress Start, File Info Start,
+    // Redownload, refreshed link): ignores queue/global limits and is NOT
+    // counted as a queue slot. Only one worker per job can exist at a time.
+    reap();
+    if (shutdown || pending_removals.count(id)) return false;
+    std::wstring job_queue;
+    int max_retries = 0;
+    {
+        Store native(native_path);
+        Row row = native.find(id);
+        if (row.id != id) return false;
+        if (row.speed_limit > 0) limiter.set_job(id, row.speed_limit);
+        job_queue = row.queue.empty() ? L"Default" : row.queue;
+        for (const auto& info : native.queues())
+            if (info.name == job_queue) max_retries = info.max_retries;
+        limiter.wake(id);
+    }
+    {
+        std::lock_guard<std::mutex> lock(jobs_mutex);
+        if (jobs.count(id)) return false;
+        auto job = std::make_unique<Job>();
+        job->queue = job_queue;
+        job->max_retries = max_retries;
+        job->manual = true;
+        Job* raw = job.get();
+        jobs[id] = std::move(job);
+        manual_active.fetch_add(1);
+        try {
+            raw->thread = std::thread([this, id, raw] {
+                download(this, id, *raw->stop, raw->done, raw->max_retries,
+                         true);
+            });
+        } catch (...) {
+            manual_active.fetch_sub(1);
+            jobs.erase(id);
+            return false;
+        }
+    }
+    refresh();
+    return true;
+}
+
+// Launch a user-requested start now (bypassing queue/global capacity). If the
+// previous worker for the same row is still unwinding after Pause/Stop, keep
+// the request pending until reap() collects that worker.
+bool manual_start_job(App* app, long long id) {
+    if (!app || !id || app->shutdown) return false;
+    // A worker that is already done but not yet reaped, or still unwinding
+    // after Pause/Stop, must not be raced: queue the request and mark the row
+    // start-requested now; consume_pending_manual_starts re-asserts the start
+    // after reap() removes the old worker and launches it manually.
+    if (app->is_stopping(id)) {
+        {
+            Store native(app->native_path);
+            if (native.valid()) native.request_start(id);
+        }
+        app->pending_manual_starts.insert(id);
+        present_progress_window(app, id);
+        app->post_updated(true);
+        return true;
+    }
+    if (app->start_manual(id)) {
+        present_progress_window(app, id);
+        return true;
+    }
+    if (app->is_stopping(id)) {
+        {
+            Store native(app->native_path);
+            if (native.valid()) native.request_start(id);
+        }
+        app->pending_manual_starts.insert(id);
+        present_progress_window(app, id);
+        app->post_updated(true);
+        return true;
+    }
+    return false;
+}
+
+// Consume pending manual starts after finished workers have been reaped.
+void consume_pending_manual_starts(App* app) {
+    if (!app || app->pending_manual_starts.empty()) return;
+    std::vector<long long> pending(app->pending_manual_starts.begin(),
+                                   app->pending_manual_starts.end());
+    app->pending_manual_starts.clear();
+    Store native(app->native_path);
+    if (!native.valid()) return;
+    for (long long id : pending) {
+        if (app->shutdown) return;
+        if (app->is_running(id)) {
+            if (app->is_stopping(id))
+                app->pending_manual_starts.insert(id);
+            continue;
+        }
+        Row row = native.find(id);
+        if (row.id != id || row.legacy) continue;
+        if (row.status == L"completed" || row.status == L"downloading" ||
+            row.status == L"probing" || row.status == L"awaiting")
+            continue;
+        if (!native.request_start(id)) continue;
+        app->resumed_for_error.insert(id);
+        app->error_shown.erase(id);
+        manual_start_job(app, id);
+    }
 }
 // Progress window button seams (ui_dialogs2 ProgressDialogInput): ctx is
 // the App; task_id is the decimal job id. Pause/Start mirrors Python
@@ -10478,9 +10658,13 @@ void progress_toggle_pause(void* ctx, const std::string& task_id) {
     auto* app = static_cast<App*>(ctx);
     if (!app || !app->window) return;
     long long id = std::stoll(task_id);
-    if (app->is_running(id)) {
+    if (app->is_running(id) && !app->is_stopping(id)) {
         progress_forget_limit_if_requested(app, id);
         app->pause_job(id);
+    } else if (app->is_running(id)) {
+        // Start pressed while the paused worker is still unwinding: accept
+        // the resume now and launch it as soon as that worker exits.
+        manual_start_job(app, id);
     } else {
         Store native(app->native_path);
         Row before = native.find(id);
@@ -10494,12 +10678,7 @@ void progress_toggle_pause(void* ctx, const std::string& task_id) {
                 app->resumed_for_error.insert(id);
                 app->error_shown.erase(id);
             }
-            Row row = native.find(id);
-            bool running = false;
-            for (const auto& info : native.queues())
-                if (info.name == row.queue) running = info.running;
-            if (!running) app->resume_override.insert(id);
-            app->queue_running = true;
+            manual_start_job(app, id);
         }
     }
     app->post_updated(true);
@@ -10527,6 +10706,11 @@ ui_dialogs2::ProgressSnapshot progress_snapshot_for_row(
     snap.url = utf8(row.url);
     snap.filename = utf8(row.filename);
     snap.status = utf8(row.status);
+    if (app) {
+        App::ConnectPhase phase = app->connect_phase(row.id);
+        if (phase.kind != 0 && row.status != L"completed")
+            snap.phase_text = utf8(App::connect_phase_text(phase));
+    }
     snap.size = row.size;
     snap.downloaded = row.done;
     snap.progress = row.size > 0
@@ -10792,6 +10976,9 @@ void advance_queue(App* app) {
                 app->resume_override.erase(id);
                 continue;
             }
+            // A manual resume accepted while the old worker is unwinding is
+            // launched by consume_pending_manual_starts, never by the queue.
+            if (app->pending_manual_starts.count(id)) continue;
             // A capture from the waiting page stays queued until the refresh
             // wait claims it (the override is kept for after the wait).
             if (refresh_wait_reserves(app, id, row)) continue;
@@ -10822,6 +11009,7 @@ void advance_queue(App* app) {
         if (!info.enabled || info.manual_stopped || !info.running ||
             !schedule_active(info, epoch_seconds())) continue;
         for (long long id : db.queued_ids(&info.name)) {
+            if (app->pending_manual_starts.count(id)) continue;
             if (app->active.load() >= app->max_concurrent) return;
             if (app->active_in_queue(info.name) >= info.max_active) break;
             if (refresh_wait_reserves(app, id, db.find(id))) continue;
@@ -10833,6 +11021,7 @@ void advance_queue(App* app) {
     }
     // A job whose queue was removed still runs under the default limit.
     for (long long id : db.queued_ids()) {
+        if (app->pending_manual_starts.count(id)) continue;
         if (app->active.load() >= app->max_concurrent) return;
         Row queued_row = db.find(id);
         if (refresh_wait_reserves(app, id, queued_row)) continue;
@@ -11469,16 +11658,11 @@ void add_from_input(App* app, bool save_as) {
         return;
     }
     SetWindowTextW(app->input, L"");
-    // Queue admission instead of a bare queued flag (Python add_url uses
-    // request_resume + start_requested): a stopped queue starts only this
-    // file through its one-job override and keeps its other members paused.
+    // A user-added URL starts immediately: manual starts ignore queue/global
+    // limits and do not occupy scheduler slots. request_start clears any
+    // error/retry state and marks the row queued before the worker claims it.
     if (!store.request_start(id)) store.update(id, "queued", 0, 0);
-    bool queue_is_running = false;
-    for (const auto& info : store.queues())
-        if (info.name == L"Default") queue_is_running = info.running;
-    if (!queue_is_running) app->resume_override.insert(id);
-    app->queue_running = true;
-    advance_queue(app);
+    manual_start_job(app, id);
 }
 
 constexpr int ID_LINK_URL = 601, ID_LINK_NAME = 602, ID_LINK_SOURCE = 603,
@@ -11669,17 +11853,11 @@ void submit_link(HWND hwnd, AddLinkState* state) {
     std::wstring queue_name = row.queue.empty() ? L"Default" : row.queue;
     SetWindowTextW(app->input, L"");
     DestroyWindow(hwnd);
-    // Queue admission instead of an unrestricted worker launch:
-    // request_start marks this job queued with a one-job resume override, so
-    // a stopped queue starts only this file and keeps its other members
-    // paused (same path as Resume/Redownload in the row menu).
+    // A user-added URL starts immediately: manual starts ignore queue/global
+    // limits and do not occupy scheduler slots. request_start marks the row
+    // queued (and clears any stale error/retry state) before the worker runs.
     if (!store.request_start(id)) store.update(id, "queued", 0, 0);
-    bool queue_is_running = false;
-    for (const auto& info : store.queues())
-        if (info.name == queue_name) queue_is_running = info.running;
-    if (!queue_is_running) app->resume_override.insert(id);
-    app->queue_running = true;
-    advance_queue(app);
+    manual_start_job(app, id);
     // A manual Add URL is another row-creating path: let an active wait
     // discover it (reservation kept it from starting).
     scan_refresh_candidates(app);
@@ -13756,7 +13934,7 @@ bool accept_refresh_offer(App* app, const Row& capture) {
     app->refresh_rejected.clear();
     if (app->refresh_wait_window && IsWindow(app->refresh_wait_window))
         DestroyWindow(app->refresh_wait_window);
-    app->queue_running = true;
+    manual_start_job(app, task.id);
     advance_queue(app);
     app->refresh();
     SetWindowTextW(app->status,
@@ -14025,8 +14203,7 @@ bool adopt_refresh_capture(App* app, const Row& capture,
     }
     forget_refresh_memory(app, db, task.id, capture.url);
     stop_refresh_wait(app, false);
-    app->queue_running = true;
-    advance_queue(app);
+    manual_start_job(app, task.id);
     app->refresh();
     SetWindowTextW(app->status,
                    L"New address accepted. Resuming the download.");
@@ -14114,8 +14291,11 @@ bool restart_refresh_capture(App* app, const Row& capture,
     }
     forget_refresh_memory(app, db, old.id, capture.url);
     stop_refresh_wait(app, false);
-    app->queue_running = true;
-    advance_queue(app);
+    {
+        Store launch_db(app->native_path);
+        launch_db.request_start(new_id);
+    }
+    manual_start_job(app, new_id);
     app->refresh();
     SetWindowTextW(app->status,
                    L"Restarted the download with the new link.");
@@ -16057,6 +16237,7 @@ AwaitingPromptOutcome prompt_awaiting_file_info_row(
     }
     ui_parity::CapturePromptChoice choice = dialog_result.choice;
     bool applied_start = false;
+    long long applied_start_id = 0;
     if (choice == ui_parity::CapturePromptChoice::start ||
         choice == ui_parity::CapturePromptChoice::later) {
         auto preview = ui_dialogs::file_info_acceptance(
@@ -16123,6 +16304,7 @@ AwaitingPromptOutcome prompt_awaiting_file_info_row(
                 // Stored headers (incl. dedicated cookies) are kept:
                 // the dialog never edits them into a credential field.
                 if (ok) ok = store.request_start(id);
+                if (ok) applied_start_id = id;
                 return ok;
             };
         callbacks.on_later =
@@ -16154,8 +16336,9 @@ AwaitingPromptOutcome prompt_awaiting_file_info_row(
                     applied.callback_ok;
     }
     app->refresh();
-    if (applied_start) app->queue_running = true;
-    advance_queue(app);
+    // File Info Start is a user action: launch it directly, ignoring queue
+    // and global capacity, and show its progress window.
+    if (applied_start && applied_start_id) manual_start_job(app, applied_start_id);
     return outcome;
 }
 
@@ -18875,6 +19058,8 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
                 run_pending_completion_action(app);
                 return 0;
             }
+            app->reap();
+            consume_pending_manual_starts(app);
             app->refresh();
             // Modeless drop target: harvest submitted URLs here (the
             // header submits into the model on Add and destroys itself).
@@ -18967,6 +19152,7 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
             if (!app->prompting_file_info) scan_refresh_candidates(app);
             prompt_for_awaiting_rows(app);
             app->reap();
+            consume_pending_manual_starts(app);
             finish_download_removals(app);
             app->refresh();
             // Let a second pending prompt through (one dialog per call) after
@@ -18983,7 +19169,8 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
                     Store native(app->native_path);
                     for (long long id : prompts) {
                         Row row = native.find(id);
-                        if (row.id == id && row.status == L"error")
+                        if (row.id == id && row.status == L"error" &&
+                            !app->refresh_phase_active(id))
                             show_download_error(app, row);
                     }
                 }
@@ -19601,15 +19788,8 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
                 // failure offers to refresh the address from its page.
                 app->resumed_for_error.insert(row.id);
                 app->error_shown.erase(row.id);
-                if (native.request_start(row.id)) {
-                    bool running = false;
-                    for (const auto& info : native.queues())
-                        if (info.name == row.queue) running = info.running;
-                    if (!running) app->resume_override.insert(row.id);
-                    app->queue_running = true;
-                }
+                if (native.request_start(row.id)) manual_start_job(app, row.id);
                 app->refresh();
-                advance_queue(app);
                 return 0;
             }
             if (LOWORD(wparam) == ID_REFRESH_ADDRESS) {
@@ -19821,30 +20001,28 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
             }
             if (LOWORD(wparam) == ID_RESUME) {
                 const Row* row = app->selected();
-                if (row && !row->legacy && !app->is_running(row->id) &&
-                    (row->status == L"paused" || row->status == L"error" ||
-                     row->status == L"canceled" ||
-                     row->status == L"queued")) {
-                    Store native(app->native_path);
-                    if (native.request_start(row->id)) {
-                        // Python _resumed_for_error: every explicit user
-                        // resume of a non-completed row may offer a link
-                        // refresh if the next attempt fails. Auto-starts do
-                        // not take this path.
-                        if (row->status == L"paused" ||
-                            row->status == L"error" ||
-                            row->status == L"canceled" ||
-                            row->status == L"queued") {
+                if (row && !row->legacy) {
+                    const bool running = app->is_running(row->id);
+                    const bool stopping = running && app->is_stopping(row->id);
+                    const bool resumable_status =
+                        row->status == L"paused" || row->status == L"error" ||
+                        row->status == L"canceled" || row->status == L"queued";
+                    if (stopping) {
+                        // The old worker is still unwinding: remember the
+                        // manual resume and launch once it has exited.
+                        manual_start_job(app, row->id);
+                    } else if (!running && resumable_status) {
+                        Store native(app->native_path);
+                        if (native.request_start(row->id)) {
+                            // Python _resumed_for_error: every explicit user
+                            // resume of a non-completed row may offer a link
+                            // refresh if the next attempt fails. Auto-starts
+                            // do not take this path.
                             app->resumed_for_error.insert(row->id);
                             app->error_shown.erase(row->id);
+                            manual_start_job(app, row->id);
+                            app->refresh();
                         }
-                        bool running = false;
-                        for (const auto& info : native.queues())
-                            if (info.name == row->queue) running = info.running;
-                        if (!running) app->resume_override.insert(row->id);
-                        app->queue_running = true;
-                        app->refresh();
-                        advance_queue(app); // enforces both queue and global slots
                     }
                 }
                 return 0;

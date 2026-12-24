@@ -535,6 +535,9 @@ struct ProgressSnapshot {
     int threads = 1;
     bool ranges = false;
     std::vector<ProgressSegmentInfo> segments;
+    // Transient in-memory refresh/connect activity (e.g. "Reading web page").
+    // When set it replaces the derived status text in the progress window.
+    std::string phase_text;
     // "Options on completion" tab. show_dialog is already resolved by the
     // caller (-1 inherit is folded into the global setting there); the tab
     // only edits the per-job override afterwards.
@@ -792,6 +795,7 @@ inline ProgressView build_progress_view(ProgressPresenter& presenter,
     else if (data.status == "canceled") v.status_text = "Canceled";
     else if (data.status == "paused") v.status_text = pct;
     else v.status_text = data.status;
+    if (!data.phase_text.empty()) v.status_text = data.phase_text;
     v.size_text = data.size ? format_size_display(data.size) : kEmDash;
     v.downloaded_text = format_size_display(data.downloaded) + "  (" + pct + ")";
     // Held rate/ETA (main.py:935-947).
@@ -823,6 +827,10 @@ inline ProgressView build_progress_view(ProgressPresenter& presenter,
     v.pct_value = pct_value;
     v.pause_button_text = data.status == "paused" ? "Start" : "Pause";
     v.pause_enabled = data.status == "paused" || data.status == "downloading";
+    if (!data.phase_text.empty() && data.status != "completed") {
+        v.pause_button_text = "Pause";
+        v.pause_enabled = true;
+    }
     int count = std::max(1, data.threads);
     v.threads_label =
         "Start positions and download progress by connections  (" +

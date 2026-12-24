@@ -142,9 +142,11 @@ class SourceInvariantTests(unittest.TestCase):
         # one refresh retry -- each bounded to a single call.
         self.assertEqual(run.count("run_download_once("), 3)
         self.assertEqual(run.count("run_download_once(app, id, stop, hint)"), 1)
-        # Two bounded uses: learning the hint's expiry age and the single
-        # durable re-resolve after the hint is dropped.
-        self.assertEqual(run.count("refreshable_error(row)"), 2)
+        # One bounded use: learning the hint's expiry age. The durable retry
+        # decision itself is not limited to expiry-class failures.
+        self.assertEqual(run.count("refreshable_error(row)"), 1)
+        self.assertIn(
+            'row.error_code != L"DISK" && row.error_code != L"IO"', run)
 
     def test_peer_progress_is_fresh_per_attempt_and_busy_retry_is_bounded(self):
         transfer = self.text[self.text.index("SegmentResult transfer_segment("):]

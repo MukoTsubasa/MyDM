@@ -73,6 +73,27 @@ class ConnectLoopTests(unittest.TestCase):
         self.assertIn("connect_phases[id] = next;", MAIN)
         self.assertNotIn('set_setting("connect_phase', MAIN)
 
+    def test_refresh_activity_stages_show_with_saved_bytes_in_list_and_progress(self):
+        for label in ("Connecting\\u2026", "Reading web page\\u2026",
+                      "Testing link ", "Requesting address again\\u2026"):
+            self.assertIn(label, MAIN)
+        refresh = MAIN[MAIN.index("bool refresh_expired_link("):
+                       MAIN.index("// Signed-link hint accessors")]
+        self.assertIn("set_connect_phase(row.id, 5)", refresh)
+        self.assertIn("set_connect_phase(refresh_id, 6)", refresh)
+        self.assertIn("set_connect_phase(row.id, 7, tried)", refresh)
+        self.assertIn("set_connect_phase(row.id, 8)", refresh)
+        # Refresh stages stay visible even with saved bytes and keep the
+        # progress window open instead of reporting the transient error.
+        overlay = MAIN[MAIN.index("ConnectPhase phase = connect_phase(row.id);"):
+                       MAIN.index("ConnectPhase phase = connect_phase(row.id);") + 300]
+        self.assertIn("refresh_phase_kind(phase.kind)", overlay)
+        self.assertIn("refresh_phase_active(row.id)", MAIN)
+        self.assertIn('refresh_phase_kind(connect_phase(id).kind)', MAIN)
+        ui = (ROOT / "native" / "ui_dialogs2.h").read_text(encoding="utf-8")
+        self.assertIn("std::string phase_text;", ui)
+        self.assertIn('if (!data.phase_text.empty()) v.status_text = data.phase_text;', ui)
+
     def test_constants(self):
         self.assertIn("kConnectAttempts = 4", HTTP)
         self.assertIn("kConnectRetryAfterCapSeconds = 30", HTTP)
