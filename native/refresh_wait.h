@@ -214,7 +214,12 @@ inline bool reserve_from_auto_start(const Wait& wait, long long row_id,
                                     std::string_view tab_url = {},
                                     std::string_view filename = {},
                                     long long file_size = -1) {
-    if (!wait.active || row_id <= wait.max_id) return false;
+    if (!wait.active) return false;
+    // The job being refreshed must stay parked for the whole wait: a queue
+    // start or schedule tick may not launch it with the old link mid-refresh.
+    if (row_id == wait.task_id) return true;
+    // Other pre-existing jobs are not candidates for this wait.
+    if (row_id <= wait.max_id) return false;
     if (page_key(source_url) == wait.page_key ||
         page_key(referer) == wait.page_key ||
         page_key(tab_url) == wait.page_key)

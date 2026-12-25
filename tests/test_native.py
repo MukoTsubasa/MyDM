@@ -2718,11 +2718,15 @@ class NativePreviewTests(unittest.TestCase):
         self.assertEqual(read_bytes_shared(final_path), DATA)
         new_token = _b64.urlsafe_b64encode(b"movie123|sig").decode().rstrip("=")
         with closing(sqlite3.connect(db)) as conn:
-            url, status = conn.execute(
-                "SELECT url,status FROM native_jobs WHERE id=?",
+            url, display_url, status = conn.execute(
+                "SELECT url,display_url,status FROM native_jobs WHERE id=?",
                 (job_id,)).fetchone()
         self.assertEqual(status, "completed")
-        self.assertIn(new_token, url)
+        # The original durable URL is kept for future link minting; the fresh
+        # accepted link is shown as the current/display address.
+        self.assertIn(old_token, url)
+        self.assertNotIn(new_token, url)
+        self.assertIn(new_token, display_url)
         self.assertTrue(new_token.startswith("bW92aWUxMjN"))
 
     def test_clear_completed_entries_keeps_paused_and_files(self):

@@ -330,6 +330,11 @@ struct Row {
     // Direct user-started download (Add URL/Add): stays in Default, starts
     // immediately and is never paused by Stop Queue.
     bool direct = false;
+    // Fresh link accepted from a browser capture/refresh. Displayed in the
+    // Address fields and used for the download attempt, while `url` keeps the
+    // original durable URL for minting future links (never overwritten by a
+    // short-lived signed URL).
+    std::wstring display_url;
     // S8: durable work-file identity and the persisted Last-Modified value.
     std::wstring partial_path, last_modified;
     double created_at = 0;  // Python history has fractional epoch seconds
@@ -740,6 +745,8 @@ public:
                      "ALTER TABLE native_jobs ADD COLUMN run_origin TEXT NOT NULL DEFAULT ''"},
                     {"direct",
                      "ALTER TABLE native_jobs ADD COLUMN direct INTEGER NOT NULL DEFAULT 0"},
+                    {"display_url",
+                     "ALTER TABLE native_jobs ADD COLUMN display_url TEXT NOT NULL DEFAULT ''"},
                 };
                 bool direct_missing = false;
                 for (const auto& col : extra) {
@@ -1087,8 +1094,8 @@ public:
         // A browser replacement is a new untrusted input, even if the
         // previous URL was entered manually. Commit both changes together.
         if (sql.sqlite3_prepare_v2(db, source == UrlSource::browser
-                ? "UPDATE native_jobs SET url=?,headers=?,origin='captured' WHERE id=?"
-                : "UPDATE native_jobs SET url=?,headers=? WHERE id=?", -1,
+                ? "UPDATE native_jobs SET url=?,headers=?,display_url='',origin='captured' WHERE id=?"
+                : "UPDATE native_jobs SET url=?,headers=?,display_url='' WHERE id=?", -1,
                 &st, nullptr) != SQLITE_OK) return false;
         bind_text_value(st, 1, utf8(url));
         bind_text_value(st, 2, utf8(headers));
@@ -1096,6 +1103,11 @@ public:
         bool ok = sql.sqlite3_step(st) == SQLITE_DONE;
         sql.sqlite3_finalize(st);
         return ok;
+    }
+    // Display/current URL: the accepted fresh link when one exists, else the
+    // original durable URL.
+    static std::wstring shown_url(const Row& row) {
+        return !row.display_url.empty() ? row.display_url : row.url;
     }
     bool replace_refreshed_url(long long id, const std::wstring& url,
                                bool restart) {
@@ -1114,8 +1126,8 @@ public:
         }
         if (ok) ok = sql.sqlite3_prepare_v2(db,
             restart
-                ? "UPDATE native_jobs SET url=?,done=0,size=0,validator='' WHERE id=?"
-                : "UPDATE native_jobs SET url=? WHERE id=?",
+                ? "UPDATE native_jobs SET display_url=?,done=0,size=0,validator='' WHERE id=?"
+                : "UPDATE native_jobs SET display_url=? WHERE id=?",
             -1, &st, nullptr) == SQLITE_OK;
         if (ok) {
             bind_text_value(st, 1, utf8(url));
@@ -1141,7 +1153,7 @@ public:
         bool ok = true;
         sqlite3_stmt* st = nullptr;
         ok = sql.sqlite3_prepare_v2(db,
-            "UPDATE native_jobs SET url=?1,headers=?2,origin='captured',"
+            "UPDATE native_jobs SET display_url=?1,headers=?2,origin='captured',"
             "done=0,size=0,validator='',status='queued',retry_count=0,"
             "next_retry_at=0,resume_override=1,pause_reason='',"
             "error_message='',error_code='' "
@@ -1199,7 +1211,7 @@ public:
         }
         sqlite3_stmt* st = nullptr;
         bool ok = sql.sqlite3_prepare_v2(db,
-            "UPDATE native_jobs SET url=?1,headers=?2,origin='captured',"
+            "UPDATE native_jobs SET display_url=?1,headers=?2,origin='captured',"
             "capture_id=CASE WHEN ?4!='' THEN ?4 ELSE capture_id END,"
             "filename=CASE WHEN ?5 THEN ?6 ELSE filename END,"
             "path=CASE WHEN ?5 THEN ?7 ELSE path END,"
@@ -1263,6 +1275,16 @@ public:
         if (!exec(("INSERT OR REPLACE INTO native_settings(key,value) "
                    "SELECT '" + task_cookies + "',value FROM native_settings "
                    "WHERE key='" + cap_cookies + "'").c_str()))
+            return false;
+        // Carry the fresh signed-link hint with the adopted capture so the
+        // next attempt can use it once; the durable original URL is untouched.
+        if (!exec(("INSERT OR REPLACE INTO native_settings(key,value) "
+                   "SELECT '" + task_hint + "',value FROM native_settings "
+                   "WHERE key='" + cap_hint + "'").c_str()))
+            return false;
+        if (!exec(("INSERT OR REPLACE INTO native_settings(key,value) "
+                   "SELECT '" + task_hint_time + "',value FROM native_settings "
+                   "WHERE key='" + cap_hint_time + "'").c_str()))
             return false;
         return exec(("DELETE FROM native_settings WHERE key IN (" +
                      key_list({cap_origin, cap_cookies, cap_hint,
@@ -1564,7 +1586,8 @@ public:
     // Transactional schedule-fire claim: persist running/auto/fire-key and
     // move paused members to queued in one commit, re-checked under the
     // write lock so a consumed key or manual stop can never be overridden.
-    bool apply_schedule_start(const std::wstring& name, long long fire_key) {
+    bool apply_schedule_start(const std::wstring& name, long long fire_key,
+                              long long hold_id = -1) {
         if (!db || !exec("BEGIN IMMEDIATE")) return false;
         long long manual = 0, fired = 0;
         bool found = false;
@@ -1605,9 +1628,11 @@ public:
                 "UPDATE native_jobs SET status='queued',retry_count=0,"
                 "next_retry_at=0,resume_override=0,pause_reason='',"
                 "error_message='',error_code='' "
-                "WHERE queue=? AND status='paused'", -1, &st, nullptr) == SQLITE_OK;
+                "WHERE queue=?1 AND status='paused' AND id!=?2", -1, &st,
+                nullptr) == SQLITE_OK;
             if (ok) {
                 bind_text_value(st, 1, utf8(name));
+                sql.sqlite3_bind_int64(st, 2, hold_id);
                 ok = sql.sqlite3_step(st) == SQLITE_DONE;
             }
             if (st) sql.sqlite3_finalize(st);
@@ -1676,7 +1701,8 @@ public:
     // Stop sets manual-stop, parks queued members, and reports active ids
     // for the caller to signal.
     bool apply_manual_queue_state(const std::wstring& name, bool running,
-                                  std::vector<long long>& pause_ids) {
+                                  std::vector<long long>& pause_ids,
+                                  long long hold_id = -1) {
         pause_ids.clear();
         if (!db || !exec("BEGIN IMMEDIATE")) return false;
         if (!running) {
@@ -1709,13 +1735,15 @@ public:
             const char* job_sql = running
                 ? "UPDATE native_jobs SET status='queued',retry_count=0,"
                   "next_retry_at=0,resume_override=0,pause_reason='',"
-                  "error_message='',error_code='' WHERE queue=? AND status='paused'"
+                  "error_message='',error_code='' WHERE queue=?1 AND status='paused' "
+                  "AND id!=?2"
                 : "UPDATE native_jobs SET status='paused',resume_override=0,"
                   "pause_reason='queue',error_message='',error_code='' "
                   "WHERE queue=? AND direct=0 AND status='queued'";
             ok = sql.sqlite3_prepare_v2(db, job_sql, -1, &st, nullptr) == SQLITE_OK;
             if (ok) {
                 bind_text_value(st, 1, utf8(name));
+                if (running) sql.sqlite3_bind_int64(st, 2, hold_id);
                 ok = sql.sqlite3_step(st) == SQLITE_DONE;
             }
             if (st) sql.sqlite3_finalize(st);
@@ -2011,7 +2039,7 @@ public:
             "UPDATE native_jobs SET status='queued',done=0,validator='',"
             "pause_reason='',error_message='',error_code='',retry_count=0,next_retry_at=0,"
             "resume_override=1,partial_path='',started_at=0,"
-            "last_attempt_at=0,prompt_kind='' "
+            "last_attempt_at=0,prompt_kind='',display_url='' "
             "WHERE id=? AND status!='downloading'", -1, &st, nullptr) == SQLITE_OK;
         if (ok) {
             sql.sqlite3_bind_int64(st, 1, id);
@@ -2105,11 +2133,11 @@ public:
         if (sql.sqlite3_prepare_v2(db,
                 "INSERT INTO native_jobs(url,filename,path,status,headers,"
                 "queue,speed_limit,threads,queue_position,"
-                 "description,source_url,category,created_at,prompt_kind,origin,size,direct) "
+                 "description,source_url,category,created_at,prompt_kind,origin,size,direct,display_url) "
                 "VALUES(?1,?2,?3,'paused',?4,?5,?6,?7,"
                 "COALESCE((SELECT MAX(queue_position) FROM native_jobs "
                 "WHERE queue=?5 AND status!='completed'),-1)+1,"
-                 "?8,?9,?10,?11,?12,?13,?14,?15)",
+                 "?8,?9,?10,?11,?12,?13,?14,?15,?16)",
                  -1, &st, nullptr) != SQLITE_OK) return 0;
         bind_text_value(st, 1, utf8(row.url));
         bind_text_value(st, 2, utf8(row.filename));
@@ -2128,6 +2156,7 @@ public:
         bind_text_value(st, 13, utf8(row.origin));
         sql.sqlite3_bind_int64(st, 14, row.size > 0 ? row.size : 0);
         sql.sqlite3_bind_int64(st, 15, row.direct ? 1 : 0);
+        bind_text_value(st, 16, utf8(row.display_url));
         bool ok = sql.sqlite3_step(st) == SQLITE_DONE;
         sql.sqlite3_finalize(st);
         return ok ? sql.sqlite3_last_insert_rowid(db) : 0;
@@ -3082,7 +3111,7 @@ public:
              "error_message,error_code,partial_path,last_modified,"
              "complete_show_dialog,complete_exit_app,complete_power,"
              "complete_force,complete_open_file,pause_reason,"
-             "run_origin,direct "
+             "run_origin,direct,display_url "
             "FROM native_jobs ORDER BY id DESC LIMIT 2000";
         sqlite3_stmt* st = nullptr;
         std::string history;
@@ -3174,6 +3203,7 @@ public:
                 r.pause_reason = wide(text(st, 34));
                 r.run_origin = wide(text(st, 35));
                 r.direct = sql.sqlite3_column_int64(st, 36) != 0;
+                r.display_url = wide(text(st, 37));
             }
             result.push_back(std::move(r));
         }
@@ -3193,7 +3223,7 @@ public:
                    "error_message,error_code,partial_path,last_modified,"
                    "complete_show_dialog,complete_exit_app,complete_power,"
                    "complete_force,complete_open_file,pause_reason,"
-                   "run_origin,direct "
+                   "run_origin,direct,display_url "
                  "FROM native_jobs WHERE id=?", -1, &st, nullptr) != SQLITE_OK)
             return row;
         sql.sqlite3_bind_int64(st, 1, id);
@@ -3239,6 +3269,7 @@ public:
             row.pause_reason = wide(text(st, 34));
             row.run_origin = wide(text(st, 35));
             row.direct = sql.sqlite3_column_int64(st, 36) != 0;
+            row.display_url = wide(text(st, 37));
         }
         sql.sqlite3_finalize(st);
         return row;
@@ -5056,7 +5087,7 @@ struct App {
               (row->size ? format_bytes(row->size) : L"unknown") +
               L"\r\n" + (row->legacy ? L"Existing app (read-only)" : L"Native preview") +
               L"  |  " + row->path +
-              (row->legacy ? L"" : L"\r\n" + row->url)
+              (row->legacy ? L"" : L"\r\n" + Store::shown_url(*row))
             : L"Select a download to see its details. Existing app records are read-only.";
         if (info != last_details) {
             SetWindowTextW(details, info.c_str());
@@ -5451,7 +5482,7 @@ struct App {
                     continue;
                 }
                 ui_dialogs2::ProgressSnapshot snap;
-                snap.url = utf8(row.url);
+                snap.url = utf8(Store::shown_url(row));
                 snap.filename = utf8(row.filename);
                 snap.status = utf8(row.status);
                 {
@@ -6307,7 +6338,7 @@ bool show_completion_window(App* app, const Row& row) {
     state->app = app;
     state->path = row.path;
     state->filename = row.filename;
-    state->url = row.url;
+    state->url = Store::shown_url(row);
     state->downloaded_line = row.size > 0
         ? L"Downloaded " + format_bytes(row.size) + L" (" +
               std::to_wstring(row.size) + L" Bytes)"
@@ -10257,6 +10288,9 @@ void run_download_once(App* app, long long id, std::atomic<bool>& stop,
     if (row.id != id) return;
     JobTrace* trace = app->trace_for(id);
     if (!url_override.empty()) row.url = url_override;
+    // A fresh accepted link is used for the attempt/display; the original
+    // `url` remains in the store for future link minting.
+    else if (!row.display_url.empty()) row.url = row.display_url;
     // Durable attempt (no hint): replay the origin-leg evidence if it was
     // stored. Hint attempts keep the final-leg evidence. The transfer's own
     // cross-origin filter still drops Cookie/Authorization on later hops.
@@ -10299,8 +10333,14 @@ void run_download_once(App* app, long long id, std::atomic<bool>& stop,
     // try_segmented may have just reset an approved restart from zero (or
     // created no segments at all); reload so the single-stream fallback starts
     // from the current persisted state rather than the pre-reset snapshot.
+    // Keep the effective URL for this attempt: a fresh signed hint or the
+    // accepted display link must not be replaced by the durable original URL.
+    const std::wstring attempt_url = row.url;
     row = db.find(id);
     if (row.id != id) return;
+    if (!url_override.empty()) row.url = url_override;
+    else if (!row.display_url.empty()) row.url = row.display_url;
+    else row.url = attempt_url;
     long long done = row.done, total = row.size;
     if (trace) trace->begin_live(done);
     bool resume = false;
@@ -10813,6 +10853,7 @@ bool refresh_expired_link(App* app, Row& row, Store& db, std::atomic<bool>& stop
         return false;
     }
     row.url = best_url;
+    row.display_url = best_url;
     // The old signed hint pointed at the expired link: drop it so the next
     // resume replays the refreshed durable request.
     clear_signed_hint(db, row.id);
@@ -11311,7 +11352,7 @@ void progress_cancel(void* ctx, const std::string& task_id) {
 ui_dialogs2::ProgressSnapshot progress_snapshot_for_row(
         App* app, Store& native, const Row& row) {
     ui_dialogs2::ProgressSnapshot snap;
-    snap.url = utf8(row.url);
+    snap.url = utf8(Store::shown_url(row));
     snap.filename = utf8(row.filename);
     snap.status = utf8(row.status);
     if (app) {
@@ -11416,6 +11457,9 @@ bool open_progress_window_for_job(App* app, Store& native, const Row& row,
 
 void present_progress_window(App* app, long long task_id, bool force) {
     if (!app || !app->window || !task_id || app->shutdown) return;
+    // While the "New link received" receipt is open the automatic progress
+    // window stays hidden. Only an explicit show (force) overrides that.
+    if (!force && app->deferred_progress.count(task_id)) return;
     app->deferred_progress.erase(task_id);
     Store native(app->native_path);
     if (!native.valid()) return;
@@ -11502,6 +11546,13 @@ void advance_queue(App* app) {
     // and a second query would then hand back the same row and stall the
     // remaining capacity.
     std::vector<Store::QueueInfo> snapshot = app->queues;
+    // A job waiting for a fresh refresh link must stay parked even if a
+    // schedule fires and queues the other paused jobs in its queue.
+    long long refresh_hold_id = 0;
+    {
+        std::lock_guard<std::mutex> lock(app->refresh_wait_mutex);
+        if (app->refresh_wait.active) refresh_hold_id = app->refresh_wait.task_id;
+    }
     // Schedule fire claims: plan from a job-row snapshot, commit start/stop
     // in single transactions (re-checked under the write lock), refresh the
     // snapshot, then signal workers for schedule stops. Manually started
@@ -11554,7 +11605,8 @@ void advance_queue(App* app) {
             auto plan = schedule_persistence::plan_schedule_fire(
                 qrow, jobs, now, local, startup);
             if (plan.action == schedule_persistence::FireAction::start) {
-                if (db.apply_schedule_start(info.name, plan.fire_key)) {
+                if (db.apply_schedule_start(info.name, plan.fire_key,
+                                            refresh_hold_id)) {
                     changed = true;
                     schedule_started.push_back(info.name);
                 }
@@ -11671,7 +11723,13 @@ bool start_queue_named(App* app, std::wstring name) {
         }
     if (!known && !db.save_queue(name, app->max_concurrent, false)) return false;
     std::vector<long long> ignored;
-    if (!db.apply_manual_queue_state(name, true, ignored)) return false;
+    long long hold_id = 0;
+    {
+        std::lock_guard<std::mutex> lock(app->refresh_wait_mutex);
+        if (app->refresh_wait.active) hold_id = app->refresh_wait.task_id;
+    }
+    if (!db.apply_manual_queue_state(name, true, ignored, hold_id))
+        return false;
     if (!was_running)
         show_tray_balloon(app, L"Queue \"" + name + L"\" started");
     app->queue_running = true;
@@ -14477,6 +14535,9 @@ bool refresh_wait_reserves(App* app, long long id, const Row& row) {
     if (!app) return false;
     std::lock_guard<std::mutex> lock(app->refresh_wait_mutex);
     if (!app->refresh_wait.active) return false;
+    // The target job itself is always reserved until the wait ends (even if
+    // it is queued/paused and a queue is started mid-wait).
+    if (id == app->refresh_wait.task_id) return true;
     if (refresh_row_rejected(app, row)) return false;
     return refresh_wait::reserve_from_auto_start(
         app->refresh_wait, id, utf8(row.source_url),
@@ -14871,7 +14932,10 @@ bool restart_refresh_capture(App* app, const Row& capture,
         return false;
     }
     Row replacement;
-    replacement.url = capture.url;
+    // Keep the original durable URL for future link minting; the accepted
+    // fresh link is the display/current URL only.
+    replacement.url = old.url;
+    replacement.display_url = capture.url;
     replacement.headers = capture.headers;
     replacement.filename = old.filename;
     replacement.path = old.path;
@@ -15042,6 +15106,32 @@ void start_refresh_probe(App* app, const Row& candidate) {
         }
         result.decision = refresh_offer::classify(job, facts);
         {
+            // Diagnostic trace for "This link isn't the same file": both
+            // comparison sides with name/size/type/status/queue only. URLs
+            // (and any credentials) are never written.
+            const auto safe = [](const std::string& value) {
+                return json_quote(utf8(sanitize_error_text(
+                    wide(value), 120)));
+            };
+            const std::string line =
+                "refresh_compare task=" + std::to_string(task.id) +
+                " capture=" + std::to_string(capture.id) +
+                " decision=" + refresh_offer::kind_text(result.decision.kind) +
+                " reason=" + refresh_offer::reason_text(result.decision.reason) +
+                " job_name=" + safe(utf8(task.filename)) +
+                " job_size=" + std::to_string(task.size) +
+                " job_type=" + safe(utf8(result.job_extension)) +
+                " job_status=" + safe(utf8(task.status)) +
+                " job_queue=" + safe(utf8(task.queue)) +
+                " capture_name=" + safe(utf8(result.server_name)) +
+                " capture_size=" + std::to_string(result.capture_size) +
+                " capture_type=" + safe(utf8(probe.content_type)) +
+                " capture_extension=" + safe(utf8(result.capture_extension)) +
+                " capture_status=" + safe(utf8(capture.status)) +
+                " capture_queue=" + safe(utf8(capture.queue)) + "\n";
+            trace_io::append(line);
+        }
+        {
             std::lock_guard<std::mutex> lock(app->refresh_probe_mutex);
             // Only the probe that still owns this row version may publish:
             // a newer probe for a replaced row would otherwise be overwritten
@@ -15079,8 +15169,10 @@ bool handle_refresh_probe_result(App* app, const RefreshProbeResult& result) {
         if (accepted) {
             const std::wstring received = result.server_name.empty()
                 ? capture.filename : result.server_name;
-            if (!show_refresh_received_window(app, result.wait_task, received))
+            if (!show_refresh_received_window(app, result.wait_task, received)) {
+                app->deferred_progress.erase(result.wait_task);
                 present_progress_window(app, result.wait_task);
+            }
         } else {
             app->deferred_progress.erase(result.wait_task);
         }
@@ -18211,7 +18303,7 @@ void open_properties_dialog(App* app, const Row& selected) {
     input.status = utf8(row.status);
     input.total_size = row.size;
     input.final_path = utf8(row.path);
-    input.url = utf8(row.url);
+    input.url = utf8(Store::shown_url(row));
     input.description = utf8(row.description);
     input.source_url = utf8(!row.source_url.empty()
         ? row.source_url
@@ -20100,6 +20192,7 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
             stop_refresh_wait(app, false);
             return 0;
         case WM_REFRESH_RECEIPT_DONE:
+            app->deferred_progress.erase(static_cast<long long>(wparam));
             present_progress_window(app, static_cast<long long>(wparam));
             return 0;
         case WM_UPDATED:
@@ -20271,7 +20364,7 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
                     ui_dialogs2::ProgressDialogInput input;
                     input.task_id = std::to_string(row->id);
                     input.initial.filename = utf8(row->filename);
-                    input.initial.url = utf8(row->url);
+                    input.initial.url = utf8(Store::shown_url(*row));
                     input.initial.status = utf8(row->status);
                     input.initial.size = row->size;
                     input.initial.downloaded = row->done;

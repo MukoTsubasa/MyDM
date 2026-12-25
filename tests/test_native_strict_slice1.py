@@ -146,14 +146,16 @@ class SourceInvariantTests(unittest.TestCase):
         # The assembly-only fast path must contain no source probe at all.
         self.assertNotIn("probe_segment_source", fast)
         self.assertIn("s8_existing_file_size(partial)", fast)
+        # Phase 4 moved the incomplete-resume check to the saved-offset
+        # resume probe; the assembly-only fast path must still precede it.
         self.assertLess(block.index("if (all_complete)"),
-                        block.index("probe_segment_source_result"))
+                        block.index("probe_resume_source_result"))
         self.assertIn("the completed partial is missing or has the wrong size",
                       block)
 
     def test_error_presentation_is_decoupled_from_progress_window(self):
         block = self.region("void refresh_progress(Store& native",
-                            "bool start(long long id, const std::wstring& origin);")
+                            "bool start(long long id, const std::wstring& origin = L\"queue\");")
         error = block.index('if (row.status == L"error")')
         window_gate = block.index("if (existing == progress_windows.end())")
         self.assertLess(error, window_gate)

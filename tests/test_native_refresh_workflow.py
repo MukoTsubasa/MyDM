@@ -199,6 +199,11 @@ int main() {
           "tab page reserved");
     check(!reserve_from_auto_start(wait, 10, "https://site.example/download",
                                    ""), "old job not reserved");
+    // The job being refreshed itself is always held for the whole wait so a
+    // queue start cannot launch it with the old link mid-refresh.
+    check(reserve_from_auto_start(wait, 7, "https://other.example/", "",
+                                  "", "unrelated.bin", 42),
+          "refreshing target job reserved");
     check(!reserve_from_auto_start(wait, 11, "https://other.example/", ""),
           "unrelated row not reserved");
     check(reserve_from_auto_start(wait, 11, "https://other.example/", "",
@@ -463,7 +468,7 @@ class RefreshWorkflowSourceTests(unittest.TestCase):
     def test_progress_window_survives_the_initial_refresh_attempt(self):
         progress = slice_between(
             self.text, "void refresh_progress(Store& native",
-            "bool start(long long id, const std::wstring& origin);")
+            "bool start(long long id, const std::wstring& origin = L\"queue\");")
         self.assertIn(
             "existing != progress_windows.end() && !is_running(row.id)",
             progress)

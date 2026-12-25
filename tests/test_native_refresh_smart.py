@@ -84,6 +84,8 @@ class _Handler(BaseHTTPRequestHandler):
                         (int(match.group(1)),
                          int(match.group(2)) if match.group(2) else -1))
                 server.mirror_cookies.append(self.headers.get("Cookie") or "")
+            else:
+                server.media_hits += 1
             total = len(data)
             start, end = 0, total - 1
             match = re.match(r"bytes=(\d+)-(\d*)", self.headers.get("Range") or "")
@@ -256,6 +258,7 @@ class SmartRefreshTests(unittest.TestCase):
         self.server.slow_page_hits = 0
         self.server.mirror_ranges = []
         self.server.mirror_cookies = []
+        self.server.media_hits = 0
         self.server.forbidden_hits = 0
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
         self.addCleanup(self.server.server_close)
@@ -356,12 +359,29 @@ class SmartRefreshTests(unittest.TestCase):
                 "row was not selected")
         return proc, window
 
+    def start_queue(self, window):
+        self.user32.lib.PostMessageW(window, WM_COMMAND, 113, 0)
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            with closing(sqlite3.connect(self.db)) as conn:
+                row = conn.execute(
+                    "SELECT running FROM native_queues WHERE name='Default'"
+                ).fetchone()
+            if row and row[0] == 1:
+                return
+            time.sleep(.05)
+        self.fail("queue did not start")
+
     def start_wait(self, window):
         self.user32.lib.PostMessageW(window, WM_COMMAND, ID_REFRESH_ADDRESS, 0)
         deadline = time.monotonic() + 10
         while time.monotonic() < deadline:
             waiting = self.visible("MyDMNativeRefreshWaiting")
             if waiting:
+                # Phase 3: new queues start stopped. These refresh tests cover
+                # the normal queue flow, so start the default queue now that
+                # the wait is active; the waiting job stays parked.
+                self.start_queue(window)
                 return waiting
             time.sleep(.05)
         self.fail("waiting window did not appear")
@@ -424,6 +444,33 @@ class SmartRefreshTests(unittest.TestCase):
         proc.wait(timeout=15)
 
     # -- tests -------------------------------------------------------------
+    def test_queue_start_during_refresh_wait_keeps_target_parked(self):
+        # Regression for the queued-refresh failure: the waiting job belongs to
+        # a queue. Starting that queue mid-wait must not launch the target with
+        # the old link; it stays parked until a fresh capture is accepted.
+        job_id, _, _ = self.prepare_job()
+        proc, window = self.launch(answer="yes", select_id=job_id)
+        self.start_wait(window)
+        self.user32.lib.PostMessageW(window, WM_COMMAND, 113, 0)  # Start Queue
+        time.sleep(1.5)
+        row = self.job(job_id)
+        self.assertEqual(row["status"], "paused",
+                         "queued target started with the old link mid-wait")
+        self.assertEqual(self.server.media_hits, 0,
+                         "old target link was requested during the wait")
+        self.assertTrue(self.visible("MyDMNativeRefreshWaiting"),
+                        "wait window disappeared when the queue started")
+        # A fresh capture still resolves the wait and downloads from it.
+        capture = self.insert_capture(
+            f"http://127.0.0.1:{self.server.server_port}/mirror/movie.mp4",
+            "movie.mp4", len(BODY))
+        self.wake(window)
+        self.wait_for(lambda: "mirror" in self.job(job_id)["display_url"],
+                      message="fresh capture was not adopted after queue start")
+        self.wait_for(lambda: self.job(job_id)["status"] == "completed",
+                      message="download from the fresh link did not complete")
+        self.close_app(proc, window)
+
     def test_same_size_mirror_different_name_yes_keeps_name_and_progress(self):
         job_id, target, partial = self.prepare_job()
         with closing(sqlite3.connect(self.db)) as conn:
@@ -444,11 +491,15 @@ class SmartRefreshTests(unittest.TestCase):
         self.wake(window)
         # Yes continues with the new link but keeps the name the job had.
         row = self.wait_for(
-            lambda: ("mirror" in self.job(job_id)["url"]
+            lambda: ("mirror" in self.job(job_id)["display_url"]
                      and dict(self.job(job_id))),
             message="link was not adopted")
         self.assertEqual(row["filename"], "movie.mp4")
         self.assertEqual(pathlib.Path(row["path"]).name, "movie.mp4")
+        # The original durable URL stays intact for minting future links; the
+        # accepted fresh link is the display/current address.
+        self.assertTrue(row["url"].endswith("/media/movie.mp4"))
+        self.assertIn("/mirror/movie.mp4", row["display_url"])
         self.wait_for(lambda: self.job(job_id)["status"] == "completed",
                       message="download did not complete")
         # The resumed transfer asked for the remainder, not the whole file
@@ -501,7 +552,7 @@ class SmartRefreshTests(unittest.TestCase):
             page=self.page_url() + "?again=1")
         self.wake(window)
         row = self.wait_for(
-            lambda: ("mirror" in self.job(job_id)["url"] and
+            lambda: ("mirror" in self.job(job_id)["display_url"] and
                      dict(self.job(job_id))),
             message="numbered capture was not adopted")
         self.assertEqual(row["filename"], "movie.mp4")
@@ -539,7 +590,7 @@ class SmartRefreshTests(unittest.TestCase):
             "movie.mp4", len(BODY), capture_id="cap-good")
         self.assertEqual(second, first, "expected the row id to be reused")
         self.wake(window)
-        self.wait_for(lambda: "mirror" in self.job(job_id)["url"],
+        self.wait_for(lambda: "mirror" in self.job(job_id)["display_url"],
                       message="replacement capture was not adopted")
         self.close_app(proc, window)
 
@@ -552,7 +603,7 @@ class SmartRefreshTests(unittest.TestCase):
         self.insert_capture(
             f"http://127.0.0.1:{self.server.server_port}/mirror/movie.mp4",
             "movie.mp4", len(BODY), capture_id="cap-timer")
-        self.wait_for(lambda: "mirror" in self.job(job_id)["url"], timeout=40,
+        self.wait_for(lambda: "mirror" in self.job(job_id)["display_url"], timeout=40,
                       message="timer did not claim the capture")
         self.close_app(proc, window)
 
@@ -616,7 +667,7 @@ class SmartRefreshTests(unittest.TestCase):
             "movie.mp4", len(BODY), capture_id="cap-receipt")
         self.wake(window)
         self.wait_for(
-            lambda: "mirror" in self.job(job_id)["url"],
+            lambda: "mirror" in self.job(job_id)["display_url"],
             message="window did not close with a new link")
         receipt = self.wait_for(
             lambda: self.visible("MyDMNativeRefreshReceived"),
@@ -653,7 +704,7 @@ class SmartRefreshTests(unittest.TestCase):
             status="awaiting", prompt_kind="file_info")
         self.wake(window)
         self.wait_for(
-            lambda: "mirror" in self.job(job_id)["url"],
+            lambda: "mirror" in self.job(job_id)["display_url"],
             message="details-different awaiting capture was not adopted")
         self.wait_for(
             lambda: self.job(capture) is None,
@@ -715,6 +766,14 @@ class SmartRefreshTests(unittest.TestCase):
             message="replacement did not complete")
         final = pathlib.Path(self.job(replacement)["path"])
         self.assertEqual(final.read_bytes(), OTHER)
+        with closing(sqlite3.connect(self.db)) as conn:
+            original, shown = conn.execute(
+                "SELECT url,display_url FROM native_jobs WHERE id=?",
+                (replacement,)).fetchone()
+        self.assertTrue(original.endswith("/media/movie.mp4"),
+                        "durable original URL must survive the restart")
+        self.assertIn("/mirror/movie.mp4", shown,
+                      "accepted fresh link must be the display address")
         with closing(sqlite3.connect(self.db)) as conn:
             self.assertEqual(conn.execute(
                 "SELECT COUNT(*) FROM native_jobs").fetchone()[0], 1)
@@ -822,6 +881,7 @@ class SmartRefreshTests(unittest.TestCase):
                              "VALUES(?,?)", (key, value))
             conn.commit()
         proc, window = self.launch()
+        self.start_queue(window)
         self.wait_for(lambda: self.job(job_id) is None,
                       message="journal did not delete the old job")
         self.assertFalse(partial.exists(), "old partial survived recovery")
