@@ -321,6 +321,8 @@ struct Row {
     std::wstring description, source_url, category = L"General", prompt_kind;
     // Last terminal failure ('' when the job is (re)started or succeeds).
     std::wstring error_message, error_code;
+    // Why a paused job stopped: "user", "queue" or "interrupted" ('' legacy).
+    std::wstring pause_reason;
     // S8: durable work-file identity and the persisted Last-Modified value.
     std::wstring partial_path, last_modified;
     double created_at = 0;  // Python history has fractional epoch seconds
@@ -687,13 +689,16 @@ public:
             }
             {
                 // Terminal failure detail (Python downloads.error_message/
-                // error_code). Additive ALTERs only; existing rows default to
-                // '' and a later attempt clears both.
+                // error_code) and the reason a row is paused (user/queue/
+                // interrupted). Additive ALTERs only; existing rows default to
+                // '' and a later attempt clears them.
                 const char* extra[][2] = {
                     {"error_message",
                      "ALTER TABLE native_jobs ADD COLUMN error_message TEXT NOT NULL DEFAULT ''"},
                     {"error_code",
                      "ALTER TABLE native_jobs ADD COLUMN error_code TEXT NOT NULL DEFAULT ''"},
+                    {"pause_reason",
+                     "ALTER TABLE native_jobs ADD COLUMN pause_reason TEXT NOT NULL DEFAULT ''"},
                 };
                 for (const auto& col : extra) {
                     sqlite3_stmt* probe = nullptr;
@@ -784,7 +789,15 @@ public:
         return db && sql.sqlite3_exec(db, statement, nullptr, nullptr, nullptr) == SQLITE_OK;
     }
     bool recover_interrupted() {
-        return exec("UPDATE native_jobs SET status='paused' WHERE status='downloading'");
+        return exec("UPDATE native_jobs SET status='paused',pause_reason='interrupted',"
+                    "error_message='',error_code='' "
+                    "WHERE status IN ('downloading','probing')");
+    }
+    // The app is exiting while workers are still active: their stop path
+    // persists 'paused', so remember the interruption reason first.
+    bool mark_running_interrupted() {
+        return exec("UPDATE native_jobs SET pause_reason='interrupted' "
+                    "WHERE status IN ('downloading','probing')");
     }
     std::wstring setting(const char* key) {
         if (!db) return L"";
@@ -1022,7 +1035,8 @@ public:
         ok = sql.sqlite3_prepare_v2(db,
             "UPDATE native_jobs SET url=?1,headers=?2,origin='captured',"
             "done=0,size=0,validator='',status='queued',retry_count=0,"
-            "next_retry_at=0,resume_override=1,error_message='',error_code='' "
+            "next_retry_at=0,resume_override=1,pause_reason='',"
+            "error_message='',error_code='' "
             "WHERE id=?3 AND status IN ('paused','error','canceled','queued')",
             -1, &st, nullptr) == SQLITE_OK;
         if (ok) {
@@ -1083,7 +1097,7 @@ public:
             "path=CASE WHEN ?5 THEN ?7 ELSE path END,"
             "source_url=CASE WHEN ?8!='' THEN ?8 ELSE source_url END,"
             "status='queued',resume_override=1,retry_count=0,next_retry_at=0,"
-            "error_message='',error_code='' "
+            "pause_reason='',error_message='',error_code='' "
             "WHERE id=?3 AND status IN ('paused','error','canceled','queued')",
             -1, &st, nullptr) == SQLITE_OK;
         if (ok) {
@@ -1450,7 +1464,8 @@ public:
         if (ok) {
             sqlite3_stmt* st = nullptr;
             ok = sql.sqlite3_prepare_v2(db,
-                "UPDATE native_jobs SET status='queued' "
+                "UPDATE native_jobs SET status='queued',pause_reason='',"
+                "error_message='',error_code='' "
                 "WHERE queue=? AND status='paused'", -1, &st, nullptr) == SQLITE_OK;
             if (ok) {
                 bind_text_value(st, 1, utf8(name));
@@ -1504,7 +1519,8 @@ public:
         if (ok) {
             st = nullptr;
             ok = sql.sqlite3_prepare_v2(db,
-                "UPDATE native_jobs SET status='paused',resume_override=0 "
+                "UPDATE native_jobs SET status='paused',resume_override=0,"
+                "pause_reason='queue',error_message='',error_code='' "
                 "WHERE queue=? AND status='queued'", -1, &st, nullptr) == SQLITE_OK;
             if (ok) {
                 bind_text_value(st, 1, utf8(name));
@@ -1551,8 +1567,10 @@ public:
         if (ok) {
             st = nullptr;
             const char* job_sql = running
-                ? "UPDATE native_jobs SET status='queued' WHERE queue=? AND status='paused'"
-                : "UPDATE native_jobs SET status='paused',resume_override=0 "
+                ? "UPDATE native_jobs SET status='queued',pause_reason='',"
+                  "error_message='',error_code='' WHERE queue=? AND status='paused'"
+                : "UPDATE native_jobs SET status='paused',resume_override=0,"
+                  "pause_reason='queue',error_message='',error_code='' "
                   "WHERE queue=? AND status='queued'";
             ok = sql.sqlite3_prepare_v2(db, job_sql, -1, &st, nullptr) == SQLITE_OK;
             if (ok) {
@@ -1573,7 +1591,7 @@ public:
         sqlite3_stmt* st = nullptr;
         if (sql.sqlite3_prepare_v2(db,
                 "UPDATE native_jobs SET status='queued',retry_count=?,next_retry_at=?,"
-                "last_attempt_at=?,error_message='',error_code='' WHERE id=?",
+                "last_attempt_at=?,pause_reason='',error_message='',error_code='' WHERE id=?",
                 -1, &st, nullptr) != SQLITE_OK) return false;
         sql.sqlite3_bind_int64(st, 1, count);
         sql.sqlite3_bind_double(st, 2, next_at);
@@ -1583,9 +1601,24 @@ public:
         sql.sqlite3_finalize(st);
         return ok;
     }
+    // Remember why a job was paused without changing its status: the worker
+    // persists 'paused' asynchronously and update() preserves this reason.
+    bool set_pause_reason(long long id, const std::wstring& reason) {
+        if (!db) return false;
+        sqlite3_stmt* st = nullptr;
+        if (sql.sqlite3_prepare_v2(db,
+                "UPDATE native_jobs SET pause_reason=? WHERE id=? "
+                "AND status NOT IN ('completed','error')",
+                -1, &st, nullptr) != SQLITE_OK) return false;
+        bind_text_value(st, 1, utf8(reason));
+        sql.sqlite3_bind_int64(st, 2, id);
+        bool ok = sql.sqlite3_step(st) == SQLITE_DONE;
+        sql.sqlite3_finalize(st);
+        return ok;
+    }
     void reset_retry(long long id) {
         std::string statement =
-            "UPDATE native_jobs SET retry_count=0,next_retry_at=0,"
+            "UPDATE native_jobs SET retry_count=0,next_retry_at=0,pause_reason='',"
             "error_message='',error_code='' WHERE id=" +
             std::to_string(id);
         exec(statement.c_str());
@@ -1779,7 +1812,8 @@ public:
         sqlite3_stmt* st = nullptr;
         bool ok = sql.sqlite3_prepare_v2(db,
             "UPDATE native_jobs SET status='queued',retry_count=0,"
-            "next_retry_at=0,resume_override=1,error_message='',error_code='' "
+            "next_retry_at=0,resume_override=1,pause_reason='',"
+            "error_message='',error_code='' "
             "WHERE id=? AND status IN ('paused','error','awaiting','canceled','queued')",
             -1, &st, nullptr) == SQLITE_OK;
         if (ok) {
@@ -1808,7 +1842,7 @@ public:
         sqlite3_stmt* st = nullptr;
         bool ok = sql.sqlite3_prepare_v2(db,
             "UPDATE native_jobs SET status='queued',done=0,validator='',"
-            "error_message='',error_code='',retry_count=0,next_retry_at=0,"
+            "pause_reason='',error_message='',error_code='',retry_count=0,next_retry_at=0,"
             "resume_override=1,partial_path='',started_at=0,"
             "last_attempt_at=0,prompt_kind='' "
             "WHERE id=? AND status!='downloading'", -1, &st, nullptr) == SQLITE_OK;
@@ -2263,8 +2297,8 @@ public:
             if (ok) ok = sql.sqlite3_prepare_v2(db,
                 "UPDATE native_jobs SET status='queued',done=0,size=0,"
                 "validator='',etag='',last_modified='',next_check=0,"
-                "last_checked=?,error_message='',error_code='',retry_count=0,"
-                "next_retry_at=0 WHERE id=? AND status='completed' AND "
+                "last_checked=?,pause_reason='',error_message='',error_code='',"
+                "retry_count=0,next_retry_at=0 WHERE id=? AND status='completed' AND "
                 "queue IN (SELECT name FROM native_queues WHERE kind='sync')",
                 -1, &st, nullptr) == SQLITE_OK;
             if (ok) {
@@ -2335,40 +2369,42 @@ public:
             }
         }
         // Python stamps started_at/last_attempt_at when an attempt begins
-        // (transition into downloading), not on every progress tick.
-        bool stamp = false;
-        if (std::string(status) == "downloading") {
+        // (transition into downloading), not on every progress tick. Terminal
+        // failure also stamps last_attempt_at so a failure before any byte
+        // moves (unwritable folder, disk full, link error) records its try.
+        const bool failed = std::string(status) == "error";
+        bool stamp_start = false;
+        if (!failed && std::string(status) == "downloading") {
             sqlite3_stmt* read = nullptr;
             if (sql.sqlite3_prepare_v2(db,
                     "SELECT status FROM native_jobs WHERE id=?", -1,
                     &read, nullptr) == SQLITE_OK) {
                 sql.sqlite3_bind_int64(read, 1, id);
                 if (sql.sqlite3_step(read) == SQLITE_ROW)
-                    stamp = wide(text(read, 0)) != L"downloading";
+                    stamp_start = wide(text(read, 0)) != L"downloading";
                 sql.sqlite3_finalize(read);
             }
         }
-        const bool failed = std::string(status) == "error";
         sqlite3_stmt* st = nullptr;
         // The optional binding is NULL for ordinary progress ticks. A new
         // representation commits its identity and zero offset atomically.
         // error_message/error_code are written only for a terminal failure;
         // every other transition (start/retry/pause/success) clears them.
-        const char* sql_text = stamp
-            ? (failed
+        // pause_reason is preserved while paused and cleared otherwise.
+        const char* sql_text = failed
+            ? "UPDATE native_jobs SET status=?1,done=?2,size=?3,last_attempt_at=?4,"
+              "validator=COALESCE(?6,validator),"
+              "error_message=COALESCE(?7,''),error_code=COALESCE(?8,''),"
+              "pause_reason='' WHERE id=?5"
+            : (stamp_start
                 ? "UPDATE native_jobs SET status=?1,done=?2,size=?3,started_at=?4,"
                   "last_attempt_at=?4,validator=COALESCE(?6,validator),"
-                  "error_message=COALESCE(?7,''),error_code=COALESCE(?8,'') WHERE id=?5"
-                : "UPDATE native_jobs SET status=?1,done=?2,size=?3,started_at=?4,"
-                  "last_attempt_at=?4,validator=COALESCE(?6,validator),"
-                  "error_message='',error_code='' WHERE id=?5")
-            : (failed
-                ? "UPDATE native_jobs SET status=?1,done=?2,size=?3,"
-                  "validator=COALESCE(?6,validator),"
-                  "error_message=COALESCE(?7,''),error_code=COALESCE(?8,'') WHERE id=?5"
+                  "error_message='',error_code='',pause_reason='' WHERE id=?5"
                 : "UPDATE native_jobs SET status=?1,done=?2,size=?3,"
                   "validator=COALESCE(?6,validator),"
-                  "error_message='',error_code='' WHERE id=?5");
+                  "error_message='',error_code='',"
+                  "pause_reason=CASE WHEN ?1 IN ('paused','downloading') "
+                  "THEN pause_reason ELSE '' END WHERE id=?5");
         if (sql.sqlite3_prepare_v2(db, sql_text,
                 -1, &st, nullptr) != SQLITE_OK) {
             if (terminal) exec("ROLLBACK");
@@ -2377,7 +2413,8 @@ public:
         bind_text_value(st, 1, status);
         sql.sqlite3_bind_int64(st, 2, done);
         sql.sqlite3_bind_int64(st, 3, size);
-        if (stamp) sql.sqlite3_bind_double(st, 4, epoch_seconds());
+        if (failed || stamp_start)
+            sql.sqlite3_bind_double(st, 4, epoch_seconds());
         sql.sqlite3_bind_int64(st, 5, id);
         if (new_validator) bind_text_value(st, 6, utf8(*new_validator));
         if (failed) {
@@ -2802,7 +2839,7 @@ public:
              "started_at,last_attempt_at,origin,python_source_id,"
              "error_message,error_code,partial_path,last_modified,"
              "complete_show_dialog,complete_exit_app,complete_power,"
-             "complete_force,complete_open_file "
+             "complete_force,complete_open_file,pause_reason "
             "FROM native_jobs ORDER BY id DESC LIMIT 2000";
         sqlite3_stmt* st = nullptr;
         std::string history;
@@ -2891,6 +2928,7 @@ public:
                 r.completion_power = wide(text(st, 31));
                 r.completion_force = sql.sqlite3_column_int64(st, 32) != 0;
                 r.completion_open_file = wide(text(st, 33));
+                r.pause_reason = wide(text(st, 34));
             }
             result.push_back(std::move(r));
         }
@@ -2909,7 +2947,7 @@ public:
                    "started_at,last_attempt_at,python_source_id,origin,"
                    "error_message,error_code,partial_path,last_modified,"
                    "complete_show_dialog,complete_exit_app,complete_power,"
-                   "complete_force,complete_open_file "
+                   "complete_force,complete_open_file,pause_reason "
                  "FROM native_jobs WHERE id=?", -1, &st, nullptr) != SQLITE_OK)
             return row;
         sql.sqlite3_bind_int64(st, 1, id);
@@ -2952,6 +2990,7 @@ public:
             row.completion_power = wide(text(st, 31));
             row.completion_force = sql.sqlite3_column_int64(st, 32) != 0;
             row.completion_open_file = wide(text(st, 33));
+            row.pause_reason = wide(text(st, 34));
         }
         sql.sqlite3_finalize(st);
         return row;
@@ -3074,6 +3113,9 @@ public:
             "UPDATE native_jobs SET queue=?1,resume_override=0,"
             + std::string(move_to.empty()
                 ? "status=CASE WHEN status='queued' THEN 'paused' ELSE status END,"
+                  "pause_reason=CASE WHEN status='queued' THEN 'queue' ELSE pause_reason END,"
+                  "error_message=CASE WHEN status='queued' THEN '' ELSE error_message END,"
+                  "error_code=CASE WHEN status='queued' THEN '' ELSE error_code END,"
                   "queue_position=NULL "
                 : "queue_position=COALESCE((SELECT MAX(queue_position) FROM native_jobs "
                   "WHERE queue=?1 AND status!='completed'),-1)+1 ")
@@ -4578,6 +4620,10 @@ struct App {
     std::atomic<bool> shutdown{false};
     ~App() {
         shutdown = true;
+        {
+            Store native(native_path);
+            if (native.valid()) native.mark_running_interrupted();
+        }
         stop_all();
         join_all();
         if (taskbar) {
@@ -10666,6 +10712,10 @@ void progress_toggle_pause(void* ctx, const std::string& task_id) {
     long long id = std::stoll(task_id);
     if (app->is_running(id) && !app->is_stopping(id)) {
         progress_forget_limit_if_requested(app, id);
+        {
+            Store native(app->native_path);
+            native.set_pause_reason(id, L"user");
+        }
         app->pause_job(id);
     } else if (app->is_running(id)) {
         // Start pressed while the paused worker is still unwinding: accept
@@ -10695,13 +10745,19 @@ void progress_cancel(void* ctx, const std::string& task_id) {
     long long id = std::stoll(task_id);
     progress_forget_limit_if_requested(app, id);
     if (app->is_running(id)) {
+        {
+            Store native(app->native_path);
+            native.set_pause_reason(id, L"user");
+        }
         app->pause_job(id);
     } else {
         Store native(app->native_path);
         Row row = native.find(id);
         if (row.id == id && (row.status == L"queued" ||
-                             row.status == L"downloading"))
+                             row.status == L"downloading")) {
+            native.set_pause_reason(id, L"user");
             native.update(id, "paused", row.done, row.size);
+        }
     }
     app->post_updated(true);
 }
@@ -10964,7 +11020,10 @@ void advance_queue(App* app) {
             app->queues = db.queues();
             snapshot = app->queues;
         }
-        for (long long id : to_pause) app->pause_job(id);
+        for (long long id : to_pause) {
+            db.set_pause_reason(id, L"queue");
+            app->pause_job(id);
+        }
         if (!to_pause.empty()) app->refresh();
     }
     // Python's request_resume allows exactly one explicitly requested file
@@ -11065,7 +11124,10 @@ bool stop_queue_named(App* app, std::wstring name) {
     if (!db.valid()) return false;
     std::vector<long long> pause_ids;
     if (!db.apply_manual_queue_state(name, false, pause_ids)) return false;
-    for (long long id : pause_ids) app->pause_job(id);
+    for (long long id : pause_ids) {
+        db.set_pause_reason(id, L"queue");
+        app->pause_job(id);
+    }
     for (auto it = app->resume_override.begin();
          it != app->resume_override.end();) {
         Row row = db.find(*it);
@@ -13116,6 +13178,7 @@ std::string native_message(const Json& request, const std::wstring& db_path,
             return prefix + "\"ok\":true}";
         }
         if (control == "pause") {
+            store.set_pause_reason(id, L"user");
             store.update(id, "paused", row.done, row.size);
             return prefix + "\"ok\":true}";
         }
@@ -15042,6 +15105,10 @@ void finish_download_removals(App* app) {
 void exit_application(App* app) {
     if (!app || !app->window) return;
     app->shutdown = true;
+    {
+        Store native(app->native_path);
+        if (native.valid()) native.mark_running_interrupted();
+    }
     app->stop_all();
     app->join_all();
     finish_download_removals(app);
@@ -17538,6 +17605,25 @@ void open_properties_dialog(App* app, const Row& selected) {
     input.source_url = utf8(!row.source_url.empty()
         ? row.source_url
         : referer_from_headers(row.headers));
+    input.last_attempt_at = row.last_attempt_at;
+    input.pause_reason = utf8(row.pause_reason);
+    input.retry_count = row.retry_count;
+    input.next_retry_at = row.next_retry_at;
+    input.error_code = utf8(row.error_code);
+    input.error_message = utf8(row.error_message);
+    {
+        Store info_store(app->native_path);
+        if (info_store.valid()) {
+            const std::wstring queue_name =
+                row.queue.empty() ? L"Default" : row.queue;
+            for (const auto& info : info_store.queues())
+                if (info.name == queue_name) {
+                    input.max_retries = info.max_retries;
+                    input.limit_retries = info.max_retries > 0;
+                    break;
+                }
+        }
+    }
     for (const auto& pair : parse_replay_headers(row.headers))
         input.headers[utf8(pair.first)] = utf8(pair.second);
     PropertiesCtx ctx{app, row};
@@ -20211,8 +20297,9 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
             if (LOWORD(wparam) == ID_PAUSE) {
                 const Row* row = app->selected();
                 if (row && !row->legacy) {
+                    Store native(app->native_path);
+                    native.set_pause_reason(row->id, L"user");
                     if (!app->pause_job(row->id)) {
-                        Store native(app->native_path);
                         Row current = native.find(row->id);
                         if (current.id == row->id &&
                             (current.status == L"queued" ||
@@ -20227,7 +20314,12 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
             if (LOWORD(wparam) == ID_STOP_ALL) {
                 app->queue_running = false;
                 app->resume_override.clear();
-                { Store native(app->native_path); native.clear_all_resume_overrides(); }
+                {
+                    Store native(app->native_path);
+                    native.clear_all_resume_overrides();
+                    native.exec("UPDATE native_jobs SET pause_reason='queue' "
+                                "WHERE status IN ('downloading','probing')");
+                }
                 app->stop_all();
                 app->refresh();
                 return 0;
@@ -20908,6 +21000,10 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
                 return 0;
             }
             app->shutdown = true;
+            {
+                Store native(app->native_path);
+                if (native.valid()) native.mark_running_interrupted();
+            }
             app->stop_all();
             app->join_all();
             finish_download_removals(app);

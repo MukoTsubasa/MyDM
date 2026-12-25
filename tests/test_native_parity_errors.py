@@ -75,6 +75,30 @@ class SourceInvariantTests(unittest.TestCase):
         self.assertIn("error_message=COALESCE(?7,''),error_code=COALESCE(?8,'')",
                       update)
         self.assertIn("error_message='',error_code=''", update)
+        # Phase 2: failures record their Last try even before any byte moves.
+        self.assertIn("last_attempt_at=?4", update)
+        self.assertIn("if (failed || stamp_start)", update)
+
+    def test_pause_reason_is_persisted_for_result_details(self):
+        self.assertIn(
+            "ALTER TABLE native_jobs ADD COLUMN pause_reason TEXT NOT NULL DEFAULT ''",
+            self.text)
+        self.assertIn("bool set_pause_reason(long long id", self.text)
+        recover = self.text[self.text.index("bool recover_interrupted()"):]
+        recover = recover[:recover.index("bool mark_running_interrupted")]
+        self.assertIn("pause_reason='interrupted'", recover)
+        store = self.text[self.text.index("bool set_pause_reason("):]
+        store = store[:store.index("void reset_retry(")]
+        self.assertIn("pause_reason=", store)
+        props = self.text[self.text.index("void open_properties_dialog("):]
+        props = props[:props.index("void normalize_column_order")]
+        for field in ("input.last_attempt_at = row.last_attempt_at;",
+                      "input.pause_reason = utf8(row.pause_reason);",
+                      "input.retry_count = row.retry_count;",
+                      "input.next_retry_at = row.next_retry_at;",
+                      "input.error_code = utf8(row.error_code);",
+                      "input.error_message = utf8(row.error_message);"):
+            self.assertIn(field, props)
 
     def test_failure_transition_sanitizes_before_storing(self):
         fail = self.text[self.text.index("bool fail(long long id"):]
@@ -424,6 +448,9 @@ class NativeErrorParityExecutableTests(unittest.TestCase):
         self.assertEqual(failed["status"], "error")
         self.assertEqual(failed["error_code"], "HTTP_FATAL")
         self.assertIn("404", failed["error_message"])
+        # The failure recorded its last try before any bytes moved.
+        self.assertGreater(failed["last_attempt_at"], 0)
+        first_try = failed["last_attempt_at"]
         self.assertEqual(server.page_hits, 0)
         # Restart with a working server: start clears the stored failure.
         server.download_status = 200
@@ -433,6 +460,7 @@ class NativeErrorParityExecutableTests(unittest.TestCase):
         self.assertEqual(recovered["status"], "completed")
         self.assertEqual(recovered["error_code"], "")
         self.assertEqual(recovered["error_message"], "")
+        self.assertGreaterEqual(recovered["last_attempt_at"], first_try)
 
     def test_403_and_401_attempt_refresh_404_does_not(self):
         for status, expected in ((403, "NEEDS_REFRESH"), (401, "AUTH_REQUIRED")):
@@ -471,6 +499,8 @@ class NativeErrorParityExecutableTests(unittest.TestCase):
         row = self.job(job_id)
         self.assertEqual(row["status"], "error")
         self.assertEqual(row["error_code"], "IO")
+        # The early IO failure (no byte transferred) still records Last try.
+        self.assertGreater(row["last_attempt_at"], 0)
         self.assertEqual(server.page_hits, 0)
         self.assertEqual(partial.read_bytes(), b"preserved-partial")
 

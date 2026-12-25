@@ -137,6 +137,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <ctime>
 #include <map>
 #include <optional>
 #include <set>
@@ -418,6 +419,17 @@ struct FilePropertiesInput {
     std::string url;
     std::string description;
     std::string source_url;
+    // Saved outcome fields (Phase 2): last attempt timestamp (epoch seconds,
+    // 0 = never tried), why paused ("user"/"queue"/"interrupted"), retry
+    // state, and the last terminal error detail.
+    double last_attempt_at = 0.0;
+    std::string pause_reason;
+    int retry_count = 0;
+    double next_retry_at = 0.0;
+    int max_retries = 0;
+    bool limit_retries = true;
+    std::string error_code;
+    std::string error_message;
     std::map<std::string, std::string> headers;  // Referer read from here
     // Optional seam mirroring _move/_open of main.py:640-649. When set,
     // the Move button calls move_callback(ctx, new_path) and, on true,
@@ -492,6 +504,150 @@ inline std::string source_display_text(const std::string& source_url) {
 
 inline bool source_is_link(const std::string& source_url) {
     return line_is_http_url(trim_text(source_url));  // main.py:620
+}
+
+// "Last try": the saved last-attempt timestamp rendered as local date/time,
+// or "Not tried yet" when the job has never been attempted.
+inline std::string file_properties_last_try(double epoch_seconds) {
+    if (!(epoch_seconds > 0.0)) return "Not tried yet";
+    std::time_t moment = static_cast<std::time_t>(epoch_seconds);
+    std::tm local{};
+    if (localtime_s(&local, &moment) != 0) return "Not tried yet";
+    char buffer[40] = {};
+    if (!std::strftime(buffer, sizeof(buffer), "%Y-%m-%d %H:%M", &local))
+        return "Not tried yet";
+    return buffer;
+}
+
+inline const char* http_status_phrase(int status) {
+    switch (status) {
+    case 400: return "Bad Request";
+    case 401: return "Unauthorized";
+    case 403: return "Forbidden";
+    case 404: return "Not Found";
+    case 405: return "Method Not Allowed";
+    case 407: return "Proxy Authentication Required";
+    case 408: return "Request Timeout";
+    case 410: return "Gone";
+    case 416: return "Range Not Satisfiable";
+    case 425: return "Too Early";
+    case 429: return "Too Many Requests";
+    case 500: return "Internal Server Error";
+    case 502: return "Bad Gateway";
+    case 503: return "Service Unavailable";
+    case 504: return "Gateway Timeout";
+    default: return nullptr;
+    }
+}
+
+// Human-readable Details for a terminal error, e.g. "HTTP 410 Gone". Adds the
+// standard reason phrase after a leading "HTTP <code>" when missing and
+// describes known machine codes when no message was stored.
+inline std::string file_properties_error_detail(const std::string& code,
+                                                const std::string& message) {
+    std::string text = trim_text(message);
+    if (text.empty()) {
+        if (code == "NEEDS_REFRESH")
+            return "The download link has expired. Refresh the address and try again.";
+        if (code == "AUTH_REQUIRED")
+            return "Sign in on the web page, then refresh the address and try again.";
+        if (code == "RESUME_UNSUPPORTED")
+            return "This server can't resume this file from where it stopped.";
+        if (code == "DISK") return "Not enough free disk space.";
+        if (code == "IO") return "Could not write the downloaded data to disk.";
+        if (code == "INTEGRITY")
+            return "The downloaded file failed its integrity check.";
+        return code.empty() ? std::string("Download failed.") : code;
+    }
+    if (text.rfind("HTTP ", 0) == 0) {
+        size_t i = 5;
+        while (i < text.size() &&
+               std::isdigit(static_cast<unsigned char>(text[i])))
+            ++i;
+        if (i > 5) {
+            const int status = std::atoi(text.substr(5, i - 5).c_str());
+            const char* phrase = http_status_phrase(status);
+            if (phrase) {
+                const std::string tail = text.substr(i);
+                const std::string expected = std::string(" ") + phrase;
+                const bool present =
+                    tail.rfind(expected, 0) == 0 &&
+                    (tail.size() == expected.size() ||
+                     !std::isalnum(static_cast<unsigned char>(
+                         tail[expected.size()])));
+                if (!present) text = text.substr(0, i) + expected + tail;
+            }
+        }
+    }
+    return text;
+}
+
+struct FilePropertiesStatusView {
+    std::string last_try;
+    std::string result;
+    std::string details;
+    bool show_details = false;
+};
+
+inline std::string file_properties_retry_count_text(const FilePropertiesInput& in) {
+    if (in.limit_retries && in.max_retries > 0)
+        return "(" + std::to_string(in.retry_count) + " of " +
+               std::to_string(in.max_retries) + ")";
+    return "(" + std::to_string(in.retry_count) + ")";
+}
+
+// The bottom-of-dialog summary: Last try (always), Result (saved status plus
+// pause/retry reason) and Details (only for terminal errors).
+inline FilePropertiesStatusView file_properties_status(
+        const FilePropertiesInput& in) {
+    FilePropertiesStatusView view;
+    view.last_try = file_properties_last_try(in.last_attempt_at);
+    if (in.status == "completed") {
+        view.result = "Completed";
+    } else if (in.status == "downloading" || in.status == "probing") {
+        view.result = "Downloading";
+    } else if (in.status == "paused") {
+        if (in.pause_reason == "queue")
+            view.result = "Stopped with queue";
+        else if (in.pause_reason == "interrupted")
+            view.result = "Interrupted when app closed";
+        else
+            view.result = "Paused by user";
+    } else if (in.status == "canceled" || in.status == "cancelled") {
+        view.result = "Cancelled by user";
+    } else if (in.status == "queued" || in.status == "awaiting") {
+        if (in.status == "queued" && in.retry_count > 0)
+            view.result = "Failed and waiting to retry " +
+                          file_properties_retry_count_text(in);
+        else
+            view.result = "Waiting in queue";
+    } else if (in.status == "error") {
+        if (in.error_code == "NEEDS_REFRESH" ||
+            in.error_code == "AUTH_REQUIRED")
+            view.result = "Needs refresh";
+        else if (in.error_code == "RESUME_UNSUPPORTED")
+            view.result = "Resume not supported";
+        else if (in.limit_retries && in.max_retries > 0 &&
+                 in.retry_count > 0 && in.retry_count >= in.max_retries)
+            view.result = "Retries used up";
+        else if (in.retry_count > 0 && in.next_retry_at > 0.0)
+            view.result = "Failed and waiting to retry " +
+                          file_properties_retry_count_text(in);
+        else
+            view.result = "Failed";
+        view.show_details = true;
+        view.details = file_properties_error_detail(in.error_code,
+                                                    in.error_message);
+    } else {
+        view.result = capitalize_ascii(in.status.empty() ? "unknown" :
+                                       in.status);
+    }
+    return view;
+}
+
+// Dialog client height grows by one row (32px) when Details is shown.
+inline int file_properties_dialog_height(const FilePropertiesInput& in) {
+    return 428 + (file_properties_status(in).show_details ? 32 : 0);
 }
 
 // _save (main.py:651-656): strip; the caller persists only when the
@@ -1975,7 +2131,8 @@ inline bool ensure_batch_class() {
 constexpr int kPropsType = 6201, kPropsStatus = 6202, kPropsSize = 6203,
               kPropsPath = 6204, kPropsMove = 6205, kPropsAddress = 6206,
               kPropsDescription = 6207, kPropsSource = 6208,
-              kPropsReferer = 6209, kPropsOpen = 6210, kPropsOk = 6211;
+              kPropsReferer = 6209, kPropsOpen = 6210, kPropsOk = 6211,
+              kPropsLastTry = 6212, kPropsResult = 6213, kPropsDetails = 6214;
 
 struct FilePropertiesState {
     FilePropertiesInput input;
@@ -2039,12 +2196,25 @@ inline LRESULT CALLBACK file_properties_proc(HWND hwnd, UINT msg,
                     to_wide(source_display_text(in.source_url)).c_str(),
                     source_style, 14, 256, 580, 20, hwnd, kPropsSource, font);
         field(L"Referer:", 284, referer_from_headers(in.headers), kPropsReferer);
+        // Bottom summary: Last try, Result, and Details only for errors.
+        const FilePropertiesStatusView status_view =
+            file_properties_status(in);
+        int row_y = 316;
+        field(L"Last try:", row_y, status_view.last_try, kPropsLastTry);
+        row_y += 32;
+        field(L"Result:", row_y, status_view.result, kPropsResult);
+        if (status_view.show_details) {
+            row_y += 32;
+            field(L"Details:", row_y, status_view.details, kPropsDetails);
+        }
+        const int buttons_y = file_properties_dialog_height(in) - 42;
         state->open_button = add_control(L"BUTTON", L"Open", WS_TABSTOP, 386,
-                                         322, 100, 28, hwnd, kPropsOpen, font);
+                                         buttons_y, 100, 28, hwnd, kPropsOpen,
+                                         font);
         if (state->open_button && !file_open_enabled(in.status))
             EnableWindow(state->open_button, FALSE);
-        add_control(L"BUTTON", L"OK", WS_TABSTOP | BS_DEFPUSHBUTTON, 494, 322,
-                    100, 28, hwnd, kPropsOk, font);
+        add_control(L"BUTTON", L"OK", WS_TABSTOP | BS_DEFPUSHBUTTON, 494,
+                    buttons_y, 100, 28, hwnd, kPropsOk, font);
         if (state->description) SetFocus(state->description);
         return 0;
     }
@@ -3524,7 +3694,8 @@ inline FilePropertiesResult show_file_properties_dialog(
     detail::FilePropertiesState state;
     state.input = input;
     state.result = fallback;
-    constexpr int cx = 608, cy = 364;
+    constexpr int cx = 608;
+    const int cy = file_properties_dialog_height(input);
     const int width = px_for(parent, cx), height = px_for(parent, cy);
     int x = 0, y = 0;
     detail::centered_position(parent, width, height, x, y);

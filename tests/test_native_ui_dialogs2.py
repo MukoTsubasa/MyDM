@@ -164,6 +164,81 @@ void file_properties_helpers() {
     assert(same.saved && !same.description_changed);
     auto opened = collect_file_properties(in, "old note", true);
     assert(opened.saved && opened.open_requested);
+
+    // Phase 2 bottom rows: Last try, Result, Details only for errors.
+    FilePropertiesInput p;
+    p.status = "completed";
+    auto v = file_properties_status(p);
+    assert(v.last_try == "Not tried yet");
+    assert(v.result == "Completed");
+    assert(!v.show_details && v.details.empty());
+    assert(file_properties_dialog_height(p) == 428);
+    p.last_attempt_at = 1700000000.0;
+    assert(file_properties_last_try(p.last_attempt_at) != "Not tried yet");
+    assert(file_properties_last_try(0.0) == "Not tried yet");
+
+    p.status = "downloading";
+    assert(file_properties_status(p).result == "Downloading");
+
+    p.status = "paused";
+    p.pause_reason = "";
+    assert(file_properties_status(p).result == "Paused by user");
+    p.pause_reason = "user";
+    assert(file_properties_status(p).result == "Paused by user");
+    p.pause_reason = "queue";
+    assert(file_properties_status(p).result == "Stopped with queue");
+    p.pause_reason = "interrupted";
+    assert(file_properties_status(p).result == "Interrupted when app closed");
+
+    p.status = "canceled";
+    assert(file_properties_status(p).result == "Cancelled by user");
+    p.status = "queued";
+    p.retry_count = 0;
+    assert(file_properties_status(p).result == "Waiting in queue");
+    p.status = "queued";
+    p.retry_count = 2;
+    p.next_retry_at = 1700000030.0;
+    p.limit_retries = true;
+    p.max_retries = 10;
+    assert(file_properties_status(p).result ==
+           "Failed and waiting to retry (2 of 10)");
+    p.limit_retries = false;
+    p.max_retries = 10;
+    assert(file_properties_status(p).result ==
+           "Failed and waiting to retry (2)");
+
+    // Needs refresh / resume not supported / exhausted retries / Failed.
+    p = FilePropertiesInput{};
+    p.status = "error";
+    p.error_code = "NEEDS_REFRESH";
+    p.error_message = "HTTP 410";
+    auto needs = file_properties_status(p);
+    assert(needs.result == "Needs refresh");
+    assert(needs.show_details && needs.details == "HTTP 410 Gone");
+    assert(file_properties_dialog_height(p) == 460);
+    p.error_message = "HTTP 403 (gone)";
+    assert(file_properties_error_detail(p.error_code, p.error_message) ==
+           "HTTP 403 Forbidden (gone)");
+    p.error_code = "RESUME_UNSUPPORTED";
+    p.error_message = "";
+    auto resume = file_properties_status(p);
+    assert(resume.result == "Resume not supported" && resume.show_details);
+    assert(!resume.details.empty());
+    p.error_code = "HTTP_RETRYABLE";
+    p.error_message = "HTTP 503";
+    p.limit_retries = true;
+    p.max_retries = 3;
+    p.retry_count = 3;
+    auto exhausted = file_properties_status(p);
+    assert(exhausted.result == "Retries used up");
+    assert(exhausted.details == "HTTP 503 Service Unavailable");
+    p.retry_count = 0;
+    assert(file_properties_status(p).result == "Failed");
+    // AUTH_REQUIRED shares the Needs refresh result but keeps its details.
+    p.error_code = "AUTH_REQUIRED";
+    p.error_message = "HTTP 401";
+    assert(file_properties_status(p).result == "Needs refresh");
+    assert(file_properties_status(p).details == "HTTP 401 Unauthorized");
 }
 
 ProgressSnapshot sample_snapshot(const std::string& status) {
@@ -644,7 +719,8 @@ class NativeUiDialogs2Tests(unittest.TestCase):
                       "Enter at least one HTTP(S) URL.",
                       "File Properties", "Save To:", "Description:",
                       "The web page from which this file was obtained:",
-                      "Move", "Open", "Referer:",
+                      "Move", "Open", "Referer:", "Last try:", "Result:",
+                      "Details:",
                       "Download status", "Speed Limiter",
                       "Options on completion", "<< Hide details",
                       "Show details >>", "Pause", "Cancel",
