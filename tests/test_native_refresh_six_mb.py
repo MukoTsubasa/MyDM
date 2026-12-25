@@ -151,7 +151,10 @@ class RefreshSixMegabyteTests(unittest.TestCase):
         self.assertEqual(row["status"], "completed")
         self.assertEqual(row["size"], SIX_MB)
         self.assertEqual(row["done"], SIX_MB)
-        self.assertIn("fresh=1", row["url"])
+        # The original expired link stays the durable row URL; the accepted
+        # fresh link is shown/stored as display_url.
+        self.assertIn("fresh=1", row["display_url"])
+        self.assertNotIn("fresh=1", row["url"])
         # The server's Content-Disposition name is captured, not media.mp4.
         self.assertEqual(row["filename"], SERVER_NAME)
         final = pathlib.Path(row["path"])

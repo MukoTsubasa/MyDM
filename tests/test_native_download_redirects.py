@@ -378,8 +378,10 @@ class NativeDownloadRedirectTests(unittest.TestCase):
     def test_403_is_needs_refresh_once_per_attempt(self):
         text = (ROOT / "native" / "main.cpp").read_text(encoding="utf-8")
         self.assertIn("row.error_code == L\"NEEDS_REFRESH\"", text)
-        self.assertIn("refresh_expired_link(app, row, db, stop)", text)
-        self.assertIn("run_download_once(app, id, stop);", text)
+        self.assertIn("refresh_expired_link(app, row, db, stop, &refreshed_url)",
+                      text)
+        self.assertIn("run_download_once(app, id, stop, refreshed_url,",
+                      text)
 
     def test_header_is_policy_only_with_integration_notes(self):
         text = (ROOT / "native" / "http_parity.h").read_text(encoding="utf-8")

@@ -156,7 +156,10 @@ class SignedCdnRefreshTests(unittest.TestCase):
         self.assertEqual(row["size"], SIX_MB)
         self.assertEqual(row["done"], SIX_MB)
         self.assertEqual(row["filename"], EXPECTED_NAME)
-        self.assertEqual(row["url"], self.durable)
+        # The expired original URL stays as the durable row URL; the fresh
+        # link accepted by the server is persisted only as display_url.
+        self.assertEqual(row["url"], self.expired)
+        self.assertEqual(row["display_url"], self.durable)
         final = pathlib.Path(row["path"])
         self.assertEqual(final.stat().st_size, SIX_MB)
         self.assertEqual(

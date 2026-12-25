@@ -1109,29 +1109,28 @@ public:
     static std::wstring shown_url(const Row& row) {
         return !row.display_url.empty() ? row.display_url : row.url;
     }
-    bool replace_refreshed_url(long long id, const std::wstring& url,
-                               bool restart) {
-        if (!db || !exec("BEGIN IMMEDIATE")) return false;
+    // Reset the saved transfer identity when a refreshed link changes the
+    // representation. The display address is deliberately NOT written here:
+    // it is recorded only once the server accepts the refreshed link during
+    // the transfer itself.
+    bool prepare_refreshed_job(long long id, bool restart) {
+        if (!db) return false;
+        if (!restart) return true;
+        if (!exec("BEGIN IMMEDIATE")) return false;
         sqlite3_stmt* st = nullptr;
-        bool ok = true;
-        if (restart) {
-            ok = sql.sqlite3_prepare_v2(db,
-                "DELETE FROM native_segments WHERE job_id=?", -1, &st, nullptr) == SQLITE_OK;
-            if (ok) {
-                sql.sqlite3_bind_int64(st, 1, id);
-                ok = sql.sqlite3_step(st) == SQLITE_DONE;
-            }
-            if (st) sql.sqlite3_finalize(st);
-            st = nullptr;
+        bool ok = sql.sqlite3_prepare_v2(db,
+            "DELETE FROM native_segments WHERE job_id=?", -1, &st, nullptr) == SQLITE_OK;
+        if (ok) {
+            sql.sqlite3_bind_int64(st, 1, id);
+            ok = sql.sqlite3_step(st) == SQLITE_DONE;
         }
+        if (st) sql.sqlite3_finalize(st);
+        st = nullptr;
         if (ok) ok = sql.sqlite3_prepare_v2(db,
-            restart
-                ? "UPDATE native_jobs SET display_url=?,done=0,size=0,validator='' WHERE id=?"
-                : "UPDATE native_jobs SET display_url=? WHERE id=?",
+            "UPDATE native_jobs SET done=0,size=0,validator='' WHERE id=?",
             -1, &st, nullptr) == SQLITE_OK;
         if (ok) {
-            bind_text_value(st, 1, utf8(url));
-            sql.sqlite3_bind_int64(st, 2, id);
+            sql.sqlite3_bind_int64(st, 1, id);
             ok = sql.sqlite3_step(st) == SQLITE_DONE;
         }
         if (st) sql.sqlite3_finalize(st);
@@ -1140,6 +1139,21 @@ public:
             return false;
         }
         return true;
+    }
+    // Persist the fresh link as the shown address only after the server has
+    // accepted it for the resumed/restarted transfer.
+    bool set_display_url(long long id, const std::wstring& url) {
+        if (!db || url.empty()) return false;
+        sqlite3_stmt* st = nullptr;
+        if (sql.sqlite3_prepare_v2(db,
+                "UPDATE native_jobs SET display_url=? WHERE id=?",
+                -1, &st, nullptr) != SQLITE_OK) return false;
+        bind_text_value(st, 1, utf8(url));
+        sql.sqlite3_bind_int64(st, 2, id);
+        bool ok = sql.sqlite3_step(st) == SQLITE_DONE &&
+                  sql.sqlite3_changes(db) == 1;
+        sql.sqlite3_finalize(st);
+        return ok;
     }
     // Interactive Refresh Address acceptance: update the EXISTING job and
     // retire the capture row in one transaction.  Any failure rolls back, so
@@ -2580,18 +2594,16 @@ public:
         // non-transactional terminal update.
         if (terminal && !exec("BEGIN IMMEDIATE")) return false;
         std::wstring prior_status, prior_queue, prior_run_origin;
-        bool prior_direct = false;
         if (terminal) {
             sqlite3_stmt* read = nullptr;
             if (sql.sqlite3_prepare_v2(db,
-                    "SELECT status,queue,run_origin,direct FROM native_jobs WHERE id=?", -1,
+                    "SELECT status,queue,run_origin FROM native_jobs WHERE id=?", -1,
                     &read, nullptr) == SQLITE_OK) {
                 sql.sqlite3_bind_int64(read, 1, id);
                 if (sql.sqlite3_step(read) == SQLITE_ROW) {
                     prior_status = wide(text(read, 0));
                     prior_queue = wide(text(read, 1));
                     prior_run_origin = wide(text(read, 2));
-                    prior_direct = sql.sqlite3_column_int64(read, 3) != 0;
                 }
                 sql.sqlite3_finalize(read);
             }
@@ -2686,8 +2698,7 @@ public:
         // Disk-full/unwritable-folder failures stop the whole queue and park
         // its pending members in the same transaction as the failure itself,
         // so the scheduler cannot start the next job in the race window.
-        if (ok && failed && !prior_queue.empty() && !prior_direct &&
-            prior_run_origin != L"direct" && error_code &&
+        if (ok && failed && !prior_queue.empty() && error_code &&
             (*error_code == L"DISK" || *error_code == L"IO")) {
             sqlite3_stmt* st = nullptr;
             ok = sql.sqlite3_prepare_v2(db,
@@ -8773,10 +8784,12 @@ std::wstring s8_operable_partial(App* app, Store& db, const Row& row) {
 // Declared before its definition so the mid-run refresh can call it; the
 // trailing return keeps declarations and definitions textually distinct.
 auto refresh_expired_link(App* app, Row& row, Store& db,
-                          std::atomic<bool>& stop) -> bool;
+                          std::atomic<bool>& stop,
+                          std::wstring* refreshed_url = nullptr) -> bool;
 
 bool try_segmented(App* app, Row row, Store& db, std::atomic<bool>& stop,
-                   int refresh_depth = 0) {
+                   int refresh_depth = 0,
+                   const std::wstring& persist_display_url = L"") {
     auto parts = db.segments(row.id);
     std::wstring partial = app->partial_path(row);
     // Terminal failures carry a bounded machine code + display reason, never
@@ -8833,7 +8846,9 @@ bool try_segmented(App* app, Row row, Store& db, std::atomic<bool>& stop,
         if (!SetFilePointerEx(target.h, length, nullptr, FILE_BEGIN) ||
             !SetEndOfFile(target.h) || !FlushFileBuffers(target.h))
             return fail(0, total, L"IO", L"could not prepare the partial file");
-        if (!db.create_segments(row.id, total, count, validator))
+        if (!db.create_segments(row.id, total, count, validator) ||
+            (!persist_display_url.empty() &&
+             !db.set_display_url(row.id, persist_display_url)))
             return fail(0, total, L"IO", L"could not save segment checkpoints");
         row.size = total;
         row.validator = validator;
@@ -8864,6 +8879,7 @@ bool try_segmented(App* app, Row row, Store& db, std::atomic<bool>& stop,
             // matching 206 may resume. A 200 is retried twice by the transfer
             // layer, then restart requires user approval.
             SourceProbeResult probe;
+            bool probe_refused = false;
             int attempt = 1;
             const long long resume_offset = std::max(
                 0LL, std::min(row.done, row.size > 0 ? row.size - 1 : 0LL));
@@ -8876,12 +8892,14 @@ bool try_segmented(App* app, Row row, Store& db, std::atomic<bool>& stop,
                 if (status == 401)
                     return fail(row.done, row.size, L"AUTH_REQUIRED",
                                 L"HTTP 401 (sign in required)");
-                if (status == 403)
-                    return fail(row.done, row.size, L"NEEDS_REFRESH",
-                                L"HTTP 403 (the source link needs refresh)");
-                if (status == 410)
-                    return fail(row.done, row.size, L"NEEDS_REFRESH",
-                                L"HTTP 410 (the source link needs refresh)");
+                if (status == 403 || status == 410) {
+                    // A refusal is not a restart: never prompt and never
+                    // truncate. The workers below still reject every 200 and
+                    // every non-matching 206 and keep the segment checkpoints;
+                    // a stalled refusal reaches the mid-run refresh gate.
+                    probe_refused = true;
+                    break;
+                }
                 if (status == 404)
                     return fail(row.done, row.size, L"HTTP_FATAL",
                                 L"HTTP 404 (not found)");
@@ -8908,6 +8926,7 @@ bool try_segmented(App* app, Row row, Store& db, std::atomic<bool>& stop,
                 ++attempt;
             }
             app->set_connect_phase(row.id, 0);
+            if (!probe_refused) {
             s8_remember_last_modified(db, row.id, probe.last_modified);
             if (!probe.validator.empty())
                 app->remember_host_validator(url_host(row.url),
@@ -8965,6 +8984,12 @@ bool try_segmented(App* app, Row row, Store& db, std::atomic<bool>& stop,
                                     L"could not save the verified source version");
                     row.validator = adopted;
                 }
+                // The server just accepted the resumed range: now the fresh
+                // link may become the shown address.
+                if (probe.http_status == 206 && !persist_display_url.empty() &&
+                    !db.set_display_url(row.id, persist_display_url))
+                    return fail(row.done, row.size, L"IO",
+                                L"could not save the accepted address");
             } else {
                 // Server ignored Range or changed the total: ask the user for
                 // a direct job, but never prompt/pause a queue-started run.
@@ -9002,6 +9027,7 @@ bool try_segmented(App* app, Row row, Store& db, std::atomic<bool>& stop,
                 }
                 return fail(row.done, row.size, L"RESUME_UNSUPPORTED",
                             L"the server cannot resume this download");
+            }
             }
         }
     }
@@ -9312,8 +9338,13 @@ bool try_segmented(App* app, Row row, Store& db, std::atomic<bool>& stop,
             // A durable origin leg's replay headers/cookies are local-only;
             // re-apply them before the refresh probe and the next attempt.
             replay_origin_leg_evidence(db, fresh);
-            if (refresh_expired_link(app, fresh, db, stop))
-                return try_segmented(app, fresh, db, stop, refresh_depth + 1);
+            std::wstring refreshed_url;
+            if (refresh_expired_link(app, fresh, db, stop, &refreshed_url)) {
+                if (!refreshed_url.empty()) fresh.url = refreshed_url;
+                return try_segmented(
+                    app, fresh, db, stop, refresh_depth + 1,
+                    !refreshed_url.empty() ? refreshed_url : persist_display_url);
+            }
         }
     }
     if (stop || abort) {
@@ -10282,7 +10313,8 @@ void prepare_transfer_metadata(App* app, Row& row, Store& db,
 // local row copy, never persisted as the job URL. Every fetch still goes
 // through the normal route/DNS/pinning gates with the row's real provenance.
 void run_download_once(App* app, long long id, std::atomic<bool>& stop,
-                       const std::wstring& url_override = L"") {
+                       const std::wstring& url_override = L"",
+                       bool persist_display_url = false) {
     Store db(app->native_path);
     Row row = db.find(id);
     if (row.id != id) return;
@@ -10314,6 +10346,8 @@ void run_download_once(App* app, long long id, std::atomic<bool>& stop,
                     failed.error_code.empty())
                     db.fail(id, done, total, L"media download failed", L"ERROR");
             } else {
+                if (persist_display_url)
+                    db.set_display_url(id, row.url);
                 db.update(id, outcome.c_str(), done, total);
             }
             return;
@@ -10329,7 +10363,8 @@ void run_download_once(App* app, long long id, std::atomic<bool>& stop,
     // Python DownloadTask.prepare(): resolve the server name and a known
     // total before any transfer opens or truncates a file.
     prepare_transfer_metadata(app, row, db, stop);
-    if (try_segmented(app, row, db, stop)) return;
+    if (try_segmented(app, row, db, stop, 0,
+                      persist_display_url ? row.url : L"")) return;
     // try_segmented may have just reset an approved restart from zero (or
     // created no segments at all); reload so the single-stream fallback starts
     // from the current persisted state rather than the pre-reset snapshot.
@@ -10562,7 +10597,8 @@ void run_download_once(App* app, long long id, std::atomic<bool>& stop,
                     failure = {L"IO", L"could not reset the partial file"};
                     goto finish;
                 }
-                run_download_once(app, id, stop);
+                run_download_once(app, id, stop, url_override,
+                                  persist_display_url);
                 return;
             }
             if (approval == ResumeResetApproval::stopped) {
@@ -10576,6 +10612,15 @@ void run_download_once(App* app, long long id, std::atomic<bool>& stop,
         if (reset_denied) {
             failure = {L"RESUME_UNSUPPORTED",
                        L"the server cannot resume this download"};
+            goto finish;
+        }
+        // The server accepted this attempt (206 resume or full response).
+        // Only now may the refreshed link be persisted as the shown address.
+        if ((out.outcome == download_redirect::CallerOutcome::done ||
+             out.outcome == download_redirect::CallerOutcome::paused) &&
+            persist_display_url &&
+            !db.set_display_url(id, row.url)) {
+            failure = {L"IO", L"could not save the accepted address"};
             goto finish;
         }
         if (out.outcome == download_redirect::CallerOutcome::done) {
@@ -10683,7 +10728,9 @@ bool refresh_wait_owns_task(App* app, long long id) {
     return app->refresh_wait.active && app->refresh_wait.task_id == id;
 }
 
-bool refresh_expired_link(App* app, Row& row, Store& db, std::atomic<bool>& stop) {
+bool refresh_expired_link(App* app, Row& row, Store& db,
+                          std::atomic<bool>& stop,
+                          std::wstring* refreshed_url) {
     RefreshPhaseGuard refreshing(app, row.id);
     // The job's captured source page wins; the Referer header is the
     // fallback for rows that only carry headers (Python refresh_from_source).
@@ -10819,9 +10866,50 @@ bool refresh_expired_link(App* app, Row& row, Store& db, std::atomic<bool>& stop
         http_parity::may_preserve_partial(
             std::uint64_t(row.size), std::uint64_t(best_total),
             saved_live, live_validator, false, true);
-    // The partial is never deleted before the DB commit: move it aside, and
-    // restore it if replace_refreshed_url fails (same principle as S4 accept).
     std::wstring partial = s8_operable_partial(app, db, row);
+    // A refresh may legitimately present a different soft ETag for the same
+    // bytes (mirror/edge tag). Resolve that by sampling the committed bytes
+    // against the fresh link; only a byte-verified sample adopts the live
+    // validator. A mismatch/unverifiable sample keeps the partial and fails
+    // INTEGRITY rather than claiming the server cannot resume.
+    if (preserve &&
+        !http_parity::matching_validator(saved_live, live_validator,
+                                         app->ignore_last_modified)) {
+        Row verify_row = row;
+        verify_row.url = best_url;
+        std::vector<Segment> verify_parts = db.segments(row.id);
+        if (verify_parts.empty()) {
+            if (row.size <= 0 || row.done <= 0) {
+                db.fail(row.id, row.done, row.size,
+                        L"the source's version could not be verified",
+                        L"INTEGRITY");
+                return false;
+            }
+            verify_parts.push_back(Segment{0, 0, row.size - 1, row.done});
+        }
+        std::wstring accepted_validator;
+        const SampleVerdict verdict = verify_saved_bytes(
+            app, verify_row, partial, verify_parts, &accepted_validator);
+        if (verdict != SampleVerdict::verified || accepted_validator.empty()) {
+            db.fail(row.id, row.done, row.size,
+                    verdict == SampleVerdict::mismatch
+                        ? L"the source changed since the partial download"
+                        : L"the source's version could not be verified",
+                    L"INTEGRITY");
+            return false;
+        }
+        if (accepted_validator != row.validator) {
+            std::wstring adopted = accepted_validator;
+            if (!db.update(row.id, "paused", row.done, row.size, &adopted)) {
+                db.fail(row.id, row.done, row.size,
+                        L"could not save the verified source version", L"IO");
+                return false;
+            }
+            row.validator = adopted;
+        }
+    }
+    // The partial is never deleted before the DB commit: move it aside, and
+    // restore it if prepare_refreshed_job fails (same principle as S4 accept).
     std::wstring partial_backup;
     if (!preserve &&
         GetFileAttributesW(partial.c_str()) != INVALID_FILE_ATTRIBUTES) {
@@ -10831,7 +10919,7 @@ bool refresh_expired_link(App* app, Row& row, Store& db, std::atomic<bool>& stop
         if (!MoveFileExW(partial.c_str(), partial_backup.c_str(), 0))
             return false; // keep old URL/segments and their bytes together
     }
-    if (!db.replace_refreshed_url(row.id, best_url, !preserve)) {
+    if (!db.prepare_refreshed_job(row.id, !preserve)) {
         if (!partial_backup.empty())
             MoveFileExW(partial_backup.c_str(), partial.c_str(), 0);
         return false;
@@ -10852,8 +10940,6 @@ bool refresh_expired_link(App* app, Row& row, Store& db, std::atomic<bool>& stop
                 L"could not clear the old partial identity", L"IO");
         return false;
     }
-    row.url = best_url;
-    row.display_url = best_url;
     // The old signed hint pointed at the expired link: drop it so the next
     // resume replays the refreshed durable request.
     clear_signed_hint(db, row.id);
@@ -10861,6 +10947,9 @@ bool refresh_expired_link(App* app, Row& row, Store& db, std::atomic<bool>& stop
         row.validator.clear();
         row.done = row.size = 0;
     }
+    // The caller passes this URL to the transfer attempt; display_url is
+    // persisted only after the server accepts that attempt.
+    if (refreshed_url) *refreshed_url = best_url;
     return true;
 }
 
@@ -11021,11 +11110,13 @@ void run_download(App* app, long long id, std::atomic<bool>& stop) {
     // run_download is one attempt, so this is at most one refresh per attempt.
     Store db(app->native_path);
     Row row = db.find(id);
+    std::wstring refreshed_url;
     if (row.status == L"error" && !app->shutdown && !stop &&
         (row.error_code == L"NEEDS_REFRESH" || row.error_code == L"AUTH_REQUIRED") &&
         !refresh_wait_owns_task(app, id) &&
-        refresh_expired_link(app, row, db, stop))
-        run_download_once(app, id, stop);
+        refresh_expired_link(app, row, db, stop, &refreshed_url))
+        run_download_once(app, id, stop, refreshed_url,
+                          !refreshed_url.empty());
     // A redownload keeps the replaced file as a recoverable backup until the
     // new transfer is safely published.
     Row final_row = db.find(id);
@@ -11057,10 +11148,9 @@ void download(App* app, long long id, std::atomic<bool>& stop,
         db.record_retry(id, retries, epoch_seconds() + std::min(300.0, delay));
     } else if (row.status == L"error" && !app->shutdown && !stop &&
                (row.error_code == L"DISK" || row.error_code == L"IO") &&
-               row.run_origin != L"direct" && !row.queue.empty()) {
+               !row.queue.empty()) {
         // Disk full / unwritable folder stops the whole queue instead of
-        // burning through every queued file. Direct downloads stay outside
-        // queue control and are simply reported as failed.
+        // burning through every queued file, including direct-started members.
         std::vector<long long> pause_ids;
         if (db.apply_manual_queue_state(row.queue, false, pause_ids)) {
             for (long long other : pause_ids) {
@@ -12334,7 +12424,7 @@ void add_from_input(App* app, bool save_as) {
     if (output.empty()) return;
     Row row;
     row.origin = L"manual";
-    row.direct = true;
+    row.direct = false;
     row.url = url;
     row.threads = app->default_threads;
     row.filename = output.substr(output.find_last_of(L'\\') + 1);
@@ -12346,11 +12436,10 @@ void add_from_input(App* app, bool save_as) {
         return;
     }
     SetWindowTextW(app->input, L"");
-    // A user-added URL starts immediately: manual starts ignore queue/global
-    // limits and do not occupy scheduler slots. request_start clears any
-    // error/retry state and marks the row queued before the worker claims it.
-    if (!store.request_start(id)) store.update(id, "queued", 0, 0);
-    manual_start_job(app, id);
+    // Adding a URL only queues it. It never starts a job or opens a queue
+    // gate: only Start Queue, a schedule, or an explicit direct start may.
+    store.update(id, "queued", 0, 0);
+    app->refresh();
 }
 
 constexpr int ID_LINK_URL = 601, ID_LINK_NAME = 602, ID_LINK_SOURCE = 603,
@@ -12492,10 +12581,10 @@ void submit_link(HWND hwnd, AddLinkState* state) {
                      reinterpret_cast<LPARAM>(queue_name.data()));
         row.queue = queue_name.c_str();
     }
-    // Direct downloads stay in Default and start immediately; selecting any
-    // other queue adds it as an ordinary queued member without starting that
-    // queue.
-    row.direct = row.queue.empty() || row.queue == L"Default";
+    // Adding to any queue, including Default, creates an ordinary queued
+    // member and never starts it or opens the queue gate. Only Start Queue,
+    // a schedule, or an explicit job-level direct start may launch it.
+    row.direct = false;
     std::wstring source = edit_value(state->source);
     if (!source.empty()) {
         if (!valid_url(source)) {
@@ -12542,18 +12631,11 @@ void submit_link(HWND hwnd, AddLinkState* state) {
         return;
     }
     App* app = state->app;
-    std::wstring queue_name = row.queue.empty() ? L"Default" : row.queue;
     SetWindowTextW(app->input, L"");
     DestroyWindow(hwnd);
-    // A direct Default download starts immediately as a manual worker. A
-    // job added to any other queue is only queued: adding never starts a
-    // queue, even if that queue happens to be stopped.
-    if (row.direct) {
-        if (!store.request_start(id)) store.update(id, "queued", 0, 0);
-        manual_start_job(app, id);
-    } else {
-        store.update(id, "queued", 0, 0);
-    }
+    // Adding to any queue, including Default, leaves the new member queued;
+    // only Start Queue, a schedule, or an explicit direct start may launch it.
+    store.update(id, "queued", 0, 0);
     // A manual Add URL is another row-creating path: let an active wait
     // discover it (reservation kept it from starting).
     scan_refresh_candidates(app);

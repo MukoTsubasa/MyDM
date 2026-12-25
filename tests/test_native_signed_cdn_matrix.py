@@ -192,7 +192,7 @@ class SignedCdnMatrixTests(MatrixBase):
         self.assert_completed(job, result)
         self.assertGreater(self.counters().get("cdn_hits", 0), 0)
 
-    def test_m7_ignored_range_restarts_cleanly(self):
+    def test_m7_ignored_range_refuses_restart_and_keeps_partial(self):
         self.start(fixture.Mode(ignore_range=True))
         target = self.root / "downloads" / "ignored.bin"
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -202,7 +202,16 @@ class SignedCdnMatrixTests(MatrixBase):
                               headers=self.watch_headers(), size=SIX_MB,
                               validator=ETAG, threads=1, done=1000)
         result = self.resume(job)
-        self.assert_completed(job, result)
+        row = self.job(job)
+        # A 200 for the ranged resume is retried twice, then requires user
+        # approval before restarting from zero. CLI has no prompt, so it
+        # refuses, records RESUME_UNSUPPORTED, and preserves the partial.
+        self.assertEqual(result.returncode, 4, f"{result.stderr!r}")
+        self.assertEqual(row["status"], "error", dict(row))
+        self.assertEqual(row["error_code"], "RESUME_UNSUPPORTED", dict(row))
+        self.assertEqual(partial.read_bytes(), b"x" * 1000)
+        self.assertFalse(target.exists())
+        self.assertGreaterEqual(self.counters().get("cdn_hits", 0), 1)
 
     def test_m8_connection_cap_is_bounded_and_completes(self):
         # Throttle so the eight workers reliably overlap the two-connection

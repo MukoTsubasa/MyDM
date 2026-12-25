@@ -460,7 +460,7 @@ class NativeMainLayoutTests(unittest.TestCase):
             ["All Downloads", "Compressed", "Documents", "Music", "Programs",
              "Video", "Unfinished", "Finished", "Grabber projects",
              "Images (2)", "Queues", "Main (3) \u00b7 Stopped",
-             "Slow (1) \u00b7 Running"])
+             "Slow (1) \u00b7 Stopped"])
         self.assertEqual([depth for _h, depth, _l in items],
                          [0, 1, 1, 1, 1, 1, 0, 0, 0, 1, 0, 1, 1])
 

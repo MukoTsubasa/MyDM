@@ -153,8 +153,11 @@ class RefreshThumbnailTests(unittest.TestCase):
                          f"{result.stderr!r} row={dict(row)}")
         self.assertEqual(row["status"], "completed", dict(row))
         self.assertEqual(row["size"], len(BODY), dict(row))
-        self.assertIn("fresh=1", row["url"])
-        self.assertNotIn("thumbs", row["url"])
+        # The fresh link is the accepted display_url; the original durable URL
+        # is preserved and never replaced by a thumbnail signed URL.
+        self.assertIn("fresh=1", row["display_url"])
+        self.assertNotIn("thumbs", row["display_url"])
+        self.assertNotIn("fresh=1", row["url"])
         final = pathlib.Path(row["path"])
         self.assertEqual(final.stat().st_size, len(BODY))
         self.assertGreaterEqual(self.server.page_hits, 1)

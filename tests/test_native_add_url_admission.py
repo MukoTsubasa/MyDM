@@ -133,21 +133,27 @@ class SourceInvariantTests(unittest.TestCase):
         # The row's parent is never fabricated as a download root.
         self.assertNotIn("probe.folder = row.path.substr", resume)
 
-    def test_add_url_starts_manually_not_through_queue(self):
+    def test_add_url_only_queues_member_without_starting(self):
         submit = self.slice("void submit_link(",
                             "LRESULT CALLBACK add_link_proc")
-        self.assertIn("store.request_start(id)", submit)
-        self.assertIn("manual_start_job(app, id)", submit)
-        self.assertNotIn("app->start(", submit)
-        # Manual starts ignore scheduler capacity and never occupy a queue
-        # slot, so Add URL does not take a queue override or advance the queue.
-        self.assertNotIn("resume_override", submit)
-        self.assertNotIn("advance_queue(app)", submit)
-        # A stopped queue's persisted running flag must not be flipped here.
-        self.assertNotIn("apply_manual_queue_state", submit)
-        self.assertNotIn("save_queue", submit)
+        main_add = self.slice("void add_from_input(",
+                              "constexpr int ID_LINK_URL")
+        for body in (submit, main_add):
+            self.assertIn('store.update(id, "queued", 0, 0)', body)
+            self.assertNotIn("store.request_start(id)", body)
+            self.assertNotIn("manual_start_job(app, id)", body)
+            self.assertNotIn("app->start(", body)
+            # Adding to any queue, including Default, never opens the queue
+            # gate or takes a one-job override.
+            self.assertNotIn("resume_override", body)
+            self.assertNotIn("advance_queue(app)", body)
+            self.assertNotIn("apply_manual_queue_state", body)
+            self.assertNotIn("save_queue", body)
+            self.assertNotIn("app->queue_running = true", body)
+        self.assertIn("row.direct = false;", submit)
+        self.assertIn("row.direct = false;", main_add)
 
-    def test_manual_start_entries_use_manual_launch_and_only_queue_uses_start(self):
+    def test_direct_start_entries_use_manual_launch_and_only_queue_uses_start(self):
         entries = {
             "add_url": self.slice("void submit_link(",
                                   "LRESULT CALLBACK add_link_proc"),
@@ -165,9 +171,16 @@ class SourceInvariantTests(unittest.TestCase):
             "file_info_start": self.slice(
                 "callbacks.on_start =", "callbacks.on_later ="),
         }
-        for label, body in entries.items():
+        # Adding paths only queue; they never start.
+        for label in ("add_url", "main_add"):
             with self.subTest(entry=label):
-                self.assertIn("request_start(", body)
+                self.assertNotIn("request_start(", entries[label])
+                self.assertNotIn("manual_start_job(app", entries[label])
+        # Explicit job-level direct starts are allowed and launch manually.
+        for label in ("progress_start", "resume", "redownload",
+                      "file_info_start"):
+            with self.subTest(entry=label):
+                self.assertIn("request_start(", entries[label])
         # advance_queue is the only place queue/scheduler capacity is checked
         # and the only place allowed to call the queue-mode worker launch.
         advance = self.slice("void advance_queue(App* app)",
@@ -175,10 +188,9 @@ class SourceInvariantTests(unittest.TestCase):
         self.assertEqual(self.text.count("app->start("), 3)
         outside = self.text.replace(advance, "")
         self.assertNotIn("app->start(", outside)
-        # User-started paths launch manually, bypassing limits and not taking
-        # a queue slot. File Info starts from the dialog's applied result.
-        for label in ("add_url", "main_add", "progress_start", "resume",
-                      "redownload"):
+        # Explicit direct starts launch manually, bypassing limits and not
+        # taking a queue slot. File Info starts from the dialog's result.
+        for label in ("progress_start", "resume", "redownload"):
             self.assertIn("manual_start_job(app", entries[label])
         start_at = self.text.index("bool applied_start = false;")
         file_info = self.text[
@@ -575,7 +587,7 @@ class NativeAddUrlExecutableTests(unittest.TestCase):
         self.assertEqual(self.active_count(), 2, self.statuses())
         self.assertEqual(self.count_status("queued"), 2, self.statuses())
 
-    def test_stopped_queue_add_url_override_starts_only_requested(self):
+    def test_add_url_queues_without_start_then_start_queue_runs_only_default(self):
         self.server = self.start_server(HoldHandler)
         self.execute("INSERT OR REPLACE INTO native_queues"
                      "(name,max_active,running,manual_stopped) "
@@ -597,11 +609,23 @@ class NativeAddUrlExecutableTests(unittest.TestCase):
             lambda: self.get_text(name) == "requested.bin", 15),
             self.get_text(name))
         self.user32.PostMessageW(dialog, 0x0111, 605, 0)  # Add
+        self.assertTrue(self.wait_for(
+            lambda: self.query("SELECT status,queue FROM native_jobs "
+                               "WHERE filename='requested.bin'") ==
+                    [("queued", "Default")], 10))
+        time.sleep(1.5)
+        # Adding to Default (stopped) starts nothing.
+        self.assertEqual(self.active_count(), 0, self.statuses())
+        self.assertEqual(self.count_status("queued"), 3, self.statuses())
+        self.assertEqual(self.query("SELECT running FROM native_queues "
+                                    "WHERE name='Default'"), [(0,)])
+        # Explicit Start Queue for Default (sorted: Default 140, Night 141)
+        # starts only the requested Default member; the stopped Night queue
+        # keeps its two members parked.
+        self.user32.PostMessageW(window, 0x0111, 140, 0)
         self.assertTrue(self.wait_for(lambda: self.active_count() == 1, 25),
                         self.statuses())
         time.sleep(2)
-        # The stopped queue's other two members stay parked: the override is
-        # for the one requested job, not for releasing the queue.
         self.assertEqual(self.active_count(), 1, self.statuses())
         self.assertEqual(self.count_status("queued"), 2, self.statuses())
 
@@ -645,6 +669,9 @@ class NativeAddUrlExecutableTests(unittest.TestCase):
         time.sleep(1.5)
         self.assertEqual(self.get_text(name), "mine.bin")
         self.user32.PostMessageW(dialog, 0x0111, 605, 0)  # Add
+        # Adding only queues; explicitly Start Default, then verify the
+        # completed job kept its own path and filename (no "mine (1).bin").
+        self.user32.PostMessageW(window, 0x0111, 140, 0)  # Start queue
         # Wait for completion: category routing must leave the job's own
         # path and filename untouched (no "mine (1).bin" + stale filename).
         self.assertTrue(self.wait_for(

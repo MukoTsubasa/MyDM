@@ -70,7 +70,7 @@ class FileInfoProbeSourceTests(unittest.TestCase):
             cls.text, "ProbeReplay probe_replay_headers(",
             "struct ProbeHopResult {")
         cls.file_info = slice_between(
-            cls.text, "void prompt_for_awaiting_rows",
+            cls.text, "AwaitingPromptOutcome prompt_awaiting_file_info_row(",
             "bool read_system_proxy")
         cls.refresh = slice_between(
             cls.text, "bool refresh_expired_link(",

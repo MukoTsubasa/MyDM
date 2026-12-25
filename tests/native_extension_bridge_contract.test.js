@@ -54,7 +54,8 @@ test('manifest captures route to media on both sides of the bridge', () => {
   const end = cpp.indexOf('int native_host()', start);
   assert.ok(start >= 0 && end > start);
   const dispatcher = cpp.slice(start, end);
-  assert.match(dispatcher, /capture_looks_like_manifest\(source\)\s*\n\s*\? enqueue_manifest_capture/);
+  assert.match(dispatcher, /if \(!capture_looks_like_manifest\(source\)\)\s*\n\s*return fail\("media action requires a manifest URL"\)/);
+  assert.match(dispatcher, /enqueue_manifest_capture\(store, profile, source/);
   assert.match(dispatcher, /capture_looks_like_manifest\(item\)/);
 });
 

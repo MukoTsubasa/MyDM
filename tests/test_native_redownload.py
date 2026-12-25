@@ -48,7 +48,7 @@ class RedownloadSourceTests(unittest.TestCase):
 
     def test_restart_transaction_discards_identity_and_checkpoints(self):
         restart = self.slice("bool restart_from_scratch(",
-                             "// Persisted one-job resume overrides")
+                             "// User approved re-downloading from byte zero")
         for expected in ("BEGIN IMMEDIATE", "ROLLBACK", "COMMIT",
                          "status='queued'", "done=0", "validator=''",
                          "error_message=''", "error_code=''",
@@ -77,7 +77,8 @@ class RedownloadSourceTests(unittest.TestCase):
     def test_wait_owns_the_job_before_the_silent_scan(self):
         run = self.slice("void run_download(", "void download(App* app")
         self.assertIn("refresh_wait_owns_task(app, id)", run)
-        self.assertIn("refresh_expired_link(app, row, db, stop)", run)
+        self.assertIn("refresh_expired_link(app, row, db, stop, &refreshed_url)",
+                      run)
         owns = self.slice("bool refresh_wait_owns_task(",
                           "bool refresh_expired_link(")
         self.assertIn("app->refresh_wait.active", owns)

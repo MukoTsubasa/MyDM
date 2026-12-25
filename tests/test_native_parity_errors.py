@@ -243,7 +243,7 @@ class SourceInvariantTests(unittest.TestCase):
         refresh = refresh[:refresh.index("void run_download(")]
         rename = refresh.index(
             "MoveFileExW(partial.c_str(), partial_backup.c_str(), 0)")
-        commit = refresh.index("db.replace_refreshed_url(")
+        commit = refresh.index("db.prepare_refreshed_job(")
         restore = refresh.index(
             "MoveFileExW(partial_backup.c_str(), partial.c_str(), 0)")
         discard = refresh.index("DeleteFileW(partial_backup.c_str())")
@@ -251,6 +251,12 @@ class SourceInvariantTests(unittest.TestCase):
         self.assertLess(commit, restore)
         self.assertLess(commit, discard)
         self.assertNotIn("DeleteFileW(partial.c_str())", refresh)
+        # The display address is not persisted while refreshing: only the
+        # transfer updates it after the server accepts the fresh link.
+        prepare = self.text[self.text.index(
+            "bool prepare_refreshed_job("):]
+        prepare = prepare[:prepare.index("bool set_display_url(")]
+        self.assertNotIn("display_url", prepare)
 
     def test_refresh_prefers_source_url_then_referer(self):
         refresh = self.text[self.text.index("bool refresh_expired_link("):]

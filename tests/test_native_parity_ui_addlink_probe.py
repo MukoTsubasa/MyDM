@@ -128,17 +128,18 @@ class AddLinkSourceTests(unittest.TestCase):
         self.assertIn("reset_link_preview(state)", self.add_link)
         self.assertIn(r'L"Size: \u2014"', self.add_link)
 
-    def test_add_starts_manually_without_queue_admission(self):
-        self.assertIn("store.request_start(id)", self.submit)
+    def test_add_only_queues_without_queue_admission_or_start(self):
+        self.assertNotIn("store.request_start(id)", self.submit)
+        self.assertIn('store.update(id, "queued", 0, 0)', self.submit)
         self.assertNotIn("app->start(id)", self.submit)
-        self.assertIn("manual_start_job(app, id)", self.submit)
-        # Manual Add URL ignores queue/global capacity and takes no slot, so
-        # it does not use a queue override or advance the scheduler.
+        self.assertNotIn("manual_start_job(app, id)", self.submit)
+        # Adding to any queue, including Default, does not use a queue
+        # override, advance the scheduler, or flip a stopped queue's flag.
         self.assertNotIn("resume_override", self.submit)
         self.assertNotIn("advance_queue(app)", self.submit)
-        # A stopped queue's persisted running flag must not be flipped here.
         self.assertNotIn("apply_manual_queue_state", self.submit)
         self.assertNotIn("save_queue", self.submit)
+        self.assertIn("row.direct = false;", self.submit)
 
     def test_file_info_size_probe_runs_on_worker(self):
         self.assertIn("run_probe_callback", self.file_info)

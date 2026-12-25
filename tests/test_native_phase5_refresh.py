@@ -113,7 +113,7 @@ class Phase5RefreshSourceTests(unittest.TestCase):
         self.assertIn("else if (!row.display_url.empty()) row.url = row.display_url;",
                       attempt)
         # Reload after the segmented attempt keeps the accepted/hint URL.
-        after_segmented = attempt[attempt.index("try_segmented(app, row, db, stop)"):]
+        after_segmented = attempt[attempt.index("try_segmented(app, row, db, stop"):]
         self.assertIn("else if (!row.display_url.empty()) row.url = row.display_url;",
                       after_segmented)
         # The signed final-URL hint stays in native_settings; it never becomes

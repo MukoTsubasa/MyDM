@@ -176,8 +176,8 @@ class PreparationSourceTests(unittest.TestCase):
             self.assertIn("sqlite3_changes(db) == 1", body)
 
     def test_store_add_persists_size(self):
-        self.assertIn("origin,size)", self.store_add)
-        self.assertIn("?13,?14)", self.store_add)
+        self.assertIn("origin,size,direct,display_url)", self.store_add)
+        self.assertIn("?8,?9,?10,?11,?12,?13,?14,?15,?16)", self.store_add)
         self.assertIn("sqlite3_bind_int64(st, 14", self.store_add)
 
     def test_add_url_preview_size_reaches_the_job(self):

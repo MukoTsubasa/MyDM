@@ -479,6 +479,12 @@ class RefreshHandler(BaseHTTPRequestHandler):
             match = re.fullmatch(r"bytes=(\d+)-(\d*)", range_header)
             start = int(match[1]) if match else 0
             end = int(match[2]) if match and match[2] else len(body) - 1
+            reject_from = getattr(self.server, "reject_resume_from", None)
+            if reject_from is not None and start >= reject_from:
+                self.send_response(403)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
             self.send_response(206 if match else 200)
             self.send_header("Content-Length", str(end - start + 1))
             self.send_header("ETag", '"refresh-v2"')
@@ -646,13 +652,23 @@ class NativePreviewTests(unittest.TestCase):
             return False
 
         output = download_dir / "file (1)"
-        # Adding a direct Default download starts it immediately, but the
-        # stopped queue leaves the seeded queue member waiting. Explicitly
-        # start the queue so both downloads complete.
+        # Adding only queues the new Default member; accept the numbered-name
+        # duplicate prompt, then explicitly start the queue.
+        deadline = time.monotonic() + 8
+        while time.monotonic() < deadline:
+            if choose_numbered_if_prompted():
+                break
+            time.sleep(.05)
+        deadline = time.monotonic() + 8
+        while time.monotonic() < deadline:
+            with closing(sqlite3.connect(db)) as conn:
+                if conn.execute("SELECT count(*) FROM native_jobs WHERE path=?",
+                                (str(output),)).fetchone()[0] == 1:
+                    break
+            time.sleep(.05)
         user32.PostMessageW(window, 0x0111, 113, 0)  # WM_COMMAND, Start queue
         deadline = time.monotonic() + 8
         while (not output.exists() or not queued.exists()) and time.monotonic() < deadline:
-            choose_numbered_if_prompted()
             time.sleep(.05)
         # Read through a sharing flag while a competing worker may still hold
         # the file briefly after writing the last chunk.
@@ -696,7 +712,7 @@ class NativePreviewTests(unittest.TestCase):
         user32.PostMessageW(window, 0x0111, 132, 0)  # WM_CLOSE
         self.assertEqual(proc.wait(timeout=12), 0)
 
-    def test_enter_in_url_box_starts_download(self):
+    def test_enter_in_url_box_queues_download_without_starting(self):
         server = ThreadingHTTPServer(("127.0.0.1", 0), DownloadHandler)
         server.seen_ranges = []
         threading.Thread(target=server.serve_forever, daemon=True).start()
@@ -746,6 +762,24 @@ class NativePreviewTests(unittest.TestCase):
                             ctypes.cast(url_buffer, ctypes.c_void_p).value)
         user32.SendMessageW(url_edit, 0x0102, 13, 0)  # WM_CHAR, Enter
         target = pathlib.Path(env["USERPROFILE"]) / "Downloads" / "enter.bin"
+        db = (pathlib.Path(env["LOCALAPPDATA"]) / "MyDM" /
+              "native-preview.sqlite3")
+        while True:
+            with closing(sqlite3.connect(db)) as conn:
+                status_row = conn.execute(
+                    "SELECT id,status FROM native_jobs WHERE filename='enter.bin'"
+                ).fetchone()
+            if status_row and status_row[1] == "queued":
+                row = status_row[1:]
+                break
+            if time.monotonic() >= deadline:
+                row = status_row[1:] if status_row else None
+                break
+            time.sleep(.05)
+        self.assertEqual(row, ("queued",))
+        time.sleep(.5)
+        self.assertFalse(target.exists(), "adding a URL must not start it")
+        user32.PostMessageW(window, 0x0111, 113, 0)  # Start queue
         deadline = time.monotonic() + 8
         while not target.exists() and time.monotonic() < deadline:
             time.sleep(.05)
@@ -1018,6 +1052,7 @@ class NativePreviewTests(unittest.TestCase):
         env["MYDM_NATIVE_TRAY_LOG"] = str(log)
         env["MYDM_NATIVE_UI_TEST_URL"] = (
             f"http://127.0.0.1:{server.server_port}/trayed.bin")
+        env["MYDM_UI_TEST_SELECT_ID"] = "1"
         env["MYDM_NATIVE_ALLOW_PRIVATE_HOSTS"] = "1"
         db = pathlib.Path(env["LOCALAPPDATA"]) / "MyDM" / "native-preview.sqlite3"
         db.parent.mkdir()
@@ -1064,6 +1099,20 @@ class NativePreviewTests(unittest.TestCase):
             lambda p=proc: (p.kill(), p.wait()) if p.poll() is None else None)
         window = window_for(proc)
         self.assertTrue(window)
+        # Adding only queues; explicitly start this selected job (direct start)
+        # so the completion notification path is exercised, not a silent
+        # queue-started run.
+        def tray_job():
+            if not db.exists():
+                return None
+            with closing(sqlite3.connect(db)) as conn:
+                return conn.execute(
+                    "SELECT status FROM native_jobs WHERE filename='trayed.bin'"
+                ).fetchone()
+        self.assertTrue(wait_for(lambda: tray_job() is not None))
+        user32.PostMessageW(window, 0x8001, 0, 0)  # WM_UPDATED applies select id
+        time.sleep(.3)  # let WM_UPDATED apply MYDM_UI_TEST_SELECT_ID
+        user32.PostMessageW(window, 0x0111, 104, 0)  # Download Now (direct)
         self.assertTrue(wait_for(lambda: any(
             line in ("add", "add-failed") for line in lines())))
         self.assertTrue(wait_for(lambda: any(
@@ -1173,6 +1222,19 @@ class NativePreviewTests(unittest.TestCase):
                 time.sleep(.05)
             return row
 
+        def start_default_queue(process):
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
+                candidate = find_preview_window(user32, process.pid)
+                pid = wintypes.DWORD()
+                if candidate:
+                    user32.GetWindowThreadProcessId(candidate, ctypes.byref(pid))
+                if candidate and pid.value == process.pid:
+                    user32.PostMessageW(candidate, 0x0111, 113, 0)
+                    return
+                time.sleep(.05)
+            self.fail("preview window did not appear")
+
         base = f"http://127.0.0.1:{server.server_port}/"
         # 1 MiB at 256 KiB/s: the first 256 KiB are the initial burst, so the
         # transfer still needs roughly three seconds.
@@ -1184,10 +1246,11 @@ class NativePreviewTests(unittest.TestCase):
             conn.execute("INSERT INTO native_settings(key,value) "
                          "VALUES('speed_limiter_on','1')")
             conn.commit()
-        start = time.monotonic()
         proc = subprocess.Popen((str(EXE), "--ui-test"), env=env)
         self.addCleanup(
             lambda p=proc: (p.kill(), p.wait()) if p.poll() is None else None)
+        start_default_queue(proc)
+        start = time.monotonic()
         row = wait_completed("limited.bin", 15)
         self.assertEqual(row, ("completed", len(LimitHandler.body), len(LimitHandler.body)))
         self.assertGreaterEqual(time.monotonic() - start, 2.0)
@@ -1199,10 +1262,11 @@ class NativePreviewTests(unittest.TestCase):
                          "WHERE key='speed_limiter_on'")
             conn.commit()
         env["MYDM_NATIVE_UI_TEST_URL"] = base + "unlimited.bin"
-        start = time.monotonic()
         proc = subprocess.Popen((str(EXE), "--ui-test"), env=env)
         self.addCleanup(
             lambda p=proc: (p.kill(), p.wait()) if p.poll() is None else None)
+        start_default_queue(proc)
+        start = time.monotonic()
         row = wait_completed("unlimited.bin", 15)
         self.assertEqual(row, ("completed", len(LimitHandler.body), len(LimitHandler.body)))
         self.assertLess(time.monotonic() - start, 2.0)
@@ -2100,6 +2164,19 @@ class NativePreviewTests(unittest.TestCase):
         proc = subprocess.Popen((str(EXE), "--ui-test"), env=env)
         self.addCleanup(
             lambda p=proc: (p.kill(), p.wait()) if p.poll() is None else None)
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        user32.FindWindowW.argtypes = (wintypes.LPCWSTR, wintypes.LPCWSTR)
+        user32.FindWindowW.restype = wintypes.HWND
+        user32.PostMessageW.argtypes = (
+            wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM)
+        deadline = time.monotonic() + 5
+        window = None
+        while not window and time.monotonic() < deadline:
+            window = find_preview_window(user32, proc.pid)
+            if not window:
+                time.sleep(.05)
+        self.assertTrue(window)
+        user32.PostMessageW(window, 0x0111, 113, 0)  # Start queue
         routed = (pathlib.Path(env["USERPROFILE"]) / "Downloads" / "Compressed" /
                   "archive.zip")
         # The routed file appears when finalize moves it, before the completed
@@ -2118,14 +2195,6 @@ class NativePreviewTests(unittest.TestCase):
         self.assertTrue(routed.exists())
         self.assertEqual(read_bytes_shared(routed), DATA)
         self.assertEqual(state, ("completed", str(routed)))
-        import ctypes
-        from ctypes import wintypes
-        user32 = ctypes.WinDLL("user32", use_last_error=True)
-        user32.FindWindowW.argtypes = (wintypes.LPCWSTR, wintypes.LPCWSTR)
-        user32.FindWindowW.restype = wintypes.HWND
-        user32.PostMessageW.argtypes = (
-            wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM)
-        window = find_preview_window(user32, proc.pid)
         user32.PostMessageW(window, 0x0111, 132, 0)
         self.assertEqual(proc.wait(timeout=12), 0)
 
@@ -2708,7 +2777,7 @@ class NativePreviewTests(unittest.TestCase):
         host = f"127.0.0.1:{server.server_port}"
         old_token = _b64.urlsafe_b64encode(b"movie123|old").decode().rstrip("=")
         target = pathlib.Path(self.temp.name) / "movie.mp4"
-        stale = b"old signed response bytes"
+        stale = DATA[:25]
         (pathlib.Path(str(target) + ".part")).write_bytes(stale)
         with closing(sqlite3.connect(db)) as conn:
             conn.execute(
@@ -2720,28 +2789,64 @@ class NativePreviewTests(unittest.TestCase):
                  len(stale), len(DATA)))
             job_id = conn.execute("SELECT id FROM native_jobs").fetchone()[0]
             conn.commit()
-        # Refresh resolves the page to a fresh link, but the saved partial
-        # carries a different validator. Phase 4 refuses an automatic restart
-        # from the CLI (no prompt): the fresh link becomes the display address,
-        # the original durable URL stays for future minting, and the saved
-        # partial bytes are kept untouched.
-        self.assertEqual(self.run_native("--resume", job_id, db), 4)
-        self.assertFalse(target.exists())
-        self.assertEqual(pathlib.Path(str(target) + ".part").read_bytes(),
-                         stale)
+        # The refresh discovers the fresh signed link, byte-samples the saved
+        # prefix against that link (the soft ETag differs), adopts the live
+        # ETag only after the bytes match, and resumes from byte 25. The
+        # partial prefix is real data so the final file matches DATA.
+        self.assertEqual(self.run_native("--resume", job_id, db), 0)
         new_token = _b64.urlsafe_b64encode(b"movie123|sig").decode().rstrip("=")
         with closing(sqlite3.connect(db)) as conn:
-            url, display_url, status, error_code = conn.execute(
-                "SELECT url,display_url,status,error_code FROM native_jobs "
+            url, display_url, status, error_code, final_path = conn.execute(
+                "SELECT url,display_url,status,error_code,path FROM native_jobs "
                 "WHERE id=?", (job_id,)).fetchone()
-        self.assertEqual(status, "error")
-        self.assertEqual(error_code, "RESUME_UNSUPPORTED")
+        self.assertEqual(status, "completed")
+        self.assertEqual(error_code, "")
+        self.assertEqual(read_bytes_shared(final_path), DATA)
         # The original durable URL is kept for future link minting; the fresh
-        # accepted link is shown as the current/display address.
+        # link the server accepted is shown as the current/display address.
         self.assertIn(old_token, url)
         self.assertNotIn(new_token, url)
         self.assertIn(new_token, display_url)
         self.assertTrue(new_token.startswith("bW92aWUxMjN"))
+
+    def test_refreshed_link_updates_display_url_only_after_server_accepts(self):
+        import base64 as _b64
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), RefreshHandler)
+        server.reject_resume_from = 25  # probe/sample work; actual resume 403
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        db = pathlib.Path(self.temp.name) / "native.sqlite3"
+        self.assertEqual(self.run_native("--recover", db), 0)
+        host = f"127.0.0.1:{server.server_port}"
+        old_token = _b64.urlsafe_b64encode(b"movie123|old").decode().rstrip("=")
+        target = pathlib.Path(self.temp.name) / "movie.mp4"
+        stale = DATA[:25]
+        (pathlib.Path(str(target) + ".part")).write_bytes(stale)
+        with closing(sqlite3.connect(db)) as conn:
+            conn.execute(
+                "INSERT INTO native_jobs(url,filename,path,status,headers,"
+                "validator,done,size,origin) VALUES(?,?,?,'paused',?,?,?,?,'manual')",
+                (f"http://{host}/media/movie.mp4?acctoken={old_token}",
+                 "movie.mp4", str(target),
+                 f"Referer: http://{host}/watch\r\n", '"old-version"',
+                 len(stale), len(DATA)))
+            job_id = conn.execute("SELECT id FROM native_jobs").fetchone()[0]
+            conn.commit()
+        self.assertEqual(self.run_native("--resume", job_id, db), 4)
+        self.assertFalse(target.exists())
+        self.assertEqual(pathlib.Path(str(target) + ".part").read_bytes(),
+                         stale)
+        with closing(sqlite3.connect(db)) as conn:
+            url, display_url, status = conn.execute(
+                "SELECT url,display_url,status FROM native_jobs WHERE id=?",
+                (job_id,)).fetchone()
+        self.assertEqual(status, "error")
+        new_token = _b64.urlsafe_b64encode(b"movie123|sig").decode().rstrip("=")
+        self.assertIn(old_token, url)
+        self.assertEqual(display_url, "")
+        self.assertNotIn(new_token, display_url)
 
     def test_clear_completed_entries_keeps_paused_and_files(self):
         db = pathlib.Path(self.temp.name) / "native.sqlite3"
@@ -2883,6 +2988,9 @@ class NativePreviewTests(unittest.TestCase):
 
         send(window, 0x111, 113, 0)  # Start Main
         partial = active_file.with_suffix(".bin.part")
+        media_dir = root / "active.bin.media"
+        media_dir.mkdir()
+        (media_dir / "seg_00000").write_bytes(b"stream segment")
         wait(lambda: partial.exists() and partial.stat().st_size > 0,
              "Transfer did not write a partial")
         send(listing, 0x100, 0x24, 0)
@@ -2898,8 +3006,10 @@ class NativePreviewTests(unittest.TestCase):
         wait(lambda: send(listing, 0x1004, 0, 0) == 0,
              "Active download did not disappear after it stopped")
         # Removing an incomplete download permanently deletes its owned
-        # partial file (Phase 1), never leaving it in the Recycle Bin.
+        # partial file and .media stream work folder (Phase 1), never leaving
+        # them in the Recycle Bin.
         self.assertFalse(partial.exists())
+        self.assertFalse(media_dir.exists())
         self.assertFalse(active_file.exists())
         send(window, 0x111, 132, 0)
         self.assertEqual(proc.wait(timeout=12), 0)
@@ -3372,6 +3482,19 @@ class NativePreviewTests(unittest.TestCase):
         proc = subprocess.Popen((str(EXE), "--ui-test"), env=env)
         self.addCleanup(
             lambda p=proc: (p.kill(), p.wait()) if p.poll() is None else None)
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        user32.FindWindowW.argtypes = (wintypes.LPCWSTR, wintypes.LPCWSTR)
+        user32.FindWindowW.restype = wintypes.HWND
+        user32.PostMessageW.argtypes = (
+            wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM)
+        deadline = time.monotonic() + 5
+        window = None
+        while not window and time.monotonic() < deadline:
+            window = find_preview_window(user32, proc.pid)
+            if not window:
+                time.sleep(.05)
+        self.assertTrue(window)
+        user32.PostMessageW(window, 0x0111, 113, 0)  # Start queue
         # S8 durable partial identity: with temp_dir set the work file lives
         # in a per-job folder under it (temp_dir\mydm-<id>\<name>.part), so
         # look for the name anywhere below temp_dir instead of the legacy
@@ -3393,14 +3516,6 @@ class NativePreviewTests(unittest.TestCase):
         self.assertFalse(partial.exists())
         self.assertTrue(SlowHandler.seen)
         self.assertEqual(SlowHandler.seen[-1].get("user-agent"), "NativeParity/2.0")
-        import ctypes
-        from ctypes import wintypes
-        user32 = ctypes.WinDLL("user32", use_last_error=True)
-        user32.FindWindowW.argtypes = (wintypes.LPCWSTR, wintypes.LPCWSTR)
-        user32.FindWindowW.restype = wintypes.HWND
-        user32.PostMessageW.argtypes = (
-            wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM)
-        window = find_preview_window(user32, proc.pid)
         user32.PostMessageW(window, 0x0111, 132, 0)
         self.assertEqual(proc.wait(timeout=12), 0)
 

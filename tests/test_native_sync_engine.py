@@ -104,8 +104,9 @@ void migration() {
     QueueRow synced = queue_persistence::sanitize_queue_row(
         queue_row(L"Night", "sync"));
     assert(synced.kind == "sync");
-    // S6 migrations are additive and separate; earlier-stage list is frozen.
-    assert(queue_persistence::column_migrations().size() == 6);
+    // S6 migrations are additive and separate; earlier-stage list includes
+    // the later retry-limit column added alongside them.
+    assert(queue_persistence::column_migrations().size() == 7);
     auto& sync_migrations = queue_persistence::sync_column_migrations();
     std::vector<std::string> columns;
     for (const auto& migration : sync_migrations)

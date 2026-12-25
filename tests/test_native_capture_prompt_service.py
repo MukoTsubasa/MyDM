@@ -594,12 +594,12 @@ class NativeCapturePromptServiceTests(unittest.TestCase):
                        "never auto-started"):
             self.assertIn(needle, text)
         # WM_APP+26 is free in main.cpp today (+1,+2,+20,+21,+22,+25,+30,+31
-        # in use, +32 refresh-wait done added later; +22 grabber status and
-        # +30/+31 updater phases added in stage L -- +26 remains free).
+        # in use, +32 refresh-wait done and +33 refresh receipt done added
+        # later; +26 remains free).
         self.assertIn("kWmAppOffsetCapturePrompt = 26", text)
         main = (ROOT / "native" / "main.cpp").read_text(encoding="utf-8")
         used = {int(m) for m in re.findall(r"WM_APP\s*\+\s*(\d+)", main)}
-        self.assertEqual(used, {1, 2, 20, 21, 22, 25, 30, 31, 32})
+        self.assertEqual(used, {1, 2, 20, 21, 22, 25, 30, 31, 32, 33})
         self.assertNotIn(26, used)
 
 

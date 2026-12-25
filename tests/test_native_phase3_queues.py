@@ -366,7 +366,7 @@ class Phase3ExecutableTests(unittest.TestCase):
         rows = self.query("SELECT running FROM native_queues WHERE name=?", (name,))
         return rows[0][0] if rows else None
 
-    def test_add_to_stopped_queue_waits_through_restart_and_direct_default_starts(self):
+    def test_add_to_any_stopped_queue_waits_for_explicit_start(self):
         # Fresh DB defaults: Default stopped, 10 retries, limited.
         row = self.query("SELECT running,max_retries,limit_retries FROM native_queues "
                          "WHERE name='Default'")[0]
@@ -391,7 +391,9 @@ class Phase3ExecutableTests(unittest.TestCase):
         self.u.lib.PostMessageW(dialog, 0x0111, 605, 0)  # Add
         self.assertTrue(self.wait_for(
             lambda: self.query("SELECT id,queue,status FROM native_jobs "
-                               "WHERE filename='night.bin'"), 10))
+                               "WHERE filename='night.bin'") and
+            self.query("SELECT queue,status FROM native_jobs "
+                       "WHERE filename='night.bin'") == [("Night", "queued")], 10))
         added = self.query("SELECT id,queue,status FROM native_jobs "
                            "WHERE filename='night.bin'")[0]
         self.assertEqual((added[1], added[2]), ("Night", "queued"))
@@ -418,16 +420,30 @@ class Phase3ExecutableTests(unittest.TestCase):
         self.assertTrue(self.wait_for(lambda: self.queue_running("Night") == 0, 5))
         self.exit_app()
 
-        # Direct Add URL in Default starts immediately while Default stays stopped.
+        # Adding to Default must also not start anything while it is stopped.
         self.tray_log.write_text("", encoding="utf-8")
         _Handler.requests = []
         direct_target = self.downloads / "direct.bin"
         self.launch(extra_env={"MYDM_NATIVE_UI_TEST_URL": self.url("direct.bin")})
         self.assertTrue(self.wait_for(
             lambda: self.query("SELECT status FROM native_jobs "
-                               "WHERE filename='direct.bin'") == [("completed",)], 25))
-        self.assertEqual(read_shared(direct_target), DATA)
+                               "WHERE filename='direct.bin'") == [("queued",)], 10),
+            "direct add row missing or not queued")
+        added = self.query("SELECT id,status FROM native_jobs "
+                           "WHERE filename='direct.bin'")
+        self.assertEqual(added[0][1], "queued")
+        _Handler.requests.clear()
+        time.sleep(1.5)
+        self.assertEqual(_Handler.requests, [])
         self.assertEqual(self.queue_running("Default"), 0)
+        self.assertEqual(self.job(added[0][0])["status"], "queued")
+        self.assertFalse(direct_target.exists())
+        # Explicit Start Queue starts the queued Default member.
+        self.u.lib.PostMessageW(self.window_handle, 0x0111, 140, 0)
+        self.assertTrue(self.wait_for(
+            lambda: self.job(added[0][0]).get("status") == "completed", 25))
+        self.assertEqual(read_shared(direct_target), DATA)
+        self.assertTrue(self.wait_for(lambda: self.queue_running("Default") == 0, 5))
         self.exit_app()
 
     def _edit_text(self, hwnd):
@@ -458,6 +474,72 @@ class Phase3ExecutableTests(unittest.TestCase):
             lambda: self.job(first).get("status") == "completed", 20))
         self.assertTrue(self.wait_for(lambda: self.queue_running("Default") == 0, 5))
         self.exit_app()
+
+    def test_every_non_completed_state_counts_as_left_for_self_stop(self):
+        cases = [
+            ("paused", "status='paused',error_code='',error_message='',retry_count=0"),
+            ("failed", "status='error',error_code='HTTP_FATAL',"
+                       "error_message='failed',retry_count=0"),
+            ("retries-used-up", "status='error',error_code='HTTP_RETRYABLE',"
+                               "error_message='HTTP 503',retry_count=3"),
+            ("needs-refresh", "status='error',error_code='NEEDS_REFRESH',"
+                             "error_message='HTTP 403',retry_count=0"),
+            ("resume-unsupported", "status='error',error_code='RESUME_UNSUPPORTED',"
+                                   "error_message='the server cannot resume this download',"
+                                   "retry_count=0"),
+        ]
+        for label, assignment in cases:
+            with self.subTest(left_state=label):
+                self.stop_app()
+                self.execute("DELETE FROM native_jobs")
+                self.execute("DELETE FROM native_segments")
+                self.execute("INSERT OR REPLACE INTO native_queues"
+                             "(name,max_active,running,manual_stopped) "
+                             "VALUES('Default',1,0,0)")
+                _Handler.gate = threading.Event()
+                active = self.add_job("gate-active.bin", url_name="gate-active.bin")
+                left = self.add_job("left.bin", url_name="left.bin")
+                self.launch()
+                self.u.lib.PostMessageW(self.window_handle, 0x0111, 113, 0)
+                self.assertTrue(self.wait_for(
+                    lambda: self.job(active).get("status") == "downloading", 20),
+                    self.job(active))
+                self.assertTrue(self.wait_for(
+                    lambda: self.job(left).get("status") == "queued", 10),
+                    self.job(left))
+                self.execute(f"UPDATE native_jobs SET {assignment} WHERE id=?", (left,))
+                _Handler.gate.set()
+                self.assertTrue(self.wait_for(
+                    lambda: self.job(active).get("status") == "completed", 20),
+                    self.job(active))
+                time.sleep(.3)
+                self.assertEqual(self.queue_running("Default"), 1, label)
+                expected = "paused" if label == "paused" else "error"
+                self.assertEqual(self.job(left)["status"], expected, label)
+                self.exit_app()
+
+    def test_completion_action_runs_when_nothing_left_to_try_even_if_queue_runs(self):
+        self.execute("INSERT OR REPLACE INTO native_queues"
+                     "(name,max_active,running,manual_stopped,schedule_json) "
+                     "VALUES('Default',1,0,0,?)",
+                     (json.dumps({"enabled": False, "exit_when_done": True}),))
+        good = self.add_job("finish.bin", url_name="finish.bin")
+        left = self.add_job("left-error.bin", url_name="left-error.bin",
+                            status="error")
+        self.execute("UPDATE native_jobs SET error_code='NEEDS_REFRESH',"
+                     "error_message='HTTP 403',retry_count=0 WHERE id=?", (left,))
+        self.launch()
+        self.u.lib.PostMessageW(self.window_handle, 0x0111, 113, 0)
+        self.assertTrue(self.wait_for(
+            lambda: self.job(good).get("status") == "completed", 20),
+            self.job(good))
+        self.assertTrue(self.wait_for(
+            lambda: self.process.poll() is not None, 12),
+            "completion action did not fire while queue still running")
+        self.assertEqual(self.process.returncode, 0)
+        self.process = None
+        self.assertEqual(self.queue_running("Default"), 1)
+        self.assertEqual(self.job(left)["status"], "error")
 
     def test_retry_limit_exhaustion_unlimited_and_start_reset(self):
         self.execute("INSERT OR REPLACE INTO native_queues"
