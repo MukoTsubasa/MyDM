@@ -22,9 +22,16 @@
   const originKeys = new Map();          // originUrl -> candidate key (one entry per video)
   const buttons = new Map();             // element -> button DOM node
   const SIZE_KINDS = ['EXACT', 'AVERAGE', 'PEAK', 'UNKNOWN'];
+  // Phase 6: each candidate moves checking -> ready or unavailable. The
+  // floating button is only shown for ready candidates; a finished probe with
+  // an unknown (zero) size is still ready. Failed probes retry a bounded
+  // number of times before the candidate becomes unavailable.
+  const PROBE_MAX_ATTEMPTS = 3;
+  const PROBE_RETRY_MS = 400;
   const sizeInfo = new Map();            // url -> {size: positive bytes, kind: SIZE_KINDS}
   const streamMeta = new Map();          // media item url -> {label, kind, ...}
   let probeTimer = 0;
+  let probeRetryTimer = 0;
   const requestedMeta = new Set();
   let scanTimer = 0, renderTimer = 0, scanInterval = 0, hidden = new WeakSet();
   const pendingInfo = new Set();         // candidate urls with an in-flight File Info request
@@ -306,6 +313,7 @@
     streamMeta.clear();
     requestedMeta.clear();
     pendingInfo.clear();
+    clearTimeout(probeRetryTimer); probeRetryTimer = 0;
     activeMedia = null;
     clearButtons();
     if (hasRuntime()) {
@@ -388,7 +396,13 @@
         filename: filename || '',
         mime: mime || guessMime(durableKey),
         element: element || null,
-        segment: isSegmentUrl(durableKey)
+        segment: isSegmentUrl(durableKey),
+        probeState: (typeof sizeInfo !== 'undefined' && sizeInfo &&
+                     sizeInfo.has(durableKey)) ? 'ready' : 'checking',
+        probeAttempts: 0,
+        probeInFlight: false,
+        metaAttempts: 0,
+        metaInFlight: false
       });
       if (key !== durableKey) originKeys.set(key, durableKey);
       if (candidates.size > CANDIDATE_CAP) {
@@ -481,24 +495,75 @@
     return uiRoot;
   }
 
+  function isReadyCandidate(candidate) {
+    return !!candidate && candidate.probeState === 'ready';
+  }
+
   function bestCandidate(element) {
     let list = Array.from(candidates.values());
     if (element) {
       const owned = list.filter((c) => c.element === element);
       if (owned.length) {
         const direct = owned.find((c) => !isManifestCandidate(c) && !c.segment);
+        const readyDirect = owned.find((c) => !isManifestCandidate(c) && !c.segment &&
+                                             isReadyCandidate(c));
+        if (readyDirect) return readyDirect;
         if (direct) return direct;
         // A segment is only offered when the player is actually streaming it.
-        if (streamActive) return owned.find((c) => !isManifestCandidate(c)) || owned[0];
+        if (streamActive) {
+          return owned.find((c) => !isManifestCandidate(c) && isReadyCandidate(c)) ||
+                 owned.find((c) => !isManifestCandidate(c)) || owned[0];
+        }
       }
     }
     const standalone = list.filter((c) => !isManifestCandidate(c) && !c.segment);
-    return standalone[0] || list.find((c) => !isManifestCandidate(c)) || null;
+    return standalone.find(isReadyCandidate) || standalone[0] ||
+           list.find((c) => !isManifestCandidate(c)) || null;
   }
 
   function candidateName(candidate) {
     if (!candidate) return 'Untitled';
     return String(candidate.filename || candidate.title || 'Untitled');
+  }
+
+  function candidateForUrl(url) {
+    if (!url) return null;
+    return candidates.get(url) || candidates.get(candidateKeyFor(url)) || null;
+  }
+
+  function buttonLabel(candidate) {
+    if (!candidate) return 'Download this video';
+    const kind = mediaLabel(candidate);
+    const size = sizeLabel(candidate.url);
+    return `Download ${kind}${size ? ', ' + size : ''}`;
+  }
+
+  function updateButtonLabel(btn, candidate) {
+    try {
+      const label = btn && btn.querySelector ? btn.querySelector('.mydm-label') : null;
+      if (label) {
+        const text = buttonLabel(candidate);
+        if (label.textContent !== text) label.textContent = text;
+      }
+    } catch (e) { /* ignore */ }
+  }
+
+  function scheduleProbeRetry() {
+    if (probeRetryTimer || !detectEnabled) return;
+    probeRetryTimer = setTimeout(() => {
+      probeRetryTimer = 0;
+      probeSizes();
+    }, PROBE_RETRY_MS);
+  }
+
+  function refreshCandidateViews() {
+    render();
+    const tooltip = uiQuery('.mydm-tip');
+    if (tooltip && tooltip._element && tooltip.style.display === 'block') {
+      displayTooltip(null, tooltip._element);
+    }
+    const dd = uiQuery('.mydm-dd');
+    if (dd && dd._element) renderDropdown(dd._element, buttons.get(dd._element));
   }
 
   let resizeObserver = null;
@@ -573,6 +638,10 @@
   // inside the viewport, and follows the media element's own resizes.
   function positionButton(element, btn) {
     if (!btn) return;
+    if (btn._candidate && !isReadyCandidate(btn._candidate)) {
+      btn.style.display = 'none';
+      return;
+    }
     if (btn._pinned) return;
     if (!element || !element.isConnected) return;
     const rect = element.getBoundingClientRect();
@@ -661,8 +730,14 @@
     targets.forEach((el) => {
       const candidate = bestCandidate(el);
       if (!candidate || hidden.has(el)) return;
+      const existing = buttons.get(el);
+      if (!isReadyCandidate(candidate)) {
+        if (existing) existing.style.display = 'none';
+        return;
+      }
       const btn = ensureButton(el);
       btn._candidate = candidate;
+      updateButtonLabel(btn, candidate);
       positionButton(el, btn);
     });
     buttons.forEach((btn, el) => {
@@ -725,6 +800,11 @@
     const bytes = positiveSize(size);
     if (!bytes) return;
     sizeInfo.set(url, { size: bytes, kind: normalizeSizeKind(kind) });
+    // Metadata for a candidate already discovered means it is available.
+    const candidate = candidates.get(url) || candidates.get(candidateKeyFor(url));
+    if (candidate && candidate.probeState === 'checking' && !isManifestCandidate(candidate)) {
+      candidate.probeState = 'ready';
+    }
   }
 
   function sizeEntry(url) {
@@ -786,13 +866,31 @@
       .filter((candidate) => isManifestCandidate(candidate))
       .forEach((candidate) => {
         const manifestUrl = candidate.url;
-        if (requestedMeta.has(manifestUrl)) return;
+        if (candidate.metaFinished || candidate.metaInFlight ||
+            candidate.metaAttempts >= PROBE_MAX_ATTEMPTS ||
+            candidate.probeState === 'unavailable') return;
+        candidate.metaInFlight = true;
+        candidate.metaAttempts += 1;
         requestedMeta.add(manifestUrl);
         sendMessage({ type: 'streamSizes', url: manifestUrl, pageUrl: location.href }, (response) => {
+          candidate.metaInFlight = false;
+          requestedMeta.delete(manifestUrl);
           if (!response || !response.ok || !Array.isArray(response.items)) {
-            requestedMeta.delete(manifestUrl);
+            if (candidate.metaAttempts >= PROBE_MAX_ATTEMPTS) {
+              candidate.metaFinished = true;
+              if (candidate.probeState !== 'ready') candidate.probeState = 'unavailable';
+            } else {
+              candidate.probeState = 'checking';
+              scheduleProbeRetry();
+            }
+            if (candidate.probeState === 'unavailable' && candidate.element) {
+              const btn = buttons.get(candidate.element);
+              if (btn) btn.style.display = 'none';
+            }
+            refreshCandidateViews();
             return;
           }
+          candidate.metaFinished = true;
           const items = response.items;
           items.forEach((item) => {
             if (!item || !item.url) return;
@@ -811,12 +909,8 @@
             streamMeta.set(resolvedUrl, item);
             setSize(resolvedUrl, item.size, item.kind);
           });
-          const tooltip = uiQuery('.mydm-tip');
-          if (tooltip && tooltip._element && tooltip.style.display === 'block') {
-            displayTooltip(null, tooltip._element);
-          }
-          const dd = uiQuery('.mydm-dd');
-          if (dd && dd._element) renderDropdown(dd._element, buttons.get(dd._element));
+          candidate.probeState = 'ready';
+          refreshCandidateViews();
         });
       });
   }
@@ -831,23 +925,48 @@
   function probeSizes() {
     if (!detectEnabled) return;
     requestStreamMeta();
-    const urls = Array.from(candidates.values())
+    const probeable = Array.from(candidates.values())
       .filter((candidate) => !sizeInfo.has(candidate.url) &&
-        !isManifestCandidate(candidate) && !isSegmentUrl(candidate.url))
-      .map((candidate) => candidate.url);
-    if (!urls.length || !hasRuntime()) return;
+        !isManifestCandidate(candidate) && !isSegmentUrl(candidate.url));
+    const pending = probeable.filter((candidate) =>
+      (candidate.probeState === 'checking' || candidate.probeState === 'ready') &&
+      !candidate.probeInFlight && candidate.probeAttempts < PROBE_MAX_ATTEMPTS);
+    const urls = pending.map((candidate) => candidate.url);
+    if (!urls.length) return;
+    if (!hasRuntime()) {
+      pending.forEach((candidate) => { candidate.probeState = 'unavailable'; });
+      refreshCandidateViews();
+      return;
+    }
+    pending.forEach((candidate) => {
+      candidate.probeInFlight = true;
+      candidate.probeAttempts += 1;
+    });
     sendMessage({ type: 'probeSizes', urls }, (response) => {
-      if (!response || !response.ok || !response.sizes) return;
-      const kinds = (response.sizeKinds && typeof response.sizeKinds === 'object') ? response.sizeKinds : {};
-      Object.entries(response.sizes).forEach(([url, size]) => {
-        setSize(url, size, kinds[url] || 'EXACT');
+      const sizes = (response && response.ok && response.sizes &&
+        typeof response.sizes === 'object') ? response.sizes : null;
+      const kinds = (response && response.sizeKinds &&
+        typeof response.sizeKinds === 'object') ? response.sizeKinds : {};
+      pending.forEach((candidate) => {
+        candidate.probeInFlight = false;
+        if (candidate.probeState === 'unavailable') return;
+        if (sizes && Object.prototype.hasOwnProperty.call(sizes, candidate.url)) {
+          const raw = sizes[candidate.url];
+          if (positiveSize(raw) > 0) {
+            setSize(candidate.url, raw, kinds[candidate.url] || 'EXACT');
+          }
+          // The probe finished. A zero/unknown size is still a finished,
+          // ready candidate (the label simply omits the size).
+          candidate.probeState = 'ready';
+        } else if (candidate.probeAttempts >= PROBE_MAX_ATTEMPTS) {
+          // An observed-ready candidate stays ready; only an unproven one
+          // becomes unavailable after the bounded retries.
+          if (candidate.probeState !== 'ready') candidate.probeState = 'unavailable';
+        } else {
+          scheduleProbeRetry();
+        }
       });
-      const tooltip = uiQuery('.mydm-tip');
-      if (tooltip && tooltip._element && tooltip.style.display === 'block') {
-        displayTooltip(null, tooltip._element);
-      }
-      const dd = uiQuery('.mydm-dd');
-      if (dd && dd._element) renderDropdown(dd._element, buttons.get(dd._element));
+      refreshCandidateViews();
     });
   }
 
@@ -1132,6 +1251,7 @@
     clearTimeout(scanTimer); scanTimer = 0;
     clearTimeout(renderTimer); renderTimer = 0;
     clearTimeout(probeTimer); probeTimer = 0;
+    clearTimeout(probeRetryTimer); probeRetryTimer = 0;
     candidates.clear();
     sizeInfo.clear();
     streamMeta.clear();
@@ -1246,6 +1366,9 @@
           const defined = candidates.get(key);
           if (defined && message.filename && !defined.filename) defined.filename = message.filename;
           if (message.size) setSize(key, message.size, message.sizeKind || 'EXACT');
+          // The worker only reports mediaDetected after a successful media
+          // response, so this candidate is already known available.
+          if (defined) defined.probeState = 'ready';
           scheduleRender();
         }
       });

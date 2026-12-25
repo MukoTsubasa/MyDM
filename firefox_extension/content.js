@@ -13,11 +13,18 @@
   const MEDIA_EXT = /\.(mp4|webm|mkv|mov|avi|flv|m4v|mp3|m4a|wav|ogg|m3u8|mpd|ts)\/?(\?|#|$)/i;
   const JS_VIDEO_URL = /(?:video_alt_url2|video_alt_url|video_url|video_hd_url|download_url)\s*:\s*(['"])(https?:\/\/.*?)\1/gi;
   const STREAM_HINT = /(m3u8|mpd|manifest|playlist|master\.|\.ts(\?|#|$))(?:\/|$|[?#])/i;
-  const candidates = new Map();          // url -> {url, title, mime, element}
+  // Phase 6 candidate states: checking -> ready | unavailable. A finished
+  // probe with an unknown (zero) size is ready; failed probes retry a bounded
+  // number of times before the candidate is unavailable. The floating button
+  // is only shown for ready candidates.
+  const PROBE_MAX_ATTEMPTS = 3;
+  const PROBE_RETRY_MS = 400;
+  const candidates = new Map();          // url -> {url, title, mime, element, probeState}
   const buttons = new Map();             // element -> button DOM node
   const sizes = new Map();               // url -> byte count
   const streamMeta = new Map();          // url -> {label, size, kind}
   let probeTimer = 0;
+  let probeRetryTimer = 0;
   const requestedMeta = new Set();
   let scanTimer = 0, renderTimer = 0, hidden = new WeakSet();
   let dragState = null;
@@ -78,7 +85,11 @@
         return;
       }
       candidates.set(key, { url: key, title: title || docTitle(),
-                            mime: mime || guessMime(key), element: element || null });
+                            mime: mime || guessMime(key), element: element || null,
+                            probeState: sizes.has(key) ? 'ready' : 'checking',
+                            probeAttempts: 0, probeInFlight: false,
+                            metaAttempts: 0, metaInFlight: false,
+                            metaFinished: false });
       scheduleRender();
     } catch (e) { /* invalid URL */ }
   }
@@ -124,13 +135,66 @@
     (document.head || document.documentElement).appendChild(style);
   }
 
+  function isReadyCandidate(candidate) {
+    return !!candidate && candidate.probeState === 'ready';
+  }
+
   function bestCandidate(element) {
     let list = Array.from(candidates.values());
     if (element) {
       const owned = list.filter((c) => c.element === element);
       if (owned.length) list = owned;
     }
-    return list.find((c) => /\.m3u8$|\.mpd$/i.test(c.url.split('?')[0]) === false) || list[0];
+    const direct = list.filter((c) => /\.m3u8$|\.mpd$/i.test(c.url.split('?')[0]) === false);
+    return direct.find(isReadyCandidate) || direct[0] ||
+           list.find(isReadyCandidate) || list[0];
+  }
+
+  function candidateForUrl(url) {
+    if (!url) return null;
+    if (candidates.has(url)) return candidates.get(url);
+    try {
+      const key = new URL(String(url), location.href).href;
+      return candidates.get(key) || null;
+    } catch (e) { return null; }
+  }
+
+  function candidateButtonLabel(candidate) {
+    if (!candidate) return 'Download this video';
+    const meta = streamMeta.get(candidate.url);
+    const kind = (meta && meta.label)
+      ? `${meta.label}${meta.kind ? ` (${meta.kind})` : ''}`
+      : fileKind(candidate.url, candidate.mime);
+    const size = sizes.get(candidate.url);
+    return `Download ${kind}${size ? ', ' + formatBytes(size) : ''}`;
+  }
+
+  function updateButtonLabel(btn, candidate) {
+    try {
+      const label = btn && btn.querySelector ? btn.querySelector('.mydm-label') : null;
+      if (label) {
+        const text = candidateButtonLabel(candidate);
+        if (label.textContent !== text) label.textContent = text;
+      }
+    } catch (e) { /* ignore */ }
+  }
+
+  function scheduleProbeRetry() {
+    if (probeRetryTimer) return;
+    probeRetryTimer = setTimeout(() => {
+      probeRetryTimer = 0;
+      probeSizes();
+    }, PROBE_RETRY_MS);
+  }
+
+  function refreshCandidateViews() {
+    render();
+    const tooltip = document.querySelector('.mydm-tip');
+    if (tooltip && tooltip._element && tooltip.style.display === 'block') {
+      displayTooltip(null, tooltip._element);
+    }
+    const dd = document.querySelector('.mydm-dd');
+    if (dd && dd._element) renderDropdown(dd._element, buttons.get(dd._element));
   }
 
   function ensureButton(element) {
@@ -188,7 +252,12 @@
   }
 
   function positionButton(element, btn) {
-    if (btn && btn._pinned) return;   // user dragged it — keep their position
+    if (!btn) return;
+    if (btn._candidate && !isReadyCandidate(btn._candidate)) {
+      btn.style.display = 'none';
+      return;
+    }
+    if (btn._pinned) return;
     if (!element || !element.isConnected) return;
     const rect = element.getBoundingClientRect();
     if (rect.width < 40 || rect.height < 30) { btn.style.display = 'none'; return; }
@@ -215,8 +284,14 @@
     targets.forEach((el) => {
       const candidate = bestCandidate(el);
       if (!candidate || hidden.has(el)) return;
+      const existing = buttons.get(el);
+      if (!isReadyCandidate(candidate)) {
+        if (existing) existing.style.display = 'none';
+        return;
+      }
       const btn = ensureButton(el);
       btn._candidate = candidate;
+      updateButtonLabel(btn, candidate);
       positionButton(el, btn);
     });
     // Remove buttons whose element disappeared.
@@ -272,47 +347,82 @@
         /mpegurl|dash\+xml/i.test(candidate.mime || ''))
       .forEach((candidate) => {
         const url = candidate.url;
-        if (requestedMeta.has(url)) return;
+        if (candidate.metaFinished || candidate.metaInFlight ||
+            candidate.metaAttempts >= PROBE_MAX_ATTEMPTS ||
+            candidate.probeState === 'unavailable') return;
+        candidate.metaInFlight = true;
+        candidate.metaAttempts += 1;
         requestedMeta.add(url);
         sendMessage({ type: 'streamSizes', url, pageUrl: location.href }, (response) => {
+          candidate.metaInFlight = false;
+          requestedMeta.delete(url);
           if (!response || !response.ok || !Array.isArray(response.items)) {
-            requestedMeta.delete(url);
+            if (candidate.metaAttempts >= PROBE_MAX_ATTEMPTS) {
+              candidate.metaFinished = true;
+              if (candidate.probeState !== 'ready') candidate.probeState = 'unavailable';
+            } else {
+              candidate.probeState = 'checking';
+              scheduleProbeRetry();
+            }
+            refreshCandidateViews();
             return;
           }
+          candidate.metaFinished = true;
           const items = response.items;
           if (items.length) streamMeta.set(url, items[0]);
           items.forEach((item) => {
             if (!item.url) return;
             streamMeta.set(item.url, item);
             if (item.size > 0) sizes.set(item.url, item.size);
+            const existing = candidateForUrl(item.url);
+            if (existing && existing.probeState === 'checking') existing.probeState = 'ready';
           });
           if (items.length && items[0].size > 0) sizes.set(url, items[0].size);
-          const tooltip = document.querySelector('.mydm-tip');
-          if (tooltip && tooltip._element && tooltip.style.display === 'block') {
-            displayTooltip(null, tooltip._element);
-          }
-          const dd = document.querySelector('.mydm-dd');
-          if (dd && dd._element) renderDropdown(dd._element, buttons.get(dd._element));
+          candidate.probeState = 'ready';
+          refreshCandidateViews();
         });
       });
   }
 
   function probeSizes() {
     requestStreamMeta();
-    const urls = Array.from(candidates.keys()).filter((u) =>
-      !sizes.has(u) && !/\.(m3u8|mpd)(?:[?#]|$)/i.test(u));
-    if (!urls.length || !hasRuntime()) return;
+    const probeable = Array.from(candidates.values()).filter((candidate) =>
+      !sizes.has(candidate.url) &&
+      !/\.(m3u8|mpd)(?:[?#]|$)/i.test(candidate.url));
+    const pending = probeable.filter((candidate) =>
+      (candidate.probeState === 'checking' || candidate.probeState === 'ready') &&
+      !candidate.probeInFlight && candidate.probeAttempts < PROBE_MAX_ATTEMPTS)
+      .filter((candidate) => candidate.probeState === 'checking' ||
+        !sizes.has(candidate.url));
+    const urls = pending.map((candidate) => candidate.url);
+    if (!urls.length) return;
+    if (!hasRuntime()) {
+      pending.forEach((candidate) => { candidate.probeState = 'unavailable'; });
+      refreshCandidateViews();
+      return;
+    }
+    pending.forEach((candidate) => {
+      candidate.probeInFlight = true;
+      candidate.probeAttempts += 1;
+    });
     sendMessage({ type: 'probeSizes', urls }, (response) => {
-      if (!response || !response.ok || !response.sizes) return;
-      Object.entries(response.sizes).forEach(([url, size]) => {
-        if (size > 0) sizes.set(url, size);
+      const sizesMap = (response && response.ok && response.sizes &&
+        typeof response.sizes === 'object') ? response.sizes : null;
+      pending.forEach((candidate) => {
+        candidate.probeInFlight = false;
+        if (candidate.probeState === 'unavailable') return;
+        if (sizesMap && Object.prototype.hasOwnProperty.call(sizesMap, candidate.url)) {
+          const size = Number(sizesMap[candidate.url]);
+          if (isFinite(size) && size > 0) sizes.set(candidate.url, Math.round(size));
+          // A finished probe with an unknown (zero) size still counts ready.
+          candidate.probeState = 'ready';
+        } else if (candidate.probeAttempts >= PROBE_MAX_ATTEMPTS) {
+          if (candidate.probeState !== 'ready') candidate.probeState = 'unavailable';
+        } else {
+          scheduleProbeRetry();
+        }
       });
-      const tooltip = document.querySelector('.mydm-tip');
-      if (tooltip && tooltip._element && tooltip.style.display === 'block') {
-        displayTooltip(null, tooltip._element);
-      }
-      const dd = document.querySelector('.mydm-dd');
-      if (dd && dd._element) renderDropdown(dd._element, buttons.get(dd._element));
+      refreshCandidateViews();
     });
   }
 
@@ -595,6 +705,14 @@
           streamActive = true;   // a real network media stream was observed
           addCandidate(message.url, message.title || docTitle(),
                        message.contentType || guessMime(message.url), findPlayerElement());
+          // The background only reports successful media responses, so the
+          // candidate is already known available; observed size metadata
+          // updates its label immediately.
+          const defined = candidateForUrl(message.url);
+          if (defined) {
+            if (message.size > 0) sizes.set(defined.url, message.size);
+            defined.probeState = 'ready';
+          }
           scheduleRender();
         }
       });
