@@ -187,8 +187,12 @@ class NativeHttpLiveTests(unittest.TestCase):
             # Redirects are followed manually after absolutization/DNS
             # validation, but the captured Referer is never forwarded.
             self.assertEqual(answer["sizes"][base + "/probe-redirect"], len(BODY))
-            self.assertEqual(server.seen_probes, [("/probe-direct", None),
-                                                  ("/probe-sink", None)])
+            # The host probe runs independent URL probes concurrently; both
+            # anonymous probes must happen, but their completion order is not
+            # part of the contract.
+            self.assertEqual(sorted(server.seen_probes),
+                             sorted([("/probe-direct", None),
+                                     ("/probe-sink", None)]))
 
     def test_stray_partial_never_becomes_a_completed_full_file(self):
         with tempfile.TemporaryDirectory() as temporary:

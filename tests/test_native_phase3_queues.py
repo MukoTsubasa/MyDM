@@ -577,11 +577,14 @@ class Phase3ExecutableTests(unittest.TestCase):
                              for c in self.u.visible_windows(self.process.pid)))
         self.assertFalse(any(line.startswith(("notify bad.bin", "window bad.bin"))
                              for line in self.tray_lines()))
-        # Start Queue gives the exhausted-retry job a fresh retry count.
+        # Start Queue gives the exhausted-retry job a fresh retry count. The
+        # fast 503 can fail again before a poll observes the transient 0, in
+        # which case the first retry is recorded as 1 (still below the old 3).
         self.u.lib.PostMessageW(self.window_handle, 0x0111, 113, 0)
         self.assertTrue(self.wait_for(
             lambda: self.job(job).get("status") == "queued" and
-            self.job(job).get("retry_count") == 0, 15), self.job(job))
+            self.job(job).get("retry_count") in (0, 1), 15), self.job(job))
+        self.assertLess(self.job(job)["retry_count"], 3)
         # Stop, then untick Limit retries: the same bad job retries past the old 3.
         self.u.lib.PostMessageW(self.window_handle, 0x0111, 114, 0)
         self.assertTrue(self.wait_for(lambda: self.queue_running("Default") == 0, 5))
