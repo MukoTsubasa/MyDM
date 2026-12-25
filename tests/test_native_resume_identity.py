@@ -195,8 +195,9 @@ class ResumeIdentityTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, f"{result.stderr!r} {dict(row)}")
         self.assertEqual(row["status"], "completed", dict(row))
         self.assertTrue(self.hash_ok(target))
-        self.assertEqual(self.server.plain_nonzero, 0)
-        self.assertGreater(self.server.if_range_requests, 0)
+        # Phase 4 resume requests always use plain Range (no If-Range).
+        self.assertEqual(self.server.if_range_requests, 0)
+        self.assertGreater(self.server.plain_nonzero, 0)
 
     def test_last_modified_differs_same_bytes_samples_and_adopts(self):
         job, target, _ = self.add_job(
@@ -261,9 +262,10 @@ class ResumeIdentityTests(unittest.TestCase):
         before = partial.read_bytes()
         result = self.invoke("--resume", job)
         row = self.job(job)
+        # CLI has no prompt, so the unapproved restart is refused and recorded.
         self.assertEqual(result.returncode, 4, f"{result.stderr!r} {dict(row)}")
-        self.assertEqual(row["error_code"], "INTEGRITY", dict(row))
-        self.assertIn("could not be verified", row["error_message"])
+        self.assertEqual(row["error_code"], "RESUME_UNSUPPORTED", dict(row))
+        self.assertIn("cannot resume", row["error_message"])
         self.assertEqual(partial.read_bytes(), before)
 
     def test_total_differs_is_hard_change(self):
@@ -275,9 +277,10 @@ class ResumeIdentityTests(unittest.TestCase):
         self.server.total_delta = 4096
         result = self.invoke("--resume", job)
         row = self.job(job)
+        # A 206 with a different total asks to restart; unapproved CLI refuses.
         self.assertEqual(result.returncode, 4, f"{result.stderr!r} {dict(row)}")
-        self.assertEqual(row["error_code"], "INTEGRITY", dict(row))
-        self.assertIn("source changed", row["error_message"])
+        self.assertEqual(row["error_code"], "RESUME_UNSUPPORTED", dict(row))
+        self.assertIn("cannot resume", row["error_message"])
         self.assertEqual(partial.read_bytes(), before)
 
 

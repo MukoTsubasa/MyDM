@@ -327,6 +327,8 @@ class DynamicSegmentTests(unittest.TestCase):
         for request in server.requests:
             if request["range"] == "bytes=0-0":
                 continue  # the mandatory one-byte validator probe
+            if request["end"] == request["start"]:
+                continue  # Phase 4 resume probe at the saved offset
             self.assertGreaterEqual(request["start"], committed, request)
             self.assertLessEqual(request["end"], half - 1, request)
         self.assertGreater(self.segment_count(job), 2,

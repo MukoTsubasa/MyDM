@@ -145,12 +145,12 @@ int main() {
     };
     assert(assess(206, L"bytes 5-9/10", L"5", same) == RangeDecision::accept);
     request.known_total = 0;
-    assert(assess(206, L"bytes 5-9/10", L"5", same) == RangeDecision::restart_zero);
+    assert(assess(206, L"bytes 5-9/10", L"5", same) == RangeDecision::restart_confirm);
     request.known_total = 10;
     assert(assess(206, L"bytes 4-9/10", L"6", same) ==
            RangeDecision::protocol_error);
     assert(assess(206, L"bytes 5-9/11", L"5", same) ==
-           RangeDecision::protocol_error);
+           RangeDecision::restart_confirm);
     assert(assess(206, L"bytes 5-9/10", L"4", same) ==
            RangeDecision::protocol_error);
     assert(assess(206, L"bytes 5-9/10", L"oops", same) ==
@@ -158,25 +158,25 @@ int main() {
     assert(assess(206, L"bytes 5-9/10x", L"5", same) ==
            RangeDecision::protocol_error);
     assert(assess(206, L"bytes 5-9/10", L"", changed) ==
-           RangeDecision::restart_zero);
+           RangeDecision::restart_confirm);
     assert(assess(206, L"bytes 5-9/10", L"", {}) ==
-           RangeDecision::restart_zero);
+           RangeDecision::restart_confirm);
     assert(assess(206, L"bytes 5-9/10", L"", changed) ==
-           RangeDecision::restart_zero);
+           RangeDecision::restart_confirm);
     assert(assess(200, L"", L"10", same) ==
            RangeDecision::retry_without_if_range);
     request.sent_if_range = false;
-    assert(assess(200, L"", L"10", same) == RangeDecision::restart_zero);
+    assert(assess(200, L"", L"10", same) == RangeDecision::restart_confirm);
     assert(assess(206, L"bytes 5-9/10", L"5", same) == RangeDecision::accept);
     assert(assess(416, L"", L"", same) == RangeDecision::range_416);
     request.sent_if_range = true;
     request.start = 0;
     request.end = 0;
     assert(assess(206, L"bytes 0-0/10", L"1", {}) ==
-           RangeDecision::restart_zero);
+           RangeDecision::restart_confirm);
     request.has_saved_bytes = false;
     assert(assess(206, L"bytes 0-0/10", L"1", {}) ==
-           RangeDecision::restart_zero); // saved probe validator still exists
+           RangeDecision::restart_confirm); // saved probe validator still exists
     request.start = 5;
     request.end = 4;
     assert(assess(206, L"bytes 5-9/10", L"5", same) ==
@@ -246,12 +246,12 @@ int main() {
     assert(assess_response(206, synth_req, L"bytes 0-9/10"sv, L"10"sv,
                            synth_saved, {}) == RangeDecision::accept);
     assert(assess_response(206, synth_req, L"bytes 0-9/11"sv, L"10"sv,
-                           synth_saved, {}) == RangeDecision::protocol_error);
+                           synth_saved, {}) == RangeDecision::restart_confirm);
     // A different saved total with the same served total restarts.
     auto synth_old = saved_validator(L"size:9"sv);
     RangeRequest synth_saved_req{5, 9, 10, true, false, true};
     assert(assess_response(206, synth_saved_req, L"bytes 5-9/10"sv, L"5"sv,
-                           synth_old, {}) == RangeDecision::restart_zero);
+                           synth_old, {}) == RangeDecision::restart_confirm);
     // preserved only when both sides are the same synthetic total.
     assert(may_preserve_partial(10, 10, synth_saved, synth_saved));
     assert(!may_preserve_partial(10, 10, synth_saved, synth_old));

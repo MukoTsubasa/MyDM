@@ -141,6 +141,7 @@ inline const char* range_decision_name(http_parity::RangeDecision decision) {
     switch (decision) {
     case http_parity::RangeDecision::accept: return "accept";
     case http_parity::RangeDecision::restart_zero: return "restart_zero";
+    case http_parity::RangeDecision::restart_confirm: return "restart_confirm";
     case http_parity::RangeDecision::retry_without_if_range:
         return "retry_without_if_range";
     case http_parity::RangeDecision::range_416: return "range_416";
@@ -974,7 +975,8 @@ inline FetchResult fetch_download(const DownloadFetchRequest& request) {
 
     bool reset_used = false;
     bool retry_without_used = false;
-    const std::size_t iteration_budget = request.max_hops + 8;
+    int range_200_retries = 0;
+    const std::size_t iteration_budget = request.max_hops + 12;
     auto resolve_addresses = [&](const std::string& host, unsigned port) {
         return request.resolve_host_for_testing
             ? request.resolve_host_for_testing(host, port)
@@ -1745,7 +1747,22 @@ inline FetchResult fetch_download(const DownloadFetchRequest& request) {
                 include_if_range = false;
                 continue; // same URL, plain Range, no sleeping here
             }
-            decision = http_parity::RangeDecision::restart_zero;
+            decision = http_parity::RangeDecision::restart_confirm;
+        }
+
+        if (decision == http_parity::RangeDecision::restart_confirm) {
+            result.range_decision = decision;
+            // A 200 answer to Range is retried twice (without If-Range) before
+            // asking the user; never truncate or restart automatically here.
+            if (status == 200 && include_range && range_200_retries < 2) {
+                ++range_200_retries;
+                include_if_range = false;
+                continue;
+            }
+            result.sink_offset = write_offset;
+            return finish(FetchOutcome::restart_required,
+                          status == 200 ? "resume_unsupported"
+                                        : "resume_changed");
         }
 
         if (decision == http_parity::RangeDecision::restart_zero) {

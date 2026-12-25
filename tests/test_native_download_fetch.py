@@ -607,14 +607,16 @@ class NativeDownloadFetchTests(unittest.TestCase):
         self.assertEqual(kv["validator"], ETAG_V2)
         self.assertEqual(data, BODY_V2)
 
-    def test_range_ignoring_200_after_redirect_restarts_from_zero(self):
+    def test_range_ignoring_200_after_redirect_asks_to_restart(self):
         kv, data = self.run_mode("ignore_range")
-        self.assertEqual(kv["outcome"], "complete")
-        self.assertEqual(int(kv["resets"]), 1)
-        self.assertEqual(int(kv["bytes_written"]), TOTAL)
+        # A 200 to Range is retried, then requires approval instead of
+        # automatically truncating the partial; nothing was reset or written.
+        self.assertEqual(kv["outcome"], "restart_required")
+        self.assertEqual(kv["reject_reason"], "resume_unsupported")
+        self.assertEqual(int(kv["resets"]), 0)
+        self.assertEqual(int(kv["bytes_written"]), 0)
         self.assertTrue(kv["final_url"].endswith("/ignore-range"))
-        self.assertEqual(data, BODY)
-        # First ranged attempt sent If-Range; the retry-without attempt did not.
+        self.assertEqual(data, BODY[:START])
         hits = [r for r in self.requests_to(self.server1, "/ignore-range")
                 if r["range"] not in (None, "bytes=0-0")]
         self.assertGreaterEqual(len(hits), 2)
@@ -704,7 +706,7 @@ class NativeDownloadFetchTests(unittest.TestCase):
         for mode, expected, contents in (
             ("pinned_direct", "complete", BODY[:END + 1]),
             ("pinned_preserve", "complete", BODY[:END + 1]),
-            ("pinned_ignore_range", "complete", BODY),
+            ("pinned_ignore_range", "restart_required", BODY[:START]),
             ("pinned_bad_redirect", "rejected", BODY[:START]),
             ("pinned_busy", "retryable", BODY[:START]),
             ("pinned_proxy", "rejected", BODY[:START]),
@@ -719,7 +721,7 @@ class NativeDownloadFetchTests(unittest.TestCase):
                     self.assertEqual(kv["redirects"], "1")
                     self.assertEqual(kv["checkpoints"], "1")
                 if mode == "pinned_ignore_range":
-                    self.assertEqual(kv["resets"], "1")
+                    self.assertEqual(kv["resets"], "0")
                 if mode == "pinned_proxy":
                     self.assertEqual(self.server1.requests, [])
                 if mode == "pinned_rebind":

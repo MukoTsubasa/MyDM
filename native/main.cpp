@@ -2032,6 +2032,34 @@ public:
         if (!exec("COMMIT")) { exec("ROLLBACK"); return false; }
         return true;
     }
+    // User approved re-downloading from byte zero after the server refused or
+    // ignored Range. Keeps the job running (not queued) and discards only the
+    // partial progress/validator; the caller owns the file truncation.
+    bool reset_transfer_for_restart(long long id) {
+        if (!db || !exec("BEGIN IMMEDIATE")) return false;
+        sqlite3_stmt* st = nullptr;
+        bool ok = sql.sqlite3_prepare_v2(db,
+            "UPDATE native_jobs SET done=0,size=0,validator='',"
+            "error_message='',error_code='',last_modified='' "
+            "WHERE id=? AND status NOT IN ('completed')",
+            -1, &st, nullptr) == SQLITE_OK;
+        if (ok) {
+            sql.sqlite3_bind_int64(st, 1, id);
+            ok = sql.sqlite3_step(st) == SQLITE_DONE;
+        }
+        if (st) sql.sqlite3_finalize(st);
+        st = nullptr;
+        if (ok) ok = sql.sqlite3_prepare_v2(db,
+            "DELETE FROM native_segments WHERE job_id=?", -1, &st,
+            nullptr) == SQLITE_OK;
+        if (ok) {
+            sql.sqlite3_bind_int64(st, 1, id);
+            ok = sql.sqlite3_step(st) == SQLITE_DONE;
+        }
+        if (st) sql.sqlite3_finalize(st);
+        if (!ok || !exec("COMMIT")) { exec("ROLLBACK"); return false; }
+        return true;
+    }
     // Persisted one-job resume overrides for stopped queues, in queue order.
     std::vector<long long> override_ids() {
         std::vector<long long> ids;
@@ -4132,6 +4160,7 @@ void progress_info_box(void* ctx, const std::string& title,
 void progress_cancel(void* ctx, const std::string& task_id);
 // One-time terminal-error presentation (Python _show_download_error).
 void show_download_error(App* app, const Row& row);
+void present_resume_prompts(App* app);
 
 // S6 sync checks run on detached workers (Python daemon threads): the set
 // prevents two checks of the same job. Shared ownership keeps it alive even
@@ -4628,6 +4657,19 @@ struct App {
     // finish, never from inside refresh_progress() (a prompt may open another
     // refresh through the Refresh Address command).
     std::vector<long long> pending_error_prompts;
+    // Worker-thread restart approval: a direct download that cannot resume
+    // posts a request, the UI thread shows the prompt once, and the worker
+    // waits for Yes/Cancel. Queue-started/scheduled runs never populate this.
+    struct ResumePromptState {
+        bool pending = false;
+        bool prompted = false;
+        bool answered = false;
+        bool approved = false;
+        long long saved_bytes = 0;
+    };
+    std::mutex resume_prompt_mutex;
+    std::condition_variable resume_prompt_cv;
+    std::unordered_map<long long, ResumePromptState> resume_prompts;
     // The first progress tick seeds error_shown for rows already in error
     // at startup so they never pop a dialog unbidden.
     bool error_rows_seeded = false;
@@ -5385,6 +5427,10 @@ struct App {
                     // the error was handled and drop the per-run origin.
                     if (!is_running(row.id)) {
                         if (silent_run) {
+                            error_shown.insert(row.id);
+                            if (!row.run_origin.empty())
+                                native.clear_run_origin(row.id);
+                        } else if (row.error_code == L"RESUME_UNSUPPORTED") {
                             error_shown.insert(row.id);
                             if (!row.run_origin.empty())
                                 native.clear_run_origin(row.id);
@@ -7556,6 +7602,25 @@ SourceProbeResult probe_segment_source_result(const App* app, const Row& row) {
     return result;
 }
 
+// Resume probe at the saved byte offset (Range: bytes=N-N, no If-Range). A
+// 206 validates total/identity; a 200 means the server ignored Range even if
+// it advertised Accept-Ranges. Never decide from the header alone.
+SourceProbeResult probe_resume_source_result(
+        const App* app, const Row& row, long long probe_start) {
+    SourceProbeResult result;
+    std::wstring validator, last_modified;
+    if (probe_start <= 0) return probe_segment_source_result(app, row);
+    result.ok = pinned_transfer_probe(
+        app, row, row.url, result.total, validator, &result.http_status,
+        &validator, true, &last_modified, probe_start, 1, nullptr, nullptr,
+        &result.content_type, &result.content_disposition, &result.final_url,
+        &result.accept_ranges);
+    result.validator = std::move(validator);
+    result.last_modified = std::move(last_modified);
+    result.transport_error = !result.ok && result.http_status == 0;
+    return result;
+}
+
 // Restart-zero guard for the non-redirect (no reprobe hint) reset path: the
 // pre-adapter single-stream/segment code rejected a 206 whose live
 // validator was missing (saved bytes stay unverifiable -- keep the partial
@@ -7599,6 +7664,98 @@ download_redirect::ReprobeResult reprobe_target(
     return result;
 }
 
+// Prompt body for a server that cannot resume the saved partial. Number is
+// MB with a single decimal (whole values omit ".0").
+std::wstring resume_restart_prompt_text(long long saved_bytes) {
+    double mb = double(std::max(0LL, saved_bytes)) / (1024.0 * 1024.0);
+    wchar_t number[32]{};
+    if (std::fabs(mb - std::round(mb)) < 0.05)
+        swprintf(number, 32, L"%.0f", mb);
+    else
+        swprintf(number, 32, L"%.1f", mb);
+    return L"This server can\u2019t resume this file. Download it again from "
+           L"the beginning? You will lose " + std::wstring(number) + L" MB.";
+}
+
+enum class ResumeResetApproval { approved, denied, stopped };
+
+// Called by worker threads only (never by queue-started/scheduled runs).
+// Queue/scheduled origins are silent and immediately return denied so the
+// caller records RESUME_UNSUPPORTED with the partial untouched.
+ResumeResetApproval request_resume_reset_approval(
+        App* app, long long id, long long saved_bytes,
+        std::atomic<bool>& stop) {
+    if (!app || !app->window || app->shutdown || saved_bytes <= 0)
+        return ResumeResetApproval::denied;
+    {
+        Store db(app->native_path);
+        Row row = db.find(id);
+        if (row.id != id || row.run_origin != L"direct")
+            return ResumeResetApproval::denied;
+    }
+    if (stop.load() || app->shutdown) return ResumeResetApproval::stopped;
+    {
+        std::lock_guard<std::mutex> lock(app->resume_prompt_mutex);
+        App::ResumePromptState& state = app->resume_prompts[id];
+        state.pending = true;
+        state.prompted = false;
+        state.answered = false;
+        state.approved = false;
+        state.saved_bytes = saved_bytes;
+    }
+    app->post_updated(true);
+    std::unique_lock<std::mutex> lock(app->resume_prompt_mutex);
+    for (;;) {
+        if (stop.load() || app->shutdown) {
+            app->resume_prompts.erase(id);
+            return ResumeResetApproval::stopped;
+        }
+        auto it = app->resume_prompts.find(id);
+        if (it != app->resume_prompts.end() && it->second.answered) {
+            bool approved = it->second.approved;
+            app->resume_prompts.erase(it);
+            return approved ? ResumeResetApproval::approved
+                            : ResumeResetApproval::denied;
+        }
+        app->resume_prompt_cv.wait_for(lock, std::chrono::milliseconds(50));
+    }
+}
+
+// UI-thread presentation for pending resume approvals. Blocks in MessageBox
+// once per worker request; Yes restarts from zero, No/Cancel keeps the partial.
+void present_resume_prompts(App* app) {
+    if (!app || !app->window || app->shutdown) return;
+    for (;;) {
+        struct Ask { long long id; long long saved_bytes; };
+        std::vector<Ask> asks;
+        {
+            std::lock_guard<std::mutex> lock(app->resume_prompt_mutex);
+            for (auto& [id, state] : app->resume_prompts)
+                if (state.pending && !state.prompted) {
+                    state.prompted = true;
+                    asks.push_back({id, state.saved_bytes});
+                }
+        }
+        if (asks.empty()) return;
+        for (const Ask& ask : asks) {
+            if (app->shutdown || !IsWindow(app->window)) return;
+            std::wstring body = resume_restart_prompt_text(ask.saved_bytes);
+            int answer = MessageBoxW(app->window, body.c_str(), L"MyDM",
+                MB_YESNOCANCEL | MB_ICONWARNING | MB_DEFBUTTON2);
+            {
+                std::lock_guard<std::mutex> lock(app->resume_prompt_mutex);
+                auto it = app->resume_prompts.find(ask.id);
+                if (it != app->resume_prompts.end()) {
+                    it->second.answered = true;
+                    it->second.approved = answer == IDYES;
+                    it->second.pending = false;
+                }
+            }
+            app->resume_prompt_cv.notify_all();
+        }
+    }
+}
+
 // Terminal failure detail persisted to native_jobs.error_message/error_code.
 // Code and reason are short machine/display strings only; Store::fail()
 // sanitizes and bounds them again before they reach SQLite.
@@ -7616,6 +7773,12 @@ struct FailureInfo {
 FailureInfo classify_transfer_failure(
         const download_redirect::TransferOutcome& out, bool peer_progress) {
     FailureInfo info;
+    if (out.fetch.outcome == download_redirect::FetchOutcome::restart_required ||
+        out.reason == "resume_unsupported" || out.reason == "resume_changed") {
+        info.code = L"RESUME_UNSUPPORTED";
+        info.reason = L"the server cannot resume this download";
+        return info;
+    }
     const int status = out.fetch.http_status;
     const DWORD win32 = out.fetch.win32_error;
     if (win32 == ERROR_DISK_FULL || win32 == ERROR_HANDLE_DISK_FULL) {
@@ -7948,7 +8111,9 @@ SegmentResult transfer_segment(App* app, Row row, Segment part,
                       std::uint64_t(row.size))
                 : identity;
             req.ignore_last_modified = app->ignore_last_modified;
-            req.suppress_if_range = unstable;
+            // Phase 4: resume requests carry Range + job headers/cookies only;
+            // If-Range is omitted so a server that ignores Range is explicit.
+            req.suppress_if_range = true;
             req.headers = headers_with_site_login(
                 app, row.url, parse_replay_headers(row.headers));
             req.user_agent = app->user_agent;
@@ -8663,18 +8828,38 @@ bool try_segmented(App* app, Row row, Store& db, std::atomic<bool>& stop,
                             L"the completed partial is missing or has the wrong size");
         } else {
             // An incomplete checkpoint still needs a live version check
-            // before resuming. A failed probe says nothing about identity:
-            // retry it through the bounded connect loop, IDM-style.
+            // before resuming. Send the resume Range at the saved offset with
+            // no If-Range and never trust Accept-Ranges alone; only an actual
+            // matching 206 may resume. A 200 is retried twice by the transfer
+            // layer, then restart requires user approval.
             SourceProbeResult probe;
             int attempt = 1;
+            const long long resume_offset = std::max(
+                0LL, std::min(row.done, row.size > 0 ? row.size - 1 : 0LL));
             for (;;) {
                 app->set_connect_phase(row.id, attempt == 1 ? 1 : 2, attempt,
                                        http_parity::kConnectAttempts, row.done);
-                probe = probe_segment_source_result(app, row);
-                if (probe.ok) break;
+                probe = probe_resume_source_result(app, row, resume_offset);
+                if (probe.http_status == 200 || probe.ok) break;
+                const int status = probe.http_status;
+                if (status == 401)
+                    return fail(row.done, row.size, L"AUTH_REQUIRED",
+                                L"HTTP 401 (sign in required)");
+                if (status == 403)
+                    return fail(row.done, row.size, L"NEEDS_REFRESH",
+                                L"HTTP 403 (the source link needs refresh)");
+                if (status == 410)
+                    return fail(row.done, row.size, L"NEEDS_REFRESH",
+                                L"HTTP 410 (the source link needs refresh)");
+                if (status == 404)
+                    return fail(row.done, row.size, L"HTTP_FATAL",
+                                L"HTTP 404 (not found)");
+                if (status == 416)
+                    return fail(row.done, row.size, L"RANGE_416",
+                                L"range not satisfiable");
                 const auto action = http_parity::classify_connect_attempt(
-                    probe.http_status, probe.transport_error, false,
-                    row.size > 0, probe.http_status == 200, false);
+                    status, probe.transport_error, false,
+                    row.size > 0, status == 200, false);
                 if (action == http_parity::ConnectRetry::refresh)
                     return fail(row.done, row.size, L"NEEDS_REFRESH",
                                 L"the source link needs refresh");
@@ -8693,7 +8878,9 @@ bool try_segmented(App* app, Row row, Store& db, std::atomic<bool>& stop,
             }
             app->set_connect_phase(row.id, 0);
             s8_remember_last_modified(db, row.id, probe.last_modified);
-            app->remember_host_validator(url_host(row.url), probe.validator);
+            if (!probe.validator.empty())
+                app->remember_host_validator(url_host(row.url),
+                                             probe.validator);
             const auto saved = http_parity::saved_validator(
                 std::wstring_view(row.validator));
             const auto fresh = http_parity::saved_validator(
@@ -8703,17 +8890,19 @@ bool try_segmented(App* app, Row row, Store& db, std::atomic<bool>& stop,
                 std::uint64_t(std::max(0LL, probe.total)),
                 std::wstring_view(saved.value), std::wstring_view(fresh.value),
                 app->ignore_last_modified);
-            if (identity == http_parity::SourceIdentity::hard_changed) {
+            bool need_restart = probe.http_status == 200 ||
+                identity == http_parity::SourceIdentity::hard_changed;
+            if (probe.http_status == 200) {
+                trace_io::append("resume job=" + std::to_string(row.id) +
+                                 " reason=range_ignored\n");
+            } else if (identity == http_parity::SourceIdentity::hard_changed) {
                 trace_io::append("resume job=" + std::to_string(row.id) +
                                  " reason=total_differs\n");
-                return fail(row.done, row.size, L"INTEGRITY",
-                            L"the source changed since the partial download");
-            }
-            if (identity == http_parity::SourceIdentity::soft_mismatch) {
+            } else if (identity == http_parity::SourceIdentity::soft_mismatch) {
                 // A second probe distinguishes an unstable edge/mirror tag
                 // from a genuinely changed representation.
                 const SourceProbeResult second =
-                    probe_segment_source_result(app, row);
+                    probe_resume_source_result(app, row, resume_offset);
                 if (second.ok)
                     app->remember_host_validator(url_host(row.url),
                                                  second.validator);
@@ -8734,15 +8923,54 @@ bool try_segmented(App* app, Row row, Store& db, std::atomic<bool>& stop,
                 trace_io::append("resume job=" + std::to_string(row.id) +
                                  " reason=validator_differs\n");
             }
-            // A verified match adopts the fresh validator so the transfer
-            // layer does not restart on the next attempt.
-            if (!probe.validator.empty() &&
-                probe.validator != row.validator) {
-                std::wstring adopted = probe.validator;
-                if (!db.update(row.id, "paused", row.done, row.size, &adopted))
-                    return fail(row.done, row.size, L"IO",
-                                L"could not save the verified source version");
-                row.validator = adopted;
+            if (!need_restart) {
+                // A verified match adopts the fresh validator so the transfer
+                // layer does not restart on the next attempt.
+                if (!probe.validator.empty() &&
+                    probe.validator != row.validator) {
+                    std::wstring adopted = probe.validator;
+                    if (!db.update(row.id, "paused", row.done, row.size, &adopted))
+                        return fail(row.done, row.size, L"IO",
+                                    L"could not save the verified source version");
+                    row.validator = adopted;
+                }
+            } else {
+                // Server ignored Range or changed the total: ask the user for
+                // a direct job, but never prompt/pause a queue-started run.
+                const ResumeResetApproval approval =
+                    request_resume_reset_approval(app, row.id, row.done, stop);
+                if (approval == ResumeResetApproval::approved) {
+                    bool truncated = true;
+                    if (GetFileAttributesW(partial.c_str()) !=
+                        INVALID_FILE_ATTRIBUTES) {
+                        FileHandle trunc;
+                        trunc.h = CreateFileW(partial.c_str(), GENERIC_WRITE,
+                            FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                            OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+                        if (trunc.h == INVALID_HANDLE_VALUE) {
+                            truncated = false;
+                        } else {
+                            LARGE_INTEGER zero{};
+                            truncated =
+                                SetFilePointerEx(trunc.h, zero, nullptr, FILE_BEGIN) &&
+                                SetEndOfFile(trunc.h) && FlushFileBuffers(trunc.h);
+                            CloseHandle(trunc.h);
+                        }
+                    }
+                    if (!truncated ||
+                        !db.reset_transfer_for_restart(row.id))
+                        return fail(row.done, row.size, L"IO",
+                                    L"could not reset the partial file");
+                    // Fall through to the single-stream fresh download; the
+                    // caller reloads the reset row before continuing.
+                    return false;
+                }
+                if (approval == ResumeResetApproval::stopped) {
+                    db.update(row.id, "paused", row.done, row.size);
+                    return true;
+                }
+                return fail(row.done, row.size, L"RESUME_UNSUPPORTED",
+                            L"the server cannot resume this download");
             }
         }
     }
@@ -10068,6 +10296,11 @@ void run_download_once(App* app, long long id, std::atomic<bool>& stop,
     // total before any transfer opens or truncates a file.
     prepare_transfer_metadata(app, row, db, stop);
     if (try_segmented(app, row, db, stop)) return;
+    // try_segmented may have just reset an approved restart from zero (or
+    // created no segments at all); reload so the single-stream fallback starts
+    // from the current persisted state rather than the pre-reset snapshot.
+    row = db.find(id);
+    if (row.id != id) return;
     long long done = row.done, total = row.size;
     if (trace) trace->begin_live(done);
     bool resume = false;
@@ -10127,45 +10360,6 @@ void run_download_once(App* app, long long id, std::atomic<bool>& stop,
         resume = done > 0 && done < total && length.QuadPart == done &&
                  http_parity::saved_validator(std::wstring_view(row.validator));
     }
-    // B2: a legacy row may still store an ETag. An ETag is not an identity, so
-    // resolve it once before resuming: probe the source, compare the bytes
-    // immediately before the saved cursor with a plain Range request, and
-    // adopt the fresh Last-Modified only when they match. A byte mismatch
-    // keeps the partial and fails as changed; an unverifiable sample keeps it
-    // too and reports that plainly.
-    if (resume && http_parity::saved_validator(
-                      std::wstring_view(row.validator)).kind ==
-                      http_parity::ValidatorKind::strong_etag) {
-        long long probe_total = 0;
-        std::wstring probe_validator;
-        int probe_status = 0;
-        if (pinned_transfer_probe(app, row, row.url, probe_total,
-                                  probe_validator, &probe_status, nullptr,
-                                  true) &&
-            probe_status == 206 && probe_total == total &&
-            !probe_validator.empty()) {
-            Segment whole{0, 0, total - 1, done};
-            const SampleVerdict verdict =
-                verify_saved_bytes(app, row, partial, {whole});
-            if (verdict == SampleVerdict::mismatch) {
-                failure = {L"INTEGRITY",
-                           L"the source changed since the partial download"};
-                goto finish;
-            }
-            if (verdict == SampleVerdict::unverifiable) {
-                failure = {L"INTEGRITY",
-                           L"the source's version could not be verified"};
-                goto finish;
-            }
-            std::wstring adopted = probe_validator;
-            if (!db.update(id, "paused", done, total, &adopted)) {
-                failure = {L"IO",
-                           L"could not save the verified source version"};
-                goto finish;
-            }
-            row.validator = adopted;
-        }
-    }
     if (!db.update(id, "downloading", done, total)) {
         failure = {L"IO", L"could not save the download state"};
         goto finish;
@@ -10184,7 +10378,10 @@ void run_download_once(App* app, long long id, std::atomic<bool>& stop,
                       std::uint64_t(total))
                 : row.validator;
             req.ignore_last_modified = app->ignore_last_modified;
-            req.suppress_if_range = unstable;
+            // Phase 4: resume probes send Range with the job's headers/cookies
+            // and never If-Range; a 206 must match total/identity, a 200 asks
+            // before restarting.
+            req.suppress_if_range = true;
         }
         req.headers = headers_with_site_login(
             app, row.url, parse_replay_headers(row.headers));
@@ -10214,6 +10411,7 @@ void run_download_once(App* app, long long id, std::atomic<bool>& stop,
         // Wait for an accepted 200 before discarding an old prefix. A
         // refused route, failed TLS handshake or redirect cannot erase it.
         bool disk_full = false;
+        bool reset_denied = false;
         cb.begin_full = [&](std::uint64_t length, const std::wstring& validator) {
             // S8: a representation switch truncates the old partial and
             // rewrites the FULL new length; check that requirement before
@@ -10266,6 +10464,19 @@ void run_download_once(App* app, long long id, std::atomic<bool>& stop,
                           const download_redirect::ReprobeResult&,
                           bool have_hint) {
             if (!have_hint && !reset_restart_allowed(app, row)) return false;
+            if (done > 0) {
+                ResumeResetApproval approval =
+                    request_resume_reset_approval(app, id, done, stop);
+                if (approval != ResumeResetApproval::approved) {
+                    reset_denied = true;
+                    return false;
+                }
+                if (!db.reset_transfer_for_restart(id)) return false;
+                done = 0;
+                total = 0;
+                row.validator.clear();
+                resume = false;
+            }
             // Only this worker owns the file. Defer truncation and the new
             // identity until the actual full response, not its probe.
             new_start = 0;
@@ -10281,6 +10492,50 @@ void run_download_once(App* app, long long id, std::atomic<bool>& stop,
             trace->record_status(out.fetch.http_status, out.fetch.win32_error);
         if (disk_full) {
             failure = {L"DISK", L"not enough free disk space"};
+            goto finish;
+        }
+        if (out.fetch.outcome ==
+                download_redirect::FetchOutcome::restart_required ||
+            out.reason == "resume_unsupported" ||
+            out.reason == "resume_changed") {
+            ResumeResetApproval approval =
+                request_resume_reset_approval(app, id, done, stop);
+            if (approval == ResumeResetApproval::approved) {
+                // User approved restarting from zero: discard only the saved
+                // progress/validator, truncate the partial, and re-enter this
+                // single-stream attempt with a fresh full GET.
+                if (file.h != INVALID_HANDLE_VALUE) {
+                    CloseHandle(file.h);
+                    file.h = INVALID_HANDLE_VALUE;
+                }
+                HANDLE trunc = CreateFileW(partial.c_str(), GENERIC_WRITE,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
+                    FILE_ATTRIBUTE_NORMAL, nullptr);
+                bool truncated = true;
+                if (trunc != INVALID_HANDLE_VALUE) {
+                    LARGE_INTEGER zero{};
+                    truncated = SetFilePointerEx(trunc, zero, nullptr, FILE_BEGIN) &&
+                                SetEndOfFile(trunc) && FlushFileBuffers(trunc);
+                    CloseHandle(trunc);
+                }
+                if (!truncated || !db.reset_transfer_for_restart(id)) {
+                    failure = {L"IO", L"could not reset the partial file"};
+                    goto finish;
+                }
+                run_download_once(app, id, stop);
+                return;
+            }
+            if (approval == ResumeResetApproval::stopped) {
+                outcome = "paused";
+                goto finish;
+            }
+            failure = {L"RESUME_UNSUPPORTED",
+                       L"the server cannot resume this download"};
+            goto finish;
+        }
+        if (reset_denied) {
+            failure = {L"RESUME_UNSUPPORTED",
+                       L"the server cannot resume this download"};
             goto finish;
         }
         if (out.outcome == download_redirect::CallerOutcome::done) {
@@ -18827,6 +19082,10 @@ void show_download_error(App* app, const Row& row) {
     // A live worker still owns this row (it may be inside refresh_expired_link).
     // Defer with no side effects: the next WM_UPDATED after reap() retries.
     if (!app || !app->window || app->is_running(row.id)) return;
+    if (row.error_code == L"RESUME_UNSUPPORTED") {
+        app->error_shown.insert(row.id);
+        return;
+    }
     // Queue-started and scheduled runs are silent; never pop a dialog for
     // them even if an old pending prompt survived a state transition.
     if (row.run_origin == L"queue" || row.run_origin == L"scheduled") {
@@ -19788,6 +20047,7 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
             if (!app->prompting_file_info) scan_refresh_candidates(app);
             prompt_for_awaiting_rows(app);
             advance_queue(app);
+            present_resume_prompts(app);
             return 0;
         case WM_UPDATE_OFFER:
             handle_update_offer(app,
@@ -19858,6 +20118,7 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
             // the list reflects the accepted capture.
             if (!app->prompting_file_info) prompt_for_awaiting_rows(app);
             advance_queue(app);
+            present_resume_prompts(app);
             // Present pending error prompts only now that refresh() and the
             // queue pass are complete. Re-read the row: its state may have
             // changed (completed, restarted or reaped) since it was queued.

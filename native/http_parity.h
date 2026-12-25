@@ -368,7 +368,8 @@ Validator<Char> saved_validator(std::basic_string_view<Char> value) {
 }
 
 enum class RangeDecision {
-    accept, restart_zero, retry_without_if_range, range_416, protocol_error
+    accept, restart_zero, retry_without_if_range, range_416, protocol_error,
+    restart_confirm
 };
 struct RangeRequest {
     std::uint64_t start = 0;
@@ -410,29 +411,38 @@ RangeDecision assess_response(
     if (status == 200) {
         if (request.sent_if_range && saved.kind == ValidatorKind::strong_etag)
             return RangeDecision::retry_without_if_range;
-        return RangeDecision::restart_zero;
+        // A server that ignored Range cannot be resumed without discarding
+        // saved bytes; never auto-reset here. The caller retries the ranged
+        // request (with no If-Range) and then asks the user before restarting.
+        if (request.has_saved_bytes || request.start > 0 || request.known_total)
+            return RangeDecision::restart_confirm;
+        return RangeDecision::accept;
     }
     if (status != 206) return RangeDecision::protocol_error;
     auto range = parse_content_range(content_range);
     if (!range || range->first != request.start ||
-        (request.end && range->last != *request.end) ||
-        (request.known_total && range->total != request.known_total))
+        (request.end && range->last != *request.end))
         return RangeDecision::protocol_error;
     const auto length = parse_content_length(content_length);
     if (!content_length.empty() &&
         (!length || *length != range->last - range->first + 1))
         return RangeDecision::protocol_error;
+    // A 206 whose total differs from the saved total cannot resume the old
+    // bytes; ask for a restart rather than silently mixing representations.
+    if (request.known_total && range->total != request.known_total)
+        return RangeDecision::restart_confirm;
     // A partial prefix, including bytes saved in another segment while
-    // requesting offset zero, requires the SAME trustworthy validator.
+    // requesting offset zero, requires the SAME trustworthy validator and a
+    // known total.
     if ((request.has_saved_bytes || request.start > 0) && !request.known_total)
-        return RangeDecision::restart_zero;
+        return RangeDecision::restart_confirm;
     if ((request.has_saved_bytes || request.start > 0 || saved) &&
         !matching_validator(saved, live, request.ignore_last_modified) &&
         // A synthetic validator can only be re-confirmed by the total.
         !(saved.kind == ValidatorKind::synthetic_size &&
           synthetic_size_total(std::basic_string_view<Char>(saved.value)) ==
               range->total))
-        return RangeDecision::restart_zero;
+        return RangeDecision::restart_confirm;
     return RangeDecision::accept;
 }
 

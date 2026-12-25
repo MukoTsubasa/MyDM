@@ -69,14 +69,15 @@ class NativeResumeCheckpointTests(unittest.TestCase):
     def test_interrupted_response_retries_from_checkpoint_in_process(self):
         # 7661853's connect loop resumes a truncated response in the same
         # process. The retry must reuse the flushed prefix AND its validator:
-        # a full GET would also complete, so the Range/If-Range request is the
+        # a full GET would also complete, so the plain Range request is the
         # evidence that the checkpoint identity survived the interruption.
+        # Phase 4 sends Range without If-Range.
         target = self.root / "resume.bin"
         self.assertEqual(self.invoke("--download", self.base + "/interrupt", target), 0)
         self.assertEqual(target.read_bytes(), BODY)
         self.assertTrue(any(
             header.startswith("bytes=") and header != "bytes=0-0" and
-            if_range == ETAG
+            if_range == ""
             for header, if_range in self.server.requests),
             self.server.requests)
         with closing(sqlite3.connect(self.db)) as db:

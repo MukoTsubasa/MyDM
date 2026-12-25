@@ -3630,8 +3630,16 @@ class NativePreviewTests(unittest.TestCase):
                  len(DATA), len(b"obsolete bytes")))
             changed_id = cursor.lastrowid
             conn.commit()
-        self.assertEqual(self.run_native("--resume", changed_id, db), 0)
-        self.assertEqual(changed.read_bytes(), DATA)
+        # A changed identity with saved bytes requires user approval to restart;
+        # CLI has no prompt and refuses instead of truncating automatically.
+        self.assertEqual(self.run_native("--resume", changed_id, db), 4)
+        self.assertFalse(changed.exists())
+        self.assertEqual(changed.with_suffix(".bin.part").read_bytes(),
+                         b"obsolete bytes")
+        with closing(sqlite3.connect(db)) as conn:
+            self.assertEqual(conn.execute(
+                "SELECT error_code FROM native_jobs WHERE id=?", (changed_id,)
+            ).fetchone()[0], "RESUME_UNSUPPORTED")
         unverified = pathlib.Path(self.temp.name) / "unverified.bin"
         seed = DATA[:13000]
         unverified.with_suffix(".bin.part").write_bytes(seed)
@@ -3661,7 +3669,10 @@ class NativePreviewTests(unittest.TestCase):
         with closing(sqlite3.connect(db)) as conn:
             completed = conn.execute(
                 "SELECT idx,start,end,current FROM native_segments ORDER BY idx").fetchall()
-        self.assertEqual(len(completed), 4)
+        # Default 8 connections for a new job (the stale expectation of 4 was
+        # from before the default thread count changed). Fast local transfer
+        # completes without adaptive splitting, so all 8 initial segments stay.
+        self.assertEqual(len(completed), 8)
         self.assertTrue(all(current == end + 1 for _, _, end, current in completed))
         self.assertGreaterEqual(len([value for value in server.seen_ranges if value]), 5)
 
