@@ -295,14 +295,18 @@ class SourceInvariantTests(unittest.TestCase):
 
     def test_progress_window_closed_before_single_error_report(self):
         progress = self.text[self.text.index("void refresh_progress("):]
-        progress = progress[:progress.index("bool start(long long id);")]
+        progress = progress[:progress.index(
+            "bool start(long long id, const std::wstring& origin")]
         close = progress.index(
             "ui_dialogs2::close_progress_window(existing->second);")
         queued = progress.index("pending_error_prompts.push_back(row.id);")
         self.assertLess(close, queued)
         self.assertIn("progress_windows.erase(existing);", progress[close:])
-        self.assertIn("if (!is_running(row.id) && !error_shown.count(row.id)",
-                      progress)
+        # Queue/scheduled runs are silent; direct failures still defer their
+        # single prompt after the refresh pass.
+        self.assertIn("if (!is_running(row.id))", progress)
+        self.assertIn("if (silent_run) {", progress)
+        self.assertIn("pending_error_prompts.push_back(row.id);", progress)
         self.assertNotIn("show_download_error(this, row);", progress)
         self.assertIn("error_shown.erase(row.id)", progress)
         updated = self.text[self.text.index("case WM_UPDATED:"):]
@@ -337,8 +341,19 @@ class SourceInvariantTests(unittest.TestCase):
     def test_queue_retry_excludes_expired_and_auth_links(self):
         retry = self.text[self.text.index("void download(App* app"):]
         retry = retry[:retry.index("bool App::start(")]
-        self.assertIn('row.error_code != L"NEEDS_REFRESH"', retry)
-        self.assertIn('row.error_code != L"AUTH_REQUIRED"', retry)
+        # Only retryable transient codes are retried; expiry/auth, disk/IO and
+        # fatal HTTP errors are never put back on the retry queue.
+        for code in ('row.error_code == L"HTTP_RETRYABLE"',
+                     'row.error_code == L"SERVER_BUSY"',
+                     'row.error_code == L"ERROR"'):
+            self.assertIn(code, retry)
+        self.assertNotIn('row.error_code != L"NEEDS_REFRESH"', retry)
+        self.assertNotIn('row.error_code != L"AUTH_REQUIRED"', retry)
+        self.assertIn("limit_retries ? (max_retries > 0 && row.retry_count < max_retries)",
+                      retry)
+        self.assertIn(': true)', retry)
+        self.assertIn('(row.error_code == L"DISK" || row.error_code == L"IO")',
+                      retry)
 
 
 class _Handler(BaseHTTPRequestHandler):

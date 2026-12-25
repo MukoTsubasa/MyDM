@@ -1560,15 +1560,18 @@ class NativePreviewTests(unittest.TestCase):
             user32.PostMessageW(menu_window, 0x0101, 0x1B, 0)  # ESC up
             self.assertTrue(wait_for(lambda: not user32.IsWindow(menu_window)))
 
-        # Start disables the running queue; Stop disables stopped queues.
+        # All queues start stopped after launch, even if a previous session
+        # persisted running=1. Start allows every stopped queue; Stop disables
+        # every stopped queue (only a running one can be stopped).
+        # menu_items() reports MF_GRAYED|MF_DISABLED: false = enabled.
         # Default is displayed as Main, exactly like Python _queue_dropdown.
         menu_window, handle = open_picker(start_picker)
         self.assertEqual(menu_items(handle),
-                         [("Main", True), ("Night", False), ("Slow", False)])
+                         [("Main", False), ("Night", False), ("Slow", False)])
         close_menu(menu_window)
         menu_window, handle = open_picker(stop_picker)
         self.assertEqual(menu_items(handle),
-                         [("Main", False), ("Night", True), ("Slow", True)])
+                         [("Main", True), ("Night", True), ("Slow", True)])
         close_menu(menu_window)
 
         # The Downloads menu submenus are rebuilt on WM_INITMENUPOPUP with the
@@ -2045,7 +2048,9 @@ class NativePreviewTests(unittest.TestCase):
                     "SELECT status,retry_count,next_retry_at FROM native_jobs"
                 ).fetchone()
 
-        deadline = time.monotonic() + 8
+        # The first queue-level retry is recorded after run_download's bounded
+        # connect attempts (1s + 2s + 4s backoff) finish.
+        deadline = time.monotonic() + 15
         while time.monotonic() < deadline and state()[1] == 0:
             time.sleep(.05)
         status, retries, next_at = state()

@@ -759,9 +759,10 @@ inline void scheduler_parts_from_epoch(std::int64_t epoch, int& year,
 // One queue's editable state as supplied by the caller.
 struct SchedulerQueueData {
     std::string name = "Default";
-    bool running = true;
+    bool running = false;
     int limit = 3;    // Files at once (Python clamp 1..16)
-    int retries = 0;  // Python scheduler clamp 0..20
+    int retries = 10; // per-file retry count when limit_retries is ticked
+    bool limit_retries = true;  // unticked = unlimited automatic retries
     ScheduleInput schedule;
     std::string start_at_text;  // once start, "YYYY-MM-DD HH:MM"
     std::string stop_at_text;   // once stop (when stop_enabled)
@@ -798,12 +799,14 @@ inline bool scheduler_queue_name_taken(
 inline SchedulerQueueData scheduler_queue_from_json(
         const std::string& name, bool running, int limit, int retries,
         const std::string& schedule_json,
-        std::vector<SchedulerJobRow> jobs = {}) {
+        std::vector<SchedulerJobRow> jobs = {},
+        bool limit_retries = true) {
     SchedulerQueueData data;
     data.name = name;
     data.running = running;
     data.limit = limit;
     data.retries = retries;
+    data.limit_retries = limit_retries;
     parse_schedule_json(schedule_json, data.schedule);
     if (!data.schedule.daily) {
         if (data.schedule.start_at > 0)
@@ -827,7 +830,8 @@ struct SchedulerQueueApply {
     ScheduleInput schedule;
     std::string schedule_json;
     int limit = 1;
-    int retries = 0;
+    int retries = 10;
+    bool limit_retries = true;
     bool start_on_startup = false;
     bool sync_enabled = false;
     int sync_interval = 3600;
@@ -874,7 +878,8 @@ struct SchedulerDialogResult {
     ScheduleInput schedule;
     std::string schedule_json;  // exact text for the native store
     int limit = 1;
-    int retries = 0;
+    int retries = 10;
+    bool limit_retries = true;
     bool start_on_startup = false;
     bool sync_enabled = false;
     int sync_interval = 3600;
@@ -899,10 +904,11 @@ struct SchedulerDialogResult {
 struct QueueManagerRow {
     std::string name = "Default";
     int limit = 3;    // "At once" (Python clamp 1..16)
-    int retries = 0;  // Scheduler: 0..20
-    bool running = true;
+    int retries = 10; // retry count when limit_retries is true
+    bool running = false;
     bool scheduled = false;
     int file_count = 0;
+    bool limit_retries = true;  // false = unlimited automatic retries
 };
 
 inline bool queue_name_is_default(const std::string& name) {
@@ -935,13 +941,15 @@ inline bool queue_name_taken(const std::vector<QueueManagerRow>& rows,
 inline int clamp_queue_limit(int limit) {
     return limit < 1 ? 1 : limit > 16 ? 16 : limit;  // dialogs.py:561
 }
+inline constexpr int kMaxQueueRetries = 1000;
 inline int clamp_queue_retries(int retries) {
-    return std::clamp(retries, 0, 20);
+    return std::clamp(retries, 0, kMaxQueueRetries);
 }
 
 inline bool try_add_queue(std::vector<QueueManagerRow>& rows,
                           const std::string& raw_name, int limit,
-                          int retries, std::string& error) {
+                          int retries, std::string& error,
+                          bool limit_retries = true) {
     std::string name = trim_text(raw_name);
     if (name.empty()) {
         error = "Queue name cannot be empty.";
@@ -955,6 +963,7 @@ inline bool try_add_queue(std::vector<QueueManagerRow>& rows,
     row.name = name;
     row.limit = clamp_queue_limit(limit);
     row.retries = clamp_queue_retries(retries);
+    row.limit_retries = limit_retries;
     rows.push_back(row);
     error.clear();
     return true;
@@ -1129,7 +1138,7 @@ constexpr SIZE options_client{524, 324};
 // controls start below both rows instead of under the second one.
 constexpr int kOptionsPageShift = 20;
 constexpr SIZE scheduler_client{700, 430};
-constexpr SIZE queues_client{688, 354};
+constexpr SIZE queues_client{688, 390};
 
 inline void run_modal(HWND parent, HWND dialog) {
     if (parent && IsWindow(parent)) EnableWindow(parent, FALSE);
@@ -1961,6 +1970,7 @@ constexpr int kSchPowerCombo = 6051;
 constexpr int kSchForceCheck = 6052;
 constexpr int kSchStartDate = 6053;
 constexpr int kSchHelp = 6054;
+constexpr int kSchLimitRetries = 6055;
 
 struct SchedulerDrag {
     std::set<std::int64_t> ids;
@@ -1991,6 +2001,7 @@ struct SchedulerState {
     std::array<HWND, 7> day_checks{};
     HWND startup = nullptr, sync_interval = nullptr;
     HWND limit_edit = nullptr, retries_edit = nullptr;
+    HWND limit_retries_check = nullptr;
     HWND jobs_list = nullptr, status_line = nullptr, queue_status = nullptr;
     HWND apply_button = nullptr, btn_start = nullptr, btn_stop = nullptr;
     HWND open_file_check = nullptr, open_file_edit = nullptr,
@@ -2395,6 +2406,9 @@ inline void scheduler_load_queue(SchedulerState* state, size_t index) {
     scheduler_sync_completion_controls(state);
     set_text(state->limit_edit, std::to_string(data.limit));
     set_text(state->retries_edit, std::to_string(data.retries));
+    set_check(state->limit_retries_check, data.limit_retries);
+    if (state->retries_edit)
+        EnableWindow(state->retries_edit, data.limit_retries ? TRUE : FALSE);
     if (state->queue_tree && index < state->tree_items.size() &&
         state->tree_items[index])
         TreeView_SelectItem(state->queue_tree, state->tree_items[index]);
@@ -2464,8 +2478,10 @@ inline bool scheduler_collect_current(SchedulerState* state,
     std::int64_t retries = 0;
     if (!parse_int_text(edit_text(state->retries_edit), retries))
         retries = 0;  // dialogs.py:1246-1249 default
-    out.retries = static_cast<int>(retries < 0 ? 0 : retries > 20 ? 20
-                                                                 : retries);
+    out.retries = static_cast<int>(
+        retries < 0 ? 0 : retries > kMaxQueueRetries ? kMaxQueueRetries
+                                                      : retries);
+    out.limit_retries = check_state(state->limit_retries_check);
     std::int64_t limit = 0;
     if (!parse_int_text(edit_text(state->limit_edit), limit)) {
         error = "The simultaneous-file limit must be a number.";
@@ -2553,6 +2569,7 @@ inline bool scheduler_apply_current(SchedulerState* state) {
     apply.schedule_json = json;
     apply.limit = collected.limit;
     apply.retries = collected.retries;
+    apply.limit_retries = collected.limit_retries;
     apply.start_on_startup = collected.start_on_startup;
     apply.sync_enabled = collected.sync_enabled;
     apply.sync_interval = collected.sync_interval;
@@ -2603,6 +2620,7 @@ inline bool scheduler_apply_current(SchedulerState* state) {
     result.schedule_json = json;
     result.limit = apply.limit;
     result.retries = apply.retries;
+    result.limit_retries = apply.limit_retries;
     result.start_on_startup = apply.start_on_startup;
     result.sync_enabled = apply.sync_enabled;
     result.sync_interval = apply.sync_interval;
@@ -2680,7 +2698,7 @@ inline void scheduler_new_queue(SchedulerState* state) {
         return;
     }
     if (state->input.create_queue &&
-        !state->input.create_queue(name, 1, 0)) {
+        !state->input.create_queue(name, 1, 10)) {
         scheduler_set_status(state, "The queue could not be created.");
         return;
     }
@@ -2688,7 +2706,7 @@ inline void scheduler_new_queue(SchedulerState* state) {
     entry.name = name;
     entry.running = false;
     entry.limit = 1;
-    entry.retries = 0;
+    entry.retries = 10;
     entry.schedule.start_at =
         static_cast<std::int64_t>(std::time(nullptr)) + 600;
     entry.schedule.time = "00:00";
@@ -3111,25 +3129,29 @@ inline LRESULT CALLBACK scheduler_proc(HWND hwnd, UINT msg, WPARAM wparam,
         (void)label_page(0,
                          L"Number of retries for each file if downloading failed :",
                          204, 240, 380);
-        state->retries_edit = spin(0, 590, 238, 60, kSchRetries, 0, 20);
-        reg(0, add_control(L"STATIC", L"", SS_ETCHEDHORZ, 204, 268, 472, 2,
+        state->retries_edit = spin(0, 590, 238, 60, kSchRetries, 0,
+                                   kMaxQueueRetries);
+        state->limit_retries_check = reg(0, add_check(hwnd,
+            L"Limit retries", 204, 258, 150, true, 0,
+            kSchLimitRetries, font));
+        reg(0, add_control(L"STATIC", L"", SS_ETCHEDHORZ, 204, 282, 472, 2,
                            hwnd, 0, font));
         // Completion actions, restacked per scheduler 1.png: each option is
         // its own row, with the path/browse and power/combo sharing a row.
         state->open_file_check = reg(0, add_check(hwnd,
-            L"Open the following file when done:", 204, 276, 220, false, 0,
+            L"Open the following file when done:", 204, 290, 220, false, 0,
             kSchOpenFileCheck, font));
-        state->open_file_edit = reg(0, add_edit(hwnd, "", 0, 424, 274, 156, 22,
+        state->open_file_edit = reg(0, add_edit(hwnd, "", 0, 424, 288, 156, 22,
                                                kSchOpenFileEdit, font));
         state->open_file_browse = reg(0, add_control(L"BUTTON", L"...",
-            WS_TABSTOP, 584, 274, 42, 22, hwnd, kSchOpenFileBrowse, font));
+            WS_TABSTOP, 584, 288, 42, 22, hwnd, kSchOpenFileBrowse, font));
         state->exit_check = reg(0, add_check(hwnd, L"Exit MyDM when done",
-            204, 302, 200, false, 0, kSchExitCheck, font));
+            204, 314, 200, false, 0, kSchExitCheck, font));
         state->power_check = reg(0, add_check(hwnd,
-            L"Turn off computer when done", 204, 326, 180, false, 0,
+            L"Turn off computer when done", 204, 338, 180, false, 0,
             kSchPowerCheck, font));
         state->power_combo = reg(0, add_control(L"COMBOBOX", L"",
-            WS_TABSTOP | CBS_DROPDOWNLIST | WS_VSCROLL, 390, 324, 120, 120,
+            WS_TABSTOP | CBS_DROPDOWNLIST | WS_VSCROLL, 390, 336, 120, 120,
             hwnd, kSchPowerCombo, font));
         if (state->power_combo) {
             struct { const wchar_t* text;
@@ -3153,7 +3175,7 @@ inline LRESULT CALLBACK scheduler_proc(HWND hwnd, UINT msg, WPARAM wparam,
             SendMessageW(state->power_combo, CB_SETCURSEL, 0, 0);
         }
         state->force_check = reg(0, add_check(hwnd,
-            L"Force processes to terminate", 224, 350, 240, false, 0,
+            L"Force processes to terminate", 224, 362, 240, false, 0,
             kSchForceCheck, font));
         // -- Files page (1): "Download [n] files at the same time" + list.
         (void)label_page(1, L"Download", 204, 64, 60);
@@ -3309,6 +3331,7 @@ inline LRESULT CALLBACK scheduler_proc(HWND hwnd, UINT msg, WPARAM wparam,
                    candidate == kSchStartup || candidate == kSchSync ||
                    candidate == kSchOpenFileCheck || candidate == kSchExitCheck ||
                    candidate == kSchPowerCheck || candidate == kSchForceCheck ||
+                   candidate == kSchLimitRetries ||
                    (candidate >= kSchDayBase && candidate < kSchDayBase + 7);
         };
         if (code == EN_CHANGE && is_edit_id(id)) {
@@ -3333,6 +3356,9 @@ inline LRESULT CALLBACK scheduler_proc(HWND hwnd, UINT msg, WPARAM wparam,
                 id == kSchStopEnabled)
                 scheduler_sync_mode(state);
             if (id == kSchPowerCheck) scheduler_sync_completion_controls(state);
+            if (id == kSchLimitRetries && state->retries_edit)
+                EnableWindow(state->retries_edit,
+                    check_state(state->limit_retries_check) ? TRUE : FALSE);
             return 0;
         }
         if (id == kSchOpenFileBrowse) {
@@ -3439,6 +3465,7 @@ constexpr int kQueMoveToDefault = 7010;
 constexpr int kQueApply = 7011;
 constexpr int kQueCancel = 7012;
 constexpr int kQueStatus = 7013;
+constexpr int kQueLimitRetries = 7014;
 
 struct QueuesState {
     std::vector<QueueManagerRow> rows;
@@ -3446,7 +3473,7 @@ struct QueuesState {
     HWND list = nullptr, name_edit = nullptr, limit_edit = nullptr;
     HWND retries_edit = nullptr, status_line = nullptr;
     HWND rename_button = nullptr, remove_button = nullptr;
-    HWND move_default = nullptr;
+    HWND move_default = nullptr, limit_retries_check = nullptr;
 };
 
 inline void queues_set_status(QueuesState* state, const std::string& text) {
@@ -3467,7 +3494,8 @@ inline void queues_rebuild(QueuesState* state) {
         list_set_sub(state->list, static_cast<int>(i), 3,
                      std::to_string(row.limit));
         list_set_sub(state->list, static_cast<int>(i), 4,
-                     std::to_string(row.retries));
+                     row.limit_retries ? std::to_string(row.retries)
+                                       : std::string("Unlimited"));
     }
 }
 
@@ -3497,6 +3525,16 @@ inline void queues_sync_buttons(QueuesState* state) {
         if (state->retries_edit)
             SetWindowTextW(state->retries_edit,
                            to_wide(std::to_string(selected.retries)).c_str());
+        if (state->limit_retries_check)
+            SendMessageW(state->limit_retries_check, BM_SETCHECK,
+                         selected.limit_retries ? BST_CHECKED : BST_UNCHECKED,
+                         0);
+        if (state->retries_edit)
+            EnableWindow(state->retries_edit,
+                         selected.limit_retries ? TRUE : FALSE);
+    } else if (state->limit_retries_check) {
+        SendMessageW(state->limit_retries_check, BM_SETCHECK,
+                     BST_UNCHECKED, 0);
     }
 }
 
@@ -3542,7 +3580,7 @@ inline LRESULT CALLBACK queues_proc(HWND hwnd, UINT msg, WPARAM wparam,
         state->limit_edit = add_edit(hwnd, "3", 0, 376, 188, 60, 24,
                                      kQueLimit, font);
         label(L"Retries:", 446, 192, 60);
-        state->retries_edit = add_edit(hwnd, "0", 0, 512, 188, 60, 24,
+        state->retries_edit = add_edit(hwnd, "10", 0, 512, 188, 60, 24,
                                        kQueRetries, font);
         add_control(L"BUTTON", L"New queue", WS_TABSTOP, 14, 222, 110, 28,
                     hwnd, kQueNew, font);
@@ -3556,14 +3594,17 @@ inline LRESULT CALLBACK queues_proc(HWND hwnd, UINT msg, WPARAM wparam,
                     hwnd, kQueSetRetries, font);
         state->move_default = add_check(hwnd,
             L"Move downloads to the Default queue on remove",
-            14, 260, 440, true, 0, kQueMoveToDefault, font);
+            14, 264, 440, true, 0, kQueMoveToDefault, font);
+        state->limit_retries_check = add_check(hwnd,
+            L"Limit retries (unticked = unlimited)", 14, 290, 360, true, 0,
+            kQueLimitRetries, font);
         label(L"Completed files are never deleted with a queue.",
-              14, 290, 440);
-        state->status_line = add_control(L"STATIC", L"", SS_LEFT, 14, 316,
+              14, 326, 440);
+        state->status_line = add_control(L"STATIC", L"", SS_LEFT, 14, 354,
                                          460, 20, hwnd, kQueStatus, font);
         add_control(L"BUTTON", L"Apply limits", WS_TABSTOP | BS_DEFPUSHBUTTON, 486,
-                    312, 90, 28, hwnd, kQueApply, font);
-        add_control(L"BUTTON", L"Close", WS_TABSTOP, 584, 312, 90, 28, hwnd,
+                    350, 90, 28, hwnd, kQueApply, font);
+        add_control(L"BUTTON", L"Close", WS_TABSTOP, 584, 350, 90, 28, hwnd,
                     kQueCancel, font);
         queues_rebuild(state);
         if (!state->rows.empty() && state->list)
@@ -3581,6 +3622,18 @@ inline LRESULT CALLBACK queues_proc(HWND hwnd, UINT msg, WPARAM wparam,
     if (msg == WM_COMMAND) {
         int id = LOWORD(wparam);
         std::string error;
+        if (id == kQueLimitRetries) {
+            int row = queues_selected_index(state);
+            if (row >= 0) {
+                state->rows[static_cast<size_t>(row)].limit_retries =
+                    check_state(state->limit_retries_check);
+                if (state->retries_edit)
+                    EnableWindow(state->retries_edit,
+                        check_state(state->limit_retries_check) ? TRUE : FALSE);
+                queues_rebuild(state);
+            }
+            return 0;
+        }
         auto number_field = [&](HWND control, int fallback, int& out) {
             std::int64_t value = 0;
             if (!parse_int_text(edit_text(control), value)) {
@@ -3602,8 +3655,10 @@ inline LRESULT CALLBACK queues_proc(HWND hwnd, UINT msg, WPARAM wparam,
             added.name = trim_text(edit_text(state->name_edit));
             added.limit = clamp_queue_limit(limit);
             added.retries = clamp_queue_retries(retries);
+            added.limit_retries = state->limit_retries_check
+                ? check_state(state->limit_retries_check) : true;
             if (!try_add_queue(state->rows, added.name, limit, retries,
-                               error)) {
+                               error, added.limit_retries)) {
                 queues_set_status(state, error);
                 return 0;
             }

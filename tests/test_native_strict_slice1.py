@@ -153,7 +153,7 @@ class SourceInvariantTests(unittest.TestCase):
 
     def test_error_presentation_is_decoupled_from_progress_window(self):
         block = self.region("void refresh_progress(Store& native",
-                            "bool start(long long id);")
+                            "bool start(long long id, const std::wstring& origin);")
         error = block.index('if (row.status == L"error")')
         window_gate = block.index("if (existing == progress_windows.end())")
         self.assertLess(error, window_gate)

@@ -463,7 +463,7 @@ class RefreshWorkflowSourceTests(unittest.TestCase):
     def test_progress_window_survives_the_initial_refresh_attempt(self):
         progress = slice_between(
             self.text, "void refresh_progress(Store& native",
-            "bool start(long long id);")
+            "bool start(long long id, const std::wstring& origin);")
         self.assertIn(
             "existing != progress_windows.end() && !is_running(row.id)",
             progress)

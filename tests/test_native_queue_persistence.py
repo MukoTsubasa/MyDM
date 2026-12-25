@@ -103,7 +103,8 @@ Snapshot roundtrip(const Snapshot& state,
                    EncodedSnapshot* encoded_out = nullptr) {
     EncodeCallbacks callbacks;
     callbacks.schedule_json = [](const Queue&) { return std::string("{\"mode\":\"x\"}"); };
-    callbacks.max_retries = [](const Queue& q) { return q.name == L"Night" ? 2 : 0; };
+    callbacks.max_retries = [](const Queue& q) { return q.name == L"Night" ? 2 : 10; };
+    callbacks.limit_retries = [](const Queue& q) { return q.name != L"Night"; };
     callbacks.identity = [](const Job& job) { return ident(job.id); };
     EncodedSnapshot encoded = encode_snapshot(state, callbacks, overrides);
     if (encoded_out) *encoded_out = encoded;
@@ -119,7 +120,7 @@ Snapshot roundtrip(const Snapshot& state,
 
 void migrations() {
     auto& migrations = column_migrations();
-    assert(migrations.size() == 6);
+    assert(migrations.size() == 7);
     std::vector<std::string> columns;
     for (const auto& m : migrations) {
         columns.push_back(std::string(m.table) + "." + m.column);
@@ -130,17 +131,22 @@ void migrations() {
         "native_jobs.queue_position", "native_jobs.resume_override",
         "native_queues.enabled", "native_queues.manual_stopped",
         "native_queues.schedule_last_fired_key",
-        "native_queues.schedule_auto_running"}));
+        "native_queues.schedule_auto_running",
+        "native_queues.limit_retries"}));
     assert(std::string(migrations[0].alter_sql).find("queue_position INTEGER") != std::string::npos);
     assert(std::string(migrations[1].alter_sql).find("resume_override INTEGER NOT NULL DEFAULT 0") != std::string::npos);
     assert(std::string(migrations[3].alter_sql).find("manual_stopped INTEGER NOT NULL DEFAULT 0") != std::string::npos);
     assert(std::string(migrations[4].alter_sql).find("schedule_last_fired_key INTEGER NOT NULL DEFAULT 0") != std::string::npos);
     assert(std::string(migrations[5].alter_sql).find("schedule_auto_running INTEGER NOT NULL DEFAULT 0") != std::string::npos);
+    assert(std::string(migrations[6].alter_sql).find("limit_retries INTEGER NOT NULL DEFAULT 1") != std::string::npos);
     std::string ddl = fresh_native_queues_ddl();
     for (const char* column : {"manual_stopped", "schedule_last_fired_key",
                                "schedule_auto_running", "enabled", "max_retries",
-                               "schedule_json"})
+                               "limit_retries", "schedule_json"})
         assert(ddl.find(column) != std::string::npos);
+    assert(ddl.find("running INTEGER NOT NULL DEFAULT 0") != std::string::npos);
+    assert(ddl.find("max_retries INTEGER NOT NULL DEFAULT 10") != std::string::npos);
+    assert(ddl.find("limit_retries INTEGER NOT NULL DEFAULT 1") != std::string::npos);
     assert(std::string(queue_position_index_sql()).find("native_jobs(queue,queue_position)") != std::string::npos);
     bool detach = false;
     for (const char* sql : backfill_statements())
@@ -150,7 +156,13 @@ void migrations() {
     QueueRow fresh = new_queue_row(L"New", 99);
     assert(fresh.max_active == 16 && !fresh.running && !fresh.manual_stopped &&
            fresh.enabled && fresh.schedule_last_fired_key == 0 &&
-           !fresh.schedule_auto_running);
+           !fresh.schedule_auto_running && fresh.max_retries == 10 &&
+           fresh.limit_retries);
+    QueueRow high = fresh;
+    high.max_retries = 250;
+    assert(sanitize_queue_row(high).max_retries == 250);
+    high.max_retries = 1001;
+    assert(sanitize_queue_row(high).max_retries == kMaxQueueRetries);
 }
 
 void roundtrip_fields() {
@@ -181,7 +193,8 @@ void roundtrip_fields() {
            decoded_night.running && decoded_night.schedule_state.auto_running &&
            decoded_night.schedule_state.last_fired_key == 100);
     assert(encoded.queues[1].schedule_json == "{\"mode\":\"x\"}");
-    assert(encoded.queues[1].max_retries == 2 && encoded.queues[0].max_retries == 0);
+    assert(encoded.queues[1].max_retries == 2 && encoded.queues[0].max_retries == 10);
+    assert(!encoded.queues[1].limit_retries && encoded.queues[0].limit_retries);
     assert(bool_to_int64(encoded.queues[1].manual_stopped) == 0);
     assert(bool_from_int64(7) && !bool_from_int64(0));
     const Job* decoded2 = find_job(decoded, 2);
@@ -444,12 +457,14 @@ void validation() {
     // Queue validation.
     QueueRow bad = qrow(L"Bad", 1);
     bad.max_active = 99;  // bypass new_queue_row's clamp to exercise validation
+    bad.max_retries = 1001;
     bad.manual_stopped = true;
     bad.running = true;
     QueueRow dup = qrow(L"Bad", 1);
     auto qissues = validate_queue_rows({bad, dup});
     assert(has_issue(qissues, "duplicate_queue_name"));
     assert(has_issue(qissues, "max_active_out_of_range"));
+    assert(has_issue(qissues, "max_retries_out_of_range"));
     assert(has_issue(qissues, "manual_stopped_running"));
     assert(validate_queue_rows({sanitize_queue_row(bad)}).empty());
 }

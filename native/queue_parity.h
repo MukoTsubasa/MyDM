@@ -317,12 +317,15 @@ inline std::optional<Snapshot> retry(const Snapshot& state, std::int64_t id,
     return next;
 }
 
-// Optional configured automatic retries; the default max_retries=0 leaves
-// every error at the bottom until the user explicitly retries it.
+// Optional configured automatic retries; limit_retries=false keeps retrying
+// until the user stops the queue. With limiting on, max_retries<=0 disables
+// automatic retries and the count is capped at max_retries.
 inline bool retry_eligible(const Job& job, int max_retries,
-                           bool cancel_requested = false) {
-    if (cancel_requested || job.status != Status::error ||
-        max_retries <= 0 || job.retry_count >= max_retries) return false;
+                           bool cancel_requested = false,
+                           bool limit_retries = true) {
+    if (cancel_requested || job.status != Status::error) return false;
+    if (limit_retries &&
+        (max_retries <= 0 || job.retry_count >= max_retries)) return false;
     return job.error_code == "HTTP_RETRYABLE" ||
            job.error_code == "SERVER_BUSY" ||
            job.error_code == "ERROR";
@@ -332,10 +335,12 @@ inline std::optional<Snapshot> defer_retry(const Snapshot& state,
                                            std::int64_t id,
                                            const std::wstring& expected_queue,
                                            int max_retries, double now,
-                                           bool cancel_requested = false) {
+                                           bool cancel_requested = false,
+                                           bool limit_retries = true) {
     const Job* current = find_job(state, id);
     if (!current || current->queue != expected_queue ||
-        !retry_eligible(*current, max_retries, cancel_requested))
+        !retry_eligible(*current, max_retries, cancel_requested,
+                        limit_retries))
         return std::nullopt;
     auto proposed = retry(state, id, expected_queue);
     Job* job = find_job(*proposed, id);

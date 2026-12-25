@@ -37,6 +37,12 @@ using Schedule = queue_parity::Schedule;
 using ScheduleDecision = queue_parity::ScheduleDecision;
 using ScheduleAction = queue_parity::ScheduleAction;
 
+// Persisted retry-count cap: the old 0..20 range was too small for a queue
+// that should keep retrying a flaky server for a long time. The UI and
+// persistence model share this limit; unlimited retries are represented by
+// limit_retries == false, independently of the stored count.
+inline constexpr int kMaxQueueRetries = 1000;
+
 // Additive completion-action keys carried inside a queue's schedule_json,
 // alongside start_on_startup / sync_enabled. Pure: no Win32, no SQLite.
 struct CompletionExtras {
@@ -122,6 +128,9 @@ inline const std::vector<ColumnMigration>& column_migrations() {
         {"native_queues", "schedule_auto_running",
          "ALTER TABLE native_queues ADD COLUMN schedule_auto_running INTEGER NOT NULL DEFAULT 0",
          "SELECT schedule_auto_running FROM native_queues LIMIT 0"},
+        {"native_queues", "limit_retries",
+         "ALTER TABLE native_queues ADD COLUMN limit_retries INTEGER NOT NULL DEFAULT 1",
+         "SELECT limit_retries FROM native_queues LIMIT 0"},
     };
     return migrations;
 }
@@ -200,8 +209,9 @@ inline bool disk_guard_ok(std::uint64_t free_dest, std::uint64_t free_temp,
 inline const char* fresh_native_queues_ddl() {
     return "CREATE TABLE IF NOT EXISTS native_queues("
            "name TEXT PRIMARY KEY, max_active INTEGER NOT NULL DEFAULT 3,"
-           "running INTEGER NOT NULL DEFAULT 1,"
-           "max_retries INTEGER NOT NULL DEFAULT 0,"
+           "running INTEGER NOT NULL DEFAULT 0,"
+           "max_retries INTEGER NOT NULL DEFAULT 10,"
+           "limit_retries INTEGER NOT NULL DEFAULT 1,"
            "schedule_json TEXT NOT NULL DEFAULT '{}',"
            "enabled INTEGER NOT NULL DEFAULT 1,"
            "manual_stopped INTEGER NOT NULL DEFAULT 0,"
@@ -238,7 +248,8 @@ inline const std::vector<const char*>& backfill_statements() {
 struct QueueRow {
     std::wstring name;
     int max_active = 1;
-    int max_retries = 0;
+    int max_retries = 10;
+    bool limit_retries = true;  // false = unlimited automatic retries
     bool enabled = true;
     bool running = false;  // new queues start stopped (parity/Python)
     bool manual_stopped = false;
@@ -303,7 +314,7 @@ inline QueueRow legacy_queue_row(std::wstring name, bool has_active_member) {
 // never auto_running. schedule_last_fired_key is never cleared here.
 inline QueueRow sanitize_queue_row(QueueRow row) {
     row.max_active = std::clamp(row.max_active, 1, 16);
-    row.max_retries = std::clamp(row.max_retries, 0, 20);
+    row.max_retries = std::clamp(row.max_retries, 0, kMaxQueueRetries);
     if (row.schedule_last_fired_key < 0) row.schedule_last_fired_key = 0;
     if (row.schedule_json.empty()) row.schedule_json = "{}";
     if (row.kind != "sync") row.kind = "download";  // never guess a queue kind
@@ -362,11 +373,13 @@ inline std::int64_t effective_created_order(const JobRow& row) {
 }
 
 inline QueueRow encode_queue_row(const queue_parity::Queue& queue,
-                                 std::string schedule_json, int max_retries) {
+                                 std::string schedule_json, int max_retries,
+                                 bool limit_retries = true) {
     QueueRow row;
     row.name = queue.name;
     row.max_active = queue.max_active;
     row.max_retries = max_retries;
+    row.limit_retries = limit_retries;
     row.enabled = queue.enabled;
     row.running = queue.running;
     row.manual_stopped = queue.manual_stopped;
@@ -428,6 +441,7 @@ struct EncodeCallbacks {
     // persisted values it already reads from native_queues.
     std::function<std::string(const queue_parity::Queue&)> schedule_json;
     std::function<int(const queue_parity::Queue&)> max_retries;
+    std::function<bool(const queue_parity::Queue&)> limit_retries;
     std::function<JobIdentity(const queue_parity::Job&)> identity;
 };
 
@@ -437,8 +451,11 @@ inline EncodedSnapshot encode_snapshot(
     EncodedSnapshot encoded;
     for (const auto& queue : state.queues) {
         std::string json = callbacks.schedule_json ? callbacks.schedule_json(queue) : "{}";
-        int retries = callbacks.max_retries ? callbacks.max_retries(queue) : 0;
-        encoded.queues.push_back(encode_queue_row(queue, std::move(json), retries));
+        int retries = callbacks.max_retries ? callbacks.max_retries(queue) : 10;
+        bool limited = callbacks.limit_retries ? callbacks.limit_retries(queue)
+                                               : true;
+        encoded.queues.push_back(encode_queue_row(
+            queue, std::move(json), retries, limited));
     }
     for (const auto& job : state.jobs) {
         JobIdentity identity = callbacks.identity ? callbacks.identity(job) : JobIdentity{};
@@ -721,7 +738,7 @@ inline std::vector<Issue> validate_queue_rows(const std::vector<QueueRow>& rows)
             issues.push_back({"duplicate_queue_name", 0, row.name});
         if (row.max_active < 1 || row.max_active > 16)
             issues.push_back({"max_active_out_of_range", 0, row.name});
-        if (row.max_retries < 0 || row.max_retries > 20)
+        if (row.max_retries < 0 || row.max_retries > kMaxQueueRetries)
             issues.push_back({"max_retries_out_of_range", 0, row.name});
         if (row.manual_stopped && row.running)
             issues.push_back({"manual_stopped_running", 0, row.name});

@@ -186,19 +186,20 @@ class SourceInvariantTests(unittest.TestCase):
         self.assertIn("manual_start_job(app, applied_start_id)", file_info)
 
     def test_manual_launch_bypasses_limits_and_does_not_occupy_slots(self):
-        queue_start = self.slice("bool App::start(long long id)",
-                                 "bool App::start_manual(long long id)")
+        queue_start = self.slice(
+            "bool App::start(long long id, const std::wstring& origin)",
+            "bool App::start_manual(long long id, const std::wstring& origin)")
         self.assertIn("active.load() >= max_concurrent", queue_start)
         self.assertIn("job->manual = false", queue_start)
         manual_start = self.slice(
-            "bool App::start_manual(long long id)",
+            "bool App::start_manual(long long id, const std::wstring& origin)",
             "// Launch a user-requested start")
         self.assertNotIn("active.load()", manual_start)
         self.assertNotIn("active_in_queue", manual_start)
         self.assertIn("job->manual = true", manual_start)
         self.assertIn("manual_active.fetch_add(1)", manual_start)
         download = self.slice("void download(App* app, long long id,",
-                              "bool App::start(long long id)")
+                              "bool App::start(long long id, const std::wstring& origin)")
         self.assertIn("if (manual) app->manual_active.fetch_sub(1);", download)
         self.assertIn("else app->active.fetch_sub(1);", download)
         in_queue = self.slice("int active_in_queue(", "bool is_running(")
@@ -542,6 +543,9 @@ class NativeAddUrlExecutableTests(unittest.TestCase):
                          f"q{index}.bin", target)
         self.launch()
         self.assertTrue(self.window(), "preview window did not appear")
+        # Running flags no longer auto-resume after restart; start the queue
+        # explicitly to exercise its concurrency limits.
+        self.user32.PostMessageW(self.window(), 0x0111, 113, 0)
         self.assertTrue(self.wait_for(lambda: self.active_count() == 2, 25),
                         self.statuses())
         time.sleep(2)
@@ -562,6 +566,9 @@ class NativeAddUrlExecutableTests(unittest.TestCase):
                              f"{queue}{index}.bin", target, queue=queue)
         self.launch()
         self.assertTrue(self.window(), "preview window did not appear")
+        # Queues are sorted by name: Alpha (140), Beta (141), Default (142).
+        self.user32.PostMessageW(self.window(), 0x0111, 140, 0)
+        self.user32.PostMessageW(self.window(), 0x0111, 141, 0)
         self.assertTrue(self.wait_for(lambda: self.active_count() == 2, 25),
                         self.statuses())
         time.sleep(2)
@@ -730,6 +737,7 @@ class NativeAddUrlExecutableTests(unittest.TestCase):
                            video_root / "movie.mp4")
         self.launch()
         self.assertTrue(self.window(), "preview window did not appear")
+        self.user32.PostMessageW(self.window(), 0x0111, 113, 0)  # Start queue
         self.assertTrue(self.wait_for(
             lambda: self.job_status(job) == "completed", 30),
             self.statuses())
@@ -748,10 +756,11 @@ class NativeAddUrlExecutableTests(unittest.TestCase):
         job = self.add_job(self.url(self.server, "song.mp4"), target)
         self.launch()
         self.assertTrue(self.window(), "preview window did not appear")
+        self.user32.PostMessageW(self.window(), 0x0111, 113, 0)  # Start queue
         self.assertTrue(self.wait_for(
             lambda: self.job_status(job) == "completed", 30),
             self.statuses())
-        # Python _finalize only re-resolves at the router base: no Video nest.
+        # Python _finalize only re-resolves at the router base, no Video nest.
         self.assertEqual(self.job_path(job), target)
 
 

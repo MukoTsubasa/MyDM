@@ -56,18 +56,22 @@ class SourceInvariantTests(unittest.TestCase):
     def test_startup_gate_follows_persisted_queue_state(self):
         body = self.body
         restore = body.index("app.queue_running = true")
+        self.assertLess(body.index("native.stop_queues_on_startup()"),
+                        body.index("app.queues = native.queues()"))
         self.assertLess(body.index("app.queues = native.queues()"), restore)
         self.assertLess(restore, body.index("advance_queue(&app)"))
         block = body[body.index("app.queues = native.queues()"):
                      restore + len("app.queue_running = true;")]
         self.assertIn("for (const auto& info : app.queues)", block)
         self.assertIn("!info.manual_stopped", block)
-        self.assertIn("info.running", block)
-        # Restored from persisted state, never assigned unconditionally.
+        # Only a real schedule opens the gate at startup; persisted running
+        # flags are reset by stop_queues_on_startup() and never auto-resume.
+        self.assertNotIn("info.running", block)
+        self.assertIn('info.schedule != L"{}"', block)
         self.assertRegex(
             block,
-            r"if \(!info\.manual_stopped &&\s*\(info\.running \|\| "
-            r"!info\.schedule\.empty\(\)\)\) \{\s*app\.queue_running = true;")
+            r"if \(!info\.manual_stopped && !info\.schedule\.empty\(\) &&\s*"
+            r'info\.schedule != L"\{\}"\) \{\s*app\.queue_running = true;')
         self.assertEqual(body.count("advance_queue(&app);"), 1)
 
     def test_advance_queue_keeps_gate_manual_stop_and_window_guards(self):
@@ -263,7 +267,7 @@ class NativeStartupQueueExecutableTests(unittest.TestCase):
                 pass
         self.stop_app()
 
-    def test_persisted_running_queue_starts_without_user_input(self):
+    def test_persisted_running_queue_waits_for_explicit_start_after_restart(self):
         target = self.downloads / "startup.bin"
         self.execute("INSERT OR REPLACE INTO native_queues"
                      "(name,max_active,running,manual_stopped) "
@@ -271,15 +275,26 @@ class NativeStartupQueueExecutableTests(unittest.TestCase):
         job_id = self.add_job(self.url("startup.bin"), target)
         self.launch()
         self.assertTrue(self.window(), "preview window did not appear")
-        self.wait_for(lambda: self.job_status(job_id) == "completed", 30)
-        self.assertEqual(self.job_status(job_id), "completed",
-                         StartupHandler.requests)
+        time.sleep(2)
+        # Phase 3: a persisted running queue does not auto-resume on restart;
+        # startup resets it to stopped and the job stays queued.
+        self.assertEqual(self.job_status(job_id), "queued")
+        self.assertEqual(self.queue_state("Default")[0], 0)
+        self.assertFalse(target.exists())
+        self.assertEqual(StartupHandler.requests, [])
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        user32.PostMessageW.argtypes = (
+            wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM)
+        self.assertTrue(user32.PostMessageW(self.window(), 0x0111, 113, 0))
+        self.assertTrue(self.wait_for(
+            lambda: self.job_status(job_id) == "completed", 30))
         self.assertEqual(target.read_bytes(), DATA)
-        # One probe per download attempt: the startup pass started the job
-        # exactly once.
         probes = [entry for entry in StartupHandler.requests
                   if entry[1] == "bytes=0-0"]
         self.assertEqual(len(probes), 1, StartupHandler.requests)
+        # Completing the last job stops the queue itself.
+        self.assertTrue(self.wait_for(
+            lambda: self.queue_state("Default")[0] == 0, 5))
         self.exit_app()
 
     def test_manual_stopped_queue_does_not_start(self):

@@ -317,7 +317,7 @@ void queues_manager_rules() {
     assert(try_set_queue_limit(rows, "Default", 99, error));
     assert(rows[0].limit == 16);  // clamp 1..16
     assert(try_set_queue_retries(rows, "Default", 99, error));
-    assert(rows[0].retries == 20);  // SchedulerWindow._collect_schedule
+    assert(rows[0].retries == 99);  // values above the old 0..20 cap are valid
     assert(try_set_queue_retries(rows, "Default", 18, error));
     assert(rows[0].retries == 18);
     // Duplicate names refused case-insensitively (dialogs.py:556,584).
@@ -326,7 +326,8 @@ void queues_manager_rules() {
     assert(!try_add_queue(rows, "  ", 1, 0, error));
     // Add clamps, rename records, remove keeps the move-to choice.
     assert(try_add_queue(rows, "Bulk", 99, 99, error));
-    assert(rows.back().limit == 16 && rows.back().retries == 20);
+    assert(rows.back().limit == 16 && rows.back().retries == 99);
+    assert(rows.back().limit_retries);
     assert(try_rename_queue(rows, "Slow", "Nightly", error));
     assert(find_queue(rows, "Nightly") != nullptr);
     assert(find_queue(rows, "Slow") == nullptr);

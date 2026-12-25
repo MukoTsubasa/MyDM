@@ -323,6 +323,13 @@ struct Row {
     std::wstring error_message, error_code;
     // Why a paused job stopped: "user", "queue" or "interrupted" ('' legacy).
     std::wstring pause_reason;
+    // Who started the current/last attempt: "direct", "queue", "scheduled"
+    // ('' legacy). Persisted until the UI has handled the completed/failed
+    // job so silent queue/scheduled runs stay silent across worker handoff.
+    std::wstring run_origin;
+    // Direct user-started download (Add URL/Add): stays in Default, starts
+    // immediately and is never paused by Stop Queue.
+    bool direct = false;
     // S8: durable work-file identity and the persisted Last-Modified value.
     std::wstring partial_path, last_modified;
     double created_at = 0;  // Python history has fractional epoch seconds
@@ -546,19 +553,30 @@ public:
             sql.sqlite3_exec(db,
                 "CREATE TABLE IF NOT EXISTS native_queues("
                 "name TEXT PRIMARY KEY, max_active INTEGER NOT NULL DEFAULT 3,"
-                "running INTEGER NOT NULL DEFAULT 1,"
-                "max_retries INTEGER NOT NULL DEFAULT 0,"
+                "running INTEGER NOT NULL DEFAULT 0,"
+                "max_retries INTEGER NOT NULL DEFAULT 10,"
+                "limit_retries INTEGER NOT NULL DEFAULT 1,"
                 "kind TEXT NOT NULL DEFAULT 'download');"
                 "INSERT OR IGNORE INTO native_queues(name,max_active,running) "
-                "VALUES('Default',3,1);",
+                "VALUES('Default',3,0);",
                 nullptr, nullptr, nullptr);
             check = nullptr;
             if (sql.sqlite3_prepare_v2(db, "SELECT max_retries FROM native_queues LIMIT 0",
                                        -1, &check, nullptr) != SQLITE_OK)
                 sql.sqlite3_exec(db,
-                    "ALTER TABLE native_queues ADD COLUMN max_retries INTEGER NOT NULL DEFAULT 0",
+                    "ALTER TABLE native_queues ADD COLUMN max_retries INTEGER NOT NULL DEFAULT 10",
                     nullptr, nullptr, nullptr);
             if (check) sql.sqlite3_finalize(check);
+            check = nullptr;
+            bool limit_retries_was_missing = sql.sqlite3_prepare_v2(db,
+                "SELECT limit_retries FROM native_queues LIMIT 0", -1,
+                &check, nullptr) != SQLITE_OK;
+            if (check) sql.sqlite3_finalize(check);
+            check = nullptr;
+            if (limit_retries_was_missing)
+                sql.sqlite3_exec(db,
+                    "ALTER TABLE native_queues ADD COLUMN limit_retries INTEGER NOT NULL DEFAULT 1",
+                    nullptr, nullptr, nullptr);
             check = nullptr;
             if (sql.sqlite3_prepare_v2(db, "SELECT schedule_json FROM native_queues LIMIT 0",
                                        -1, &check, nullptr) != SQLITE_OK)
@@ -714,6 +732,72 @@ public:
             sql.sqlite3_exec(db, queue_persistence::queue_position_index_sql(),
                              nullptr, nullptr, nullptr);
             {
+                // Additive job metadata: whether the job is a direct user
+                // download (Default, starts immediately, survives Stop Queue)
+                // and which run origin launched the current attempt.
+                const char* extra[][2] = {
+                    {"run_origin",
+                     "ALTER TABLE native_jobs ADD COLUMN run_origin TEXT NOT NULL DEFAULT ''"},
+                    {"direct",
+                     "ALTER TABLE native_jobs ADD COLUMN direct INTEGER NOT NULL DEFAULT 0"},
+                };
+                bool direct_missing = false;
+                for (const auto& col : extra) {
+                    sqlite3_stmt* probe = nullptr;
+                    std::string probe_sql =
+                        std::string("SELECT ") + col[0] +
+                        " FROM native_jobs LIMIT 0";
+                    bool missing = sql.sqlite3_prepare_v2(
+                        db, probe_sql.c_str(), -1, &probe, nullptr) != SQLITE_OK;
+                    if (probe) sql.sqlite3_finalize(probe);
+                    if (missing) {
+                        sql.sqlite3_exec(db, col[1], nullptr, nullptr, nullptr);
+                        if (std::string(col[0]) == "direct") direct_missing = true;
+                    }
+                }
+                if (direct_missing)
+                    sql.sqlite3_exec(db,
+                        "UPDATE native_jobs SET direct=1 WHERE origin='manual' "
+                        "AND (queue='Default' OR queue='')", nullptr, nullptr,
+                        nullptr);
+            }
+            {
+                // Existing databases created by older previews had
+                // max_retries=0 and wrote "one retry limit" into the count.
+                // Adopt the new default of 10 once, when limit_retries is
+                // added, while preserving explicit non-zero counts.
+                if (limit_retries_was_missing) {
+                    sql.sqlite3_exec(db,
+                        "UPDATE native_queues SET max_retries=10 WHERE max_retries<=0",
+                        nullptr, nullptr, nullptr);
+                    sql.sqlite3_exec(db,
+                        "UPDATE native_queues SET limit_retries=1 WHERE limit_retries NOT IN (0,1)",
+                        nullptr, nullptr, nullptr);
+                }
+                // One-time migration of persisted running queues to stopped.
+                // A queue started by an old session must not appear running on
+                // the first launch after this change. The marker makes the
+                // migration idempotent; explicit later starts are untouched.
+                if (setting("queues_stopped_default_v1").empty() &&
+                    exec("BEGIN IMMEDIATE")) {
+                    sqlite3_stmt* check_marker = nullptr;
+                    bool migrate = sql.sqlite3_prepare_v2(db,
+                        "SELECT 1 FROM native_settings WHERE "
+                        "key='queues_stopped_default_v1'", -1, &check_marker,
+                        nullptr) == SQLITE_OK &&
+                        sql.sqlite3_step(check_marker) != SQLITE_ROW;
+                    if (check_marker) sql.sqlite3_finalize(check_marker);
+                    bool ok = true;
+                    if (migrate) {
+                        ok = exec("UPDATE native_queues SET running=0,"
+                                  "schedule_auto_running=0") &&
+                             set_setting("queues_stopped_default_v1", L"1");
+                    }
+                    if (ok) exec("COMMIT");
+                    else exec("ROLLBACK");
+                }
+            }
+            {
                 // Crash recovery and legacy position repair (Python
                 // detach_completed_jobs + _detach_completed_members and
                 // _queue_members). Probe read-only first: an ordinary launch
@@ -792,6 +876,11 @@ public:
         return exec("UPDATE native_jobs SET status='paused',pause_reason='interrupted',"
                     "error_message='',error_code='' "
                     "WHERE status IN ('downloading','probing')");
+    }
+    // Startup never resumes a persisted running queue: only Start Queue, an
+    // active user schedule or a direct download may start work after launch.
+    bool stop_queues_on_startup() {
+        return exec("UPDATE native_queues SET running=0,schedule_auto_running=0");
     }
     // The app is exiting while workers are still active: their stop path
     // persists 'paused', so remember the interruption reason first.
@@ -919,14 +1008,14 @@ public:
         sql.sqlite3_finalize(st);
         return ok;
     }
-    // Downloads that still have work: a deferred completion action is
-    // cancelled while any of these exist (state may change during the delay).
+    // Downloads that still have work: a deferred completion action waits while
+    // any waiting/downloading/probing job exists (including a due retry).
     long long active_download_count() {
         if (!db) return 0;
         sqlite3_stmt* st = nullptr;
         if (sql.sqlite3_prepare_v2(db,
                 "SELECT COUNT(*) FROM native_jobs "
-                "WHERE status IN ('downloading','queued')",
+                "WHERE status IN ('downloading','probing','queued')",
                 -1, &st, nullptr) != SQLITE_OK) return 0;
         long long count = 0;
         if (sql.sqlite3_step(st) == SQLITE_ROW)
@@ -940,10 +1029,29 @@ public:
         sqlite3_stmt* st = nullptr;
         if (sql.sqlite3_prepare_v2(db,
                 "SELECT COUNT(*) FROM native_jobs WHERE queue=? "
-                "AND status IN ('downloading','queued')",
+                "AND status IN ('downloading','probing','queued')",
                 -1, &st, nullptr) != SQLITE_OK) return 0;
         bind_text_value(st, 1, utf8(name));
         long long count = 0;
+        if (sql.sqlite3_step(st) == SQLITE_ROW)
+            count = sql.sqlite3_column_int64(st, 0);
+        sql.sqlite3_finalize(st);
+        return count;
+    }
+    // Remaining members of a queue that still count as "left to try" for the
+    // self-stop rule. Failed/needs-refresh rows deliberately count, so a queue
+    // with an error at the bottom keeps running until the user deals with it.
+    long long queue_remaining_count(const std::wstring& name,
+                                    long long exclude_id) {
+        if (!db || name.empty()) return 0;
+        sqlite3_stmt* st = nullptr;
+        if (sql.sqlite3_prepare_v2(db,
+                "SELECT COUNT(*) FROM native_jobs WHERE queue=? AND id<>? "
+                "AND status!='completed'", -1, &st, nullptr) != SQLITE_OK)
+            return 1;  // fail safe: never stop a queue on a query failure
+        bind_text_value(st, 1, utf8(name));
+        sql.sqlite3_bind_int64(st, 2, exclude_id);
+        long long count = 1;
         if (sql.sqlite3_step(st) == SQLITE_ROW)
             count = sql.sqlite3_column_int64(st, 0);
         sql.sqlite3_finalize(st);
@@ -1238,8 +1346,9 @@ public:
     struct QueueInfo {
         std::wstring name;
         int max_active = 3;
-        int max_retries = 0;
-        bool running = true;
+        int max_retries = 10;
+        bool limit_retries = true;
+        bool running = false;
         std::wstring schedule;
         bool enabled = true;
         bool manual_stopped = false;
@@ -1253,7 +1362,8 @@ public:
         if (sql.sqlite3_prepare_v2(db,
                 "SELECT name,max_active,running,max_retries,schedule_json,"
                 "enabled,manual_stopped,schedule_last_fired_key,"
-                "schedule_auto_running FROM native_queues ORDER BY name",
+                "schedule_auto_running,limit_retries "
+                "FROM native_queues ORDER BY name",
                 -1, &st, nullptr) != SQLITE_OK) return result;
         while (sql.sqlite3_step(st) == SQLITE_ROW) {
             QueueInfo info;
@@ -1266,13 +1376,15 @@ public:
             info.manual_stopped = sql.sqlite3_column_int64(st, 6) != 0;
             info.schedule_last_fired_key = sql.sqlite3_column_int64(st, 7);
             info.schedule_auto_running = sql.sqlite3_column_int64(st, 8) != 0;
+            info.limit_retries = sql.sqlite3_column_int64(st, 9) != 0;
             result.push_back(std::move(info));
         }
         sql.sqlite3_finalize(st);
         return result;
     }
     bool save_queue(const std::wstring& name, int max_active, bool running,
-                    int max_retries = -1, int manual_stopped = -1) {
+                    int max_retries = -1, int manual_stopped = -1,
+                    int limit_retries = -1) {
         if (!db || name.empty()) return false;
         bool ok = false;
         if (max_retries < 0) {
@@ -1308,12 +1420,13 @@ public:
         std::wstring schedule = L"{}";
         std::wstring kind = L"download";
         long long enabled = 1, old_manual = 0, last_fired = 0, auto_running = 0;
+        long long old_limit_retries = 1;
         {
             sqlite3_stmt* read = nullptr;
             if (sql.sqlite3_prepare_v2(db,
                     "SELECT schedule_json,enabled,manual_stopped,"
-                    "schedule_last_fired_key,schedule_auto_running,kind "
-                    "FROM native_queues WHERE name=?",
+                    "schedule_last_fired_key,schedule_auto_running,kind,"
+                    "limit_retries FROM native_queues WHERE name=?",
                     -1, &read, nullptr) == SQLITE_OK) {
                 bind_text_value(read, 1, utf8(name));
                 if (sql.sqlite3_step(read) == SQLITE_ROW) {
@@ -1323,17 +1436,20 @@ public:
                     last_fired = sql.sqlite3_column_int64(read, 3);
                     auto_running = sql.sqlite3_column_int64(read, 4);
                     kind = wide(text(read, 5));
+                    old_limit_retries = sql.sqlite3_column_int64(read, 6);
                 }
                 sql.sqlite3_finalize(read);
             }
         }
         long long manual = manual_stopped >= 0 ? manual_stopped : old_manual;
+        long long limit_flag = limit_retries >= 0 ? (limit_retries ? 1 : 0)
+                                                  : old_limit_retries;
         sqlite3_stmt* st = nullptr;
         if (sql.sqlite3_prepare_v2(db,
                 "INSERT OR REPLACE INTO native_queues"
                 "(name,max_active,running,max_retries,schedule_json,enabled,"
                 "manual_stopped,schedule_last_fired_key,schedule_auto_running,"
-                "kind) VALUES(?,?,?,?,?,?,?,?,?,?)", -1, &st, nullptr) != SQLITE_OK) return false;
+                "kind,limit_retries) VALUES(?,?,?,?,?,?,?,?,?,?,?)", -1, &st, nullptr) != SQLITE_OK) return false;
         bind_text_value(st, 1, utf8(name));
         sql.sqlite3_bind_int64(st, 2, std::clamp(max_active, 1, 16));
         sql.sqlite3_bind_int64(st, 3, running ? 1 : 0);
@@ -1344,6 +1460,7 @@ public:
         sql.sqlite3_bind_int64(st, 8, last_fired);
         sql.sqlite3_bind_int64(st, 9, auto_running);
         bind_text_value(st, 10, utf8(kind));
+        sql.sqlite3_bind_int64(st, 11, limit_flag ? 1 : 0);
         ok = sql.sqlite3_step(st) == SQLITE_DONE;
         sql.sqlite3_finalize(st);
         return ok;
@@ -1353,7 +1470,7 @@ public:
         sqlite3_stmt* insert = nullptr;
         if (sql.sqlite3_prepare_v2(db,
                 "INSERT OR IGNORE INTO native_queues(name,max_active,running) "
-                "VALUES(?,3,1)", -1, &insert, nullptr) != SQLITE_OK) return false;
+                "VALUES(?,3,0)", -1, &insert, nullptr) != SQLITE_OK) return false;
         bind_text_value(insert, 1, utf8(name));
         sql.sqlite3_step(insert);
         sql.sqlite3_finalize(insert);
@@ -1386,7 +1503,7 @@ public:
         sqlite3_stmt* insert = nullptr;
         if (sql.sqlite3_prepare_v2(db,
                 "INSERT OR IGNORE INTO native_queues(name,max_active,running) "
-                "VALUES(?,3,1)", -1, &insert, nullptr) != SQLITE_OK) return false;
+                "VALUES(?,3,0)", -1, &insert, nullptr) != SQLITE_OK) return false;
         bind_text_value(insert, 1, utf8(name));
         sql.sqlite3_step(insert);
         sql.sqlite3_finalize(insert);
@@ -1422,6 +1539,27 @@ public:
             return sync_parity::kDefaultInterval;
         return sync_parity::clamp_interval(
             std::strtod(interval->text.c_str(), nullptr));
+    }
+    // Start Queue/schedule fresh start: paused rows resume with a fresh retry
+    // count, and exhausted retryable errors are requeued with a fresh count.
+    // Needs-refresh/sign-in errors are deliberately left alone (the user must
+    // supply a new address; retrying the same link cannot help).
+    bool requeue_exhausted_errors(const std::wstring& name) {
+        sqlite3_stmt* st = nullptr;
+        if (sql.sqlite3_prepare_v2(db,
+                "UPDATE native_jobs SET status='queued',retry_count=0,"
+                "next_retry_at=0,resume_override=0,pause_reason='',"
+                "error_message='',error_code='' "
+                "WHERE queue=?1 AND status='error' AND retry_count>0 "
+                "AND error_code NOT IN ('NEEDS_REFRESH','AUTH_REQUIRED') "
+                "AND ((SELECT limit_retries FROM native_queues WHERE name=?1)=0 "
+                "OR retry_count >= (SELECT max_retries FROM native_queues "
+                "WHERE name=?1))", -1, &st, nullptr) != SQLITE_OK)
+            return false;
+        bind_text_value(st, 1, utf8(name));
+        bool ok = sql.sqlite3_step(st) == SQLITE_DONE;
+        sql.sqlite3_finalize(st);
+        return ok;
     }
     // Transactional schedule-fire claim: persist running/auto/fire-key and
     // move paused members to queued in one commit, re-checked under the
@@ -1464,7 +1602,8 @@ public:
         if (ok) {
             sqlite3_stmt* st = nullptr;
             ok = sql.sqlite3_prepare_v2(db,
-                "UPDATE native_jobs SET status='queued',pause_reason='',"
+                "UPDATE native_jobs SET status='queued',retry_count=0,"
+                "next_retry_at=0,resume_override=0,pause_reason='',"
                 "error_message='',error_code='' "
                 "WHERE queue=? AND status='paused'", -1, &st, nullptr) == SQLITE_OK;
             if (ok) {
@@ -1473,6 +1612,7 @@ public:
             }
             if (st) sql.sqlite3_finalize(st);
         }
+        if (ok) ok = requeue_exhausted_errors(name);
         if (!ok || !exec("COMMIT")) { exec("ROLLBACK"); return false; }
         return true;
     }
@@ -1499,7 +1639,7 @@ public:
         sqlite3_stmt* sel = nullptr;
         if (sql.sqlite3_prepare_v2(db,
                 "SELECT id FROM native_jobs WHERE queue=? "
-                "AND status IN ('downloading','probing')",
+                "AND direct=0 AND status IN ('downloading','probing')",
                 -1, &sel, nullptr) == SQLITE_OK) {
             bind_text_value(sel, 1, utf8(name));
             while (sql.sqlite3_step(sel) == SQLITE_ROW)
@@ -1521,7 +1661,7 @@ public:
             ok = sql.sqlite3_prepare_v2(db,
                 "UPDATE native_jobs SET status='paused',resume_override=0,"
                 "pause_reason='queue',error_message='',error_code='' "
-                "WHERE queue=? AND status='queued'", -1, &st, nullptr) == SQLITE_OK;
+                "WHERE queue=? AND direct=0 AND status='queued'", -1, &st, nullptr) == SQLITE_OK;
             if (ok) {
                 bind_text_value(st, 1, utf8(name));
                 ok = sql.sqlite3_step(st) == SQLITE_DONE;
@@ -1543,7 +1683,7 @@ public:
             sqlite3_stmt* sel = nullptr;
             if (sql.sqlite3_prepare_v2(db,
                     "SELECT id FROM native_jobs WHERE queue=? "
-                    "AND status IN ('downloading','probing')",
+                    "AND direct=0 AND status IN ('downloading','probing')",
                     -1, &sel, nullptr) == SQLITE_OK) {
                 bind_text_value(sel, 1, utf8(name));
                 while (sql.sqlite3_step(sel) == SQLITE_ROW)
@@ -1567,11 +1707,12 @@ public:
         if (ok) {
             st = nullptr;
             const char* job_sql = running
-                ? "UPDATE native_jobs SET status='queued',pause_reason='',"
+                ? "UPDATE native_jobs SET status='queued',retry_count=0,"
+                  "next_retry_at=0,resume_override=0,pause_reason='',"
                   "error_message='',error_code='' WHERE queue=? AND status='paused'"
                 : "UPDATE native_jobs SET status='paused',resume_override=0,"
                   "pause_reason='queue',error_message='',error_code='' "
-                  "WHERE queue=? AND status='queued'";
+                  "WHERE queue=? AND direct=0 AND status='queued'";
             ok = sql.sqlite3_prepare_v2(db, job_sql, -1, &st, nullptr) == SQLITE_OK;
             if (ok) {
                 bind_text_value(st, 1, utf8(name));
@@ -1579,6 +1720,7 @@ public:
             }
             if (st) sql.sqlite3_finalize(st);
         }
+        if (ok && running) ok = requeue_exhausted_errors(name);
         if (!ok || !exec("COMMIT")) {
             exec("ROLLBACK");
             pause_ids.clear();
@@ -1612,6 +1754,30 @@ public:
                 -1, &st, nullptr) != SQLITE_OK) return false;
         bind_text_value(st, 1, utf8(reason));
         sql.sqlite3_bind_int64(st, 2, id);
+        bool ok = sql.sqlite3_step(st) == SQLITE_DONE;
+        sql.sqlite3_finalize(st);
+        return ok;
+    }
+    bool set_run_origin(long long id, const std::wstring& origin) {
+        if (!db) return false;
+        sqlite3_stmt* st = nullptr;
+        if (sql.sqlite3_prepare_v2(db,
+                "UPDATE native_jobs SET run_origin=? WHERE id=? "
+                "AND status NOT IN ('completed','error')",
+                -1, &st, nullptr) != SQLITE_OK) return false;
+        bind_text_value(st, 1, utf8(origin));
+        sql.sqlite3_bind_int64(st, 2, id);
+        bool ok = sql.sqlite3_step(st) == SQLITE_DONE;
+        sql.sqlite3_finalize(st);
+        return ok;
+    }
+    bool clear_run_origin(long long id) {
+        if (!db) return false;
+        sqlite3_stmt* st = nullptr;
+        if (sql.sqlite3_prepare_v2(db,
+                "UPDATE native_jobs SET run_origin='' WHERE id=?",
+                -1, &st, nullptr) != SQLITE_OK) return false;
+        sql.sqlite3_bind_int64(st, 1, id);
         bool ok = sql.sqlite3_step(st) == SQLITE_DONE;
         sql.sqlite3_finalize(st);
         return ok;
@@ -1785,6 +1951,7 @@ public:
         sqlite3_stmt* st = nullptr;
         if (sql.sqlite3_prepare_v2(db,
                 "UPDATE native_jobs SET queue=?1,resume_override=0,"
+                "direct=CASE WHEN ?1='Default' THEN direct ELSE 0 END,"
                 "queue_position=COALESCE((SELECT MAX(queue_position) "
                 "FROM native_jobs WHERE queue=?1 AND status!='completed'),-1)+1 "
                 "WHERE id=?2", -1,
@@ -1910,11 +2077,11 @@ public:
         if (sql.sqlite3_prepare_v2(db,
                 "INSERT INTO native_jobs(url,filename,path,status,headers,"
                 "queue,speed_limit,threads,queue_position,"
-                 "description,source_url,category,created_at,prompt_kind,origin,size) "
+                 "description,source_url,category,created_at,prompt_kind,origin,size,direct) "
                 "VALUES(?1,?2,?3,'paused',?4,?5,?6,?7,"
                 "COALESCE((SELECT MAX(queue_position) FROM native_jobs "
                 "WHERE queue=?5 AND status!='completed'),-1)+1,"
-                 "?8,?9,?10,?11,?12,?13,?14)",
+                 "?8,?9,?10,?11,?12,?13,?14,?15)",
                  -1, &st, nullptr) != SQLITE_OK) return 0;
         bind_text_value(st, 1, utf8(row.url));
         bind_text_value(st, 2, utf8(row.filename));
@@ -1932,6 +2099,7 @@ public:
         bind_text_value(st, 12, utf8(row.prompt_kind));
         bind_text_value(st, 13, utf8(row.origin));
         sql.sqlite3_bind_int64(st, 14, row.size > 0 ? row.size : 0);
+        sql.sqlite3_bind_int64(st, 15, row.direct ? 1 : 0);
         bool ok = sql.sqlite3_step(st) == SQLITE_DONE;
         sql.sqlite3_finalize(st);
         return ok ? sql.sqlite3_last_insert_rowid(db) : 0;
@@ -2354,16 +2522,19 @@ public:
         // opened, fail before any status write: never fall through to a
         // non-transactional terminal update.
         if (terminal && !exec("BEGIN IMMEDIATE")) return false;
-        std::wstring prior_status, prior_queue;
+        std::wstring prior_status, prior_queue, prior_run_origin;
+        bool prior_direct = false;
         if (terminal) {
             sqlite3_stmt* read = nullptr;
             if (sql.sqlite3_prepare_v2(db,
-                    "SELECT status,queue FROM native_jobs WHERE id=?", -1,
+                    "SELECT status,queue,run_origin,direct FROM native_jobs WHERE id=?", -1,
                     &read, nullptr) == SQLITE_OK) {
                 sql.sqlite3_bind_int64(read, 1, id);
                 if (sql.sqlite3_step(read) == SQLITE_ROW) {
                     prior_status = wide(text(read, 0));
                     prior_queue = wide(text(read, 1));
+                    prior_run_origin = wide(text(read, 2));
+                    prior_direct = sql.sqlite3_column_int64(read, 3) != 0;
                 }
                 sql.sqlite3_finalize(read);
             }
@@ -2427,19 +2598,62 @@ public:
         // periodic rechecks (Python finish_synced_job); every ordinary
         // completed row still detaches exactly as before.
         if (ok && target == "completed") {
-            // The row is about to be detached from its queue, so remember a
-            // draining queue that has completion actions in a single settings
-            // slot. Writing it inside this transaction is race-free (SQLite
-            // serializes writers, even across worker-thread connections) and
-            // restart-safe; check_completions consumes it once on the UI
-            // thread. Last completing row of the queue wins.
-            if (!prior_queue.empty() && queue_has_completion_action(prior_queue))
-                set_setting("queue_drain_candidate", prior_queue);
+            // S6: completed members of sync queues stay in the queue for
+            // periodic rechecks (Python finish_synced_job); every ordinary
+            // completed row still detaches exactly as before.
             if (queue_is_sync(prior_queue)) ok = finish_synced_job(id, prior_queue);
             else ok = detach_completed_job(id);
+            // Queue self-stop and queue-level completion-action marker share
+            // this transaction with the completion itself. Self-stop requires
+            // nothing left at all (failed/needs-refresh count as left), while
+            // the completion action only waits until no job is waiting,
+            // downloading or due to retry.
+            if (ok && !prior_queue.empty()) {
+                if (queue_has_completion_action(prior_queue))
+                    ok = set_setting("queue_drain_candidate", prior_queue);
+                if (ok && queue_remaining_count(prior_queue, id) == 0) {
+                    sqlite3_stmt* stop = nullptr;
+                    ok = sql.sqlite3_prepare_v2(db,
+                        "UPDATE native_queues SET running=0,schedule_auto_running=0 "
+                        "WHERE name=?", -1, &stop, nullptr) == SQLITE_OK;
+                    if (ok) {
+                        bind_text_value(stop, 1, utf8(prior_queue));
+                        ok = sql.sqlite3_step(stop) == SQLITE_DONE;
+                    }
+                    if (stop) sql.sqlite3_finalize(stop);
+                }
+            }
         }
         else if (ok && target == "error" && prior_status != L"error")
             ok = sink_failed_job(id, prior_queue);
+        // Disk-full/unwritable-folder failures stop the whole queue and park
+        // its pending members in the same transaction as the failure itself,
+        // so the scheduler cannot start the next job in the race window.
+        if (ok && failed && !prior_queue.empty() && !prior_direct &&
+            prior_run_origin != L"direct" && error_code &&
+            (*error_code == L"DISK" || *error_code == L"IO")) {
+            sqlite3_stmt* st = nullptr;
+            ok = sql.sqlite3_prepare_v2(db,
+                "UPDATE native_queues SET running=0,schedule_auto_running=0,"
+                "manual_stopped=1 WHERE name=?", -1, &st, nullptr) == SQLITE_OK;
+            if (ok) {
+                bind_text_value(st, 1, utf8(prior_queue));
+                ok = sql.sqlite3_step(st) == SQLITE_DONE;
+            }
+            if (st) sql.sqlite3_finalize(st);
+            st = nullptr;
+            if (ok)
+                ok = sql.sqlite3_prepare_v2(db,
+                    "UPDATE native_jobs SET status='paused',resume_override=0,"
+                    "pause_reason='queue',error_message='',error_code='' "
+                    "WHERE queue=? AND direct=0 AND status='queued'", -1, &st,
+                    nullptr) == SQLITE_OK;
+            if (ok) {
+                bind_text_value(st, 1, utf8(prior_queue));
+                ok = sql.sqlite3_step(st) == SQLITE_DONE;
+            }
+            if (st) sql.sqlite3_finalize(st);
+        }
         if (terminal) {
             if (ok) ok = exec("COMMIT");
             if (!ok) exec("ROLLBACK");
@@ -2839,7 +3053,8 @@ public:
              "started_at,last_attempt_at,origin,python_source_id,"
              "error_message,error_code,partial_path,last_modified,"
              "complete_show_dialog,complete_exit_app,complete_power,"
-             "complete_force,complete_open_file,pause_reason "
+             "complete_force,complete_open_file,pause_reason,"
+             "run_origin,direct "
             "FROM native_jobs ORDER BY id DESC LIMIT 2000";
         sqlite3_stmt* st = nullptr;
         std::string history;
@@ -2929,6 +3144,8 @@ public:
                 r.completion_force = sql.sqlite3_column_int64(st, 32) != 0;
                 r.completion_open_file = wide(text(st, 33));
                 r.pause_reason = wide(text(st, 34));
+                r.run_origin = wide(text(st, 35));
+                r.direct = sql.sqlite3_column_int64(st, 36) != 0;
             }
             result.push_back(std::move(r));
         }
@@ -2947,7 +3164,8 @@ public:
                    "started_at,last_attempt_at,python_source_id,origin,"
                    "error_message,error_code,partial_path,last_modified,"
                    "complete_show_dialog,complete_exit_app,complete_power,"
-                   "complete_force,complete_open_file,pause_reason "
+                   "complete_force,complete_open_file,pause_reason,"
+                   "run_origin,direct "
                  "FROM native_jobs WHERE id=?", -1, &st, nullptr) != SQLITE_OK)
             return row;
         sql.sqlite3_bind_int64(st, 1, id);
@@ -2991,6 +3209,8 @@ public:
             row.completion_force = sql.sqlite3_column_int64(st, 32) != 0;
             row.completion_open_file = wide(text(st, 33));
             row.pause_reason = wide(text(st, 34));
+            row.run_origin = wide(text(st, 35));
+            row.direct = sql.sqlite3_column_int64(st, 36) != 0;
         }
         sql.sqlite3_finalize(st);
         return row;
@@ -3102,7 +3322,7 @@ public:
         if (!move_to.empty()) {
             if (sql.sqlite3_prepare_v2(db,
                     "INSERT OR IGNORE INTO native_queues(name,max_active,running) "
-                    "VALUES(?1,3,1)", -1, &st, nullptr) == SQLITE_OK) {
+                    "VALUES(?1,3,0)", -1, &st, nullptr) == SQLITE_OK) {
                 bind_text_value(st, 1, utf8(target));
                 sql.sqlite3_step(st);
             }
@@ -4223,7 +4443,7 @@ struct App;
 
 bool open_progress_window_for_job(App* app, Store& native, const Row& row,
                                   bool activate, bool minimized = false);
-void present_progress_window(App* app, long long task_id);
+void present_progress_window(App* app, long long task_id, bool force = false);
 
 struct App {
     HWND window = nullptr, list = nullptr, input = nullptr, add = nullptr,
@@ -4605,7 +4825,8 @@ struct App {
             std::make_shared<std::atomic<bool>>(false);
         std::atomic<bool> done{false};
         std::wstring queue;
-        int max_retries = 0;
+        int max_retries = 10;
+        bool limit_retries = true;
         bool manual = false;  // user-started: bypasses and does not occupy slots
     };
     std::mutex jobs_mutex;
@@ -4829,7 +5050,7 @@ struct App {
         std::vector<Row> previous = std::move(shown);
         Store native(native_path), legacy(legacy_path, true);
         queues = native.queues();
-        if (queues.empty()) queues.push_back({L"Default", max_concurrent, 0, true, L""});
+        if (queues.empty()) queues.push_back({L"Default", max_concurrent, 10, true, false, L""});
         auto all = native.rows();
         auto old = legacy.rows(true);
         if (!old.empty()) {
@@ -5102,13 +5323,19 @@ struct App {
                 error_rows_seeded = true;
                 for (const Row& row : jobs)
                     if (!row.legacy && row.id && row.status == L"error" &&
-                        !resumed_for_error.count(row.id))
+                        !resumed_for_error.count(row.id)) {
                         error_shown.insert(row.id);
+                        if (!row.run_origin.empty())
+                            native.clear_run_origin(row.id);
+                    }
             }
             for (const Row& row : jobs) {
                 if (row.legacy || !row.id) continue;
                 bool running = is_running(row.id) ||
                     row.status == L"downloading" || row.status == L"probing";
+                const bool scheduled_run = row.run_origin == L"scheduled";
+                const bool silent_run = row.run_origin == L"queue" ||
+                                        scheduled_run;
                 auto existing = progress_windows.find(row.id);
                 if (deferred_progress.count(row.id)) {
                     // The download continues in the background while the
@@ -5131,7 +5358,7 @@ struct App {
                         (refresh_phase_active(row.id) || is_running(row.id));
                     if (show_activity) {
                         if (existing == progress_windows.end()) {
-                            if (auto_open && running)
+                            if (auto_open && running && !scheduled_run)
                                 open_progress_window_for_job(this, native, row,
                                                              false, minimized);
                             continue;
@@ -5153,17 +5380,26 @@ struct App {
                     }
                     // Defer presentation: a prompt may call back into
                     // refresh() through the Refresh Address command, so it
-                    // must run after this refresh pass has finished.
-                    if (!is_running(row.id) && !error_shown.count(row.id) &&
-                        std::find(pending_error_prompts.begin(),
-                                  pending_error_prompts.end(), row.id) ==
-                            pending_error_prompts.end())
-                        pending_error_prompts.push_back(row.id);
+                    // must run after this refresh pass has finished. Queue and
+                    // scheduled runs are silent: never prompt, just remember
+                    // the error was handled and drop the per-run origin.
+                    if (!is_running(row.id)) {
+                        if (silent_run) {
+                            error_shown.insert(row.id);
+                            if (!row.run_origin.empty())
+                                native.clear_run_origin(row.id);
+                        } else if (!error_shown.count(row.id) &&
+                            std::find(pending_error_prompts.begin(),
+                                      pending_error_prompts.end(), row.id) ==
+                                pending_error_prompts.end()) {
+                            pending_error_prompts.push_back(row.id);
+                        }
+                    }
                     continue;
                     }
                 }
                 if (existing == progress_windows.end()) {
-                    if (!auto_open || !running) continue;
+                    if (!auto_open || !running || scheduled_run) continue;
                     open_progress_window_for_job(this, native, row, false,
                                                  minimized);
                     continue;
@@ -5225,8 +5461,8 @@ struct App {
             }
         }
     }
-    bool start(long long id);
-    bool start_manual(long long id);
+    bool start(long long id, const std::wstring& origin = L"queue");
+    bool start_manual(long long id, const std::wstring& origin = L"direct");
     void check_completions(const std::vector<Row>& rows);
     void schedule_completion_action(
         const completion_actions::CompletionOptions& options,
@@ -6079,6 +6315,22 @@ bool show_completion_window(App* app, const Row& row) {
     return true;
 }
 
+// One tray balloon for a queue start (manual or scheduled). Per-file
+// completion/error balloons are suppressed for queue-started runs.
+void show_tray_balloon(App* app, const std::wstring& text) {
+    if (!app) return;
+    if (app->tray.hWnd) {
+        NOTIFYICONDATAW notice = app->tray;
+        notice.uFlags = NIF_INFO;
+        notice.dwInfoFlags = NIIF_INFO;
+        wcscpy_s(notice.szInfoTitle, L"MyDM");
+        wcsncpy_s(notice.szInfo, text.c_str(), _TRUNCATE);
+        Shell_NotifyIconW(NIM_MODIFY, &notice);
+    }
+    std::wstring entry = L"notify " + text;
+    tray_log(app, entry.c_str());
+}
+
 void show_completion(App* app, const Row& row) {
     // Visible window: the always-on-top completion popup (never steals focus).
     // Hidden to tray: fall back to a notification-area balloon.
@@ -6203,7 +6455,9 @@ void App::check_completions(const std::vector<Row>& rows) {
         const bool show = row.completion_show_dialog == -1
             ? completion_notifications
             : row.completion_show_dialog != 0;
-        if (show) show_completion(this, row);
+        const bool silent_run = row.run_origin == L"queue" ||
+                                row.run_origin == L"scheduled";
+        if (show && !silent_run) show_completion(this, row);
         completion_actions::CompletionOptions options;
         options.show_dialog = show;
         options.exit_app = row.completion_exit_app;
@@ -6213,28 +6467,28 @@ void App::check_completions(const std::vector<Row>& rows) {
         options.open_file = row.completion_open_file;
         if (completion_actions::any_action(options))
             schedule_completion_action(options);
+        // The UI has handled the finished job; its run origin is no longer
+        // needed. Until here the worker leaves it intact for this decision.
+        sounds_db.clear_run_origin(row.id);
     }
     if (!drain_queue.empty()) {
         Store native(native_path);
-        // Only fire when this queue has drained; another queue may still run.
-        if (native.queue_active_count(drain_queue) == 0) {
-            std::wstring schedule;
-            for (const auto& info : native.queues())
-                if (info.name == drain_queue) schedule = info.schedule;
-            Json root;
-            queue_persistence::CompletionExtras extras;
-            if (!schedule.empty() &&
-                JsonParser(utf8(schedule)).parse(root) &&
-                queue_persistence::parse_completion_extras(root, extras)) {
-                completion_actions::CompletionOptions options;
-                options.exit_app = extras.exit_when_done;
-                options.power = completion_actions::power_action_from_name(
-                    wide(extras.power_when_done));
-                options.force = extras.force_terminate;
-                options.open_file = wide(extras.open_file_when_done);
-                if (completion_actions::any_action(options))
-                    schedule_completion_action(options, drain_queue);
-            }
+        std::wstring schedule;
+        for (const auto& info : native.queues())
+            if (info.name == drain_queue) schedule = info.schedule;
+        Json root;
+        queue_persistence::CompletionExtras extras;
+        if (!schedule.empty() &&
+            JsonParser(utf8(schedule)).parse(root) &&
+            queue_persistence::parse_completion_extras(root, extras)) {
+            completion_actions::CompletionOptions options;
+            options.exit_app = extras.exit_when_done;
+            options.power = completion_actions::power_action_from_name(
+                wide(extras.power_when_done));
+            options.force = extras.force_terminate;
+            options.open_file = wide(extras.open_file_when_done);
+            if (completion_actions::any_action(options))
+                schedule_completion_action(options, drain_queue);
         }
     }
 }
@@ -9792,10 +10046,14 @@ void run_download_once(App* app, long long id, std::atomic<bool>& stop,
             long long done = row.done, total = row.size;
             std::string outcome = run_media_job(app, row, db, stop, done, total);
             if (stop && outcome != "completed") outcome = "paused";
-            if (outcome == "error")
-                db.fail(id, done, total, L"media download failed", L"ERROR");
-            else
+            if (outcome == "error") {
+                Row failed = db.find(id);
+                if (failed.id != id || failed.status != L"error" ||
+                    failed.error_code.empty())
+                    db.fail(id, done, total, L"media download failed", L"ERROR");
+            } else {
                 db.update(id, outcome.c_str(), done, total);
+            }
             return;
         }
     }
@@ -10481,25 +10739,40 @@ void run_download(App* app, long long id, std::atomic<bool>& stop) {
 }
 
 void download(App* app, long long id, std::atomic<bool>& stop,
-              std::atomic<bool>& done, int max_retries, bool manual) {
+              std::atomic<bool>& done, int max_retries, bool manual,
+              bool limit_retries = true) {
     run_download(app, id, stop);
     done = true;
     app->limiter.remove_job(id);
     Store db(app->native_path);
     Row row = db.find(id);
-    if (row.status == L"error" && !app->shutdown && !stop && max_retries > 0 &&
-        row.error_code != L"NEEDS_REFRESH" &&
-        row.error_code != L"AUTH_REQUIRED" &&
-        row.retry_count < max_retries) {
-        // Matches the Python scheduler: 30, 60, 120, 240 second backoff, capped
-        // at five minutes, with the failure recorded before the job is queued.
-        // Expired/auth links are excluded: retrying the same URL cannot fix
-        // them, and the error plus the refresh offer must surface immediately.
+    const bool retryable = row.error_code == L"HTTP_RETRYABLE" ||
+                           row.error_code == L"SERVER_BUSY" ||
+                           row.error_code == L"ERROR";
+    if (row.status == L"error" && !app->shutdown && !stop && retryable &&
+        (limit_retries ? (max_retries > 0 && row.retry_count < max_retries)
+                       : true)) {
+        // 30, 60, 120, 240 second backoff, capped at five minutes. Expired /
+        // sign-in errors and disk/IO failures are never retried here.
         int retries = row.retry_count + 1;
         int shift = std::min(retries - 1, 3);
         double delay = 30.0;
         for (int i = 0; i < shift; ++i) delay *= 2;
         db.record_retry(id, retries, epoch_seconds() + std::min(300.0, delay));
+    } else if (row.status == L"error" && !app->shutdown && !stop &&
+               (row.error_code == L"DISK" || row.error_code == L"IO") &&
+               row.run_origin != L"direct" && !row.queue.empty()) {
+        // Disk full / unwritable folder stops the whole queue instead of
+        // burning through every queued file. Direct downloads stay outside
+        // queue control and are simply reported as failed.
+        std::vector<long long> pause_ids;
+        if (db.apply_manual_queue_state(row.queue, false, pause_ids)) {
+            for (long long other : pause_ids) {
+                if (other == id) continue;
+                db.set_pause_reason(other, L"queue");
+                app->pause_job(other);
+            }
+        }
     } else if (row.status == L"completed") {
         db.reset_retry(id);
     }
@@ -10510,28 +10783,37 @@ void download(App* app, long long id, std::atomic<bool>& stop,
     app->post_updated(true);
 }
 
-bool App::start(long long id) {
+bool App::start(long long id, const std::wstring& origin) {
     // Queue/scheduler start: obeys the global slot limit and counts as a slot.
     reap();
     if (shutdown || pending_removals.count(id)) return false;
     std::wstring job_queue;
-    int max_retries = 0;
+    int max_retries = 10;
+    bool limit_retries = true;
     {
         Store native(native_path);
         Row row = native.find(id);
         if (row.speed_limit > 0) limiter.set_job(id, row.speed_limit);
         job_queue = row.queue.empty() ? L"Default" : row.queue;
         for (const auto& info : native.queues())
-            if (info.name == job_queue) max_retries = info.max_retries;
+            if (info.name == job_queue) {
+                max_retries = info.max_retries;
+                limit_retries = info.limit_retries;
+            }
         limiter.wake(id);
     }
     {
         std::lock_guard<std::mutex> lock(jobs_mutex);
         if (jobs.count(id)) return false;
         if (active.load() >= max_concurrent) return false;
+        {
+            Store native(native_path);
+            native.set_run_origin(id, origin.empty() ? L"queue" : origin);
+        }
         auto job = std::make_unique<Job>();
         job->queue = job_queue;
         job->max_retries = max_retries;
+        job->limit_retries = limit_retries;
         job->manual = false;
         Job* raw = job.get();
         jobs[id] = std::move(job);
@@ -10539,7 +10821,7 @@ bool App::start(long long id) {
         try {
             raw->thread = std::thread([this, id, raw] {
                 download(this, id, *raw->stop, raw->done, raw->max_retries,
-                         false);
+                         false, raw->limit_retries);
             });
         } catch (...) {
             active.fetch_sub(1);
@@ -10551,14 +10833,15 @@ bool App::start(long long id) {
     return true;
 }
 
-bool App::start_manual(long long id) {
+bool App::start_manual(long long id, const std::wstring& origin) {
     // User-started (Add URL, Resume, progress Start, File Info Start,
     // Redownload, refreshed link): ignores queue/global limits and is NOT
     // counted as a queue slot. Only one worker per job can exist at a time.
     reap();
     if (shutdown || pending_removals.count(id)) return false;
     std::wstring job_queue;
-    int max_retries = 0;
+    int max_retries = 10;
+    bool limit_retries = true;
     {
         Store native(native_path);
         Row row = native.find(id);
@@ -10566,15 +10849,23 @@ bool App::start_manual(long long id) {
         if (row.speed_limit > 0) limiter.set_job(id, row.speed_limit);
         job_queue = row.queue.empty() ? L"Default" : row.queue;
         for (const auto& info : native.queues())
-            if (info.name == job_queue) max_retries = info.max_retries;
+            if (info.name == job_queue) {
+                max_retries = info.max_retries;
+                limit_retries = info.limit_retries;
+            }
         limiter.wake(id);
     }
     {
         std::lock_guard<std::mutex> lock(jobs_mutex);
         if (jobs.count(id)) return false;
+        {
+            Store native(native_path);
+            native.set_run_origin(id, origin.empty() ? L"direct" : origin);
+        }
         auto job = std::make_unique<Job>();
         job->queue = job_queue;
         job->max_retries = max_retries;
+        job->limit_retries = limit_retries;
         job->manual = true;
         Job* raw = job.get();
         jobs[id] = std::move(job);
@@ -10582,7 +10873,7 @@ bool App::start_manual(long long id) {
         try {
             raw->thread = std::thread([this, id, raw] {
                 download(this, id, *raw->stop, raw->done, raw->max_retries,
-                         true);
+                         true, raw->limit_retries);
             });
         } catch (...) {
             manual_active.fetch_sub(1);
@@ -10868,14 +11159,14 @@ bool open_progress_window_for_job(App* app, Store& native, const Row& row,
     return true;
 }
 
-void present_progress_window(App* app, long long task_id) {
+void present_progress_window(App* app, long long task_id, bool force) {
     if (!app || !app->window || !task_id || app->shutdown) return;
     app->deferred_progress.erase(task_id);
     Store native(app->native_path);
     if (!native.valid()) return;
     Row row = native.find(task_id);
     if (row.id != task_id || row.legacy) return;
-    if (native.setting("progress_view") == L"none") return;
+    if (!force && native.setting("progress_view") == L"none") return;
     open_progress_window_for_job(app, native, row, true, false);
 }
 
@@ -10971,12 +11262,14 @@ void advance_queue(App* app) {
         std::vector<Row> all_rows = db.rows();
         bool changed = false;
         std::vector<long long> to_pause;
+        std::vector<std::wstring> schedule_started;
         for (const auto& info : snapshot) {
             if (info.schedule.empty()) continue;
             queue_persistence::QueueRow qrow;
             qrow.name = info.name;
             qrow.max_active = info.max_active;
             qrow.max_retries = info.max_retries;
+            qrow.limit_retries = info.limit_retries;
             qrow.enabled = info.enabled;
             qrow.running = info.running;
             qrow.manual_stopped = info.manual_stopped;
@@ -11006,8 +11299,10 @@ void advance_queue(App* app) {
             auto plan = schedule_persistence::plan_schedule_fire(
                 qrow, jobs, now, local, startup);
             if (plan.action == schedule_persistence::FireAction::start) {
-                if (db.apply_schedule_start(info.name, plan.fire_key))
+                if (db.apply_schedule_start(info.name, plan.fire_key)) {
                     changed = true;
+                    schedule_started.push_back(info.name);
+                }
             } else if (plan.action == schedule_persistence::FireAction::stop) {
                 std::vector<long long> ids;
                 if (db.apply_schedule_stop(info.name, ids)) {
@@ -11020,6 +11315,8 @@ void advance_queue(App* app) {
             app->queues = db.queues();
             snapshot = app->queues;
         }
+        for (const auto& started_name : schedule_started)
+            show_tray_balloon(app, L"Queue \"" + started_name + L"\" started");
         for (long long id : to_pause) {
             db.set_pause_reason(id, L"queue");
             app->pause_job(id);
@@ -11064,7 +11361,9 @@ void advance_queue(App* app) {
             int limit = queue_info ? queue_info->max_active
                                    : app->max_concurrent;
             if (app->active.load() < app->max_concurrent &&
-                app->active_in_queue(name) < limit && app->start(id)) {
+                app->active_in_queue(name) < limit &&
+                app->start(id, queue_info && queue_info->schedule_auto_running
+                                   ? L"scheduled" : L"queue")) {
                 app->resume_override.erase(id);
                 db.clear_resume_override(id);
             }
@@ -11078,7 +11377,8 @@ void advance_queue(App* app) {
             if (app->active.load() >= app->max_concurrent) return;
             if (app->active_in_queue(info.name) >= info.max_active) break;
             if (refresh_wait_reserves(app, id, db.find(id))) continue;
-            if (app->start(id)) {
+            if (app->start(id, info.schedule_auto_running ? L"scheduled"
+                                                          : L"queue")) {
                 app->resume_override.erase(id);
                 db.clear_resume_override(id);
             }
@@ -11096,7 +11396,7 @@ void advance_queue(App* app) {
             if (info.name == name) { known = true; break; }
         if (known) continue;
         if (app->active_in_queue(L"Default") >= snapshot.front().max_active) return;
-        app->start(id);
+        app->start(id, L"queue");
     }
 }
 
@@ -11107,12 +11407,18 @@ bool start_queue_named(App* app, std::wstring name) {
     if (name.empty()) name = L"Default";
     Store db(app->native_path);
     if (!db.valid()) return false;
-    bool known = false;
+    bool known = false, was_running = false;
     for (const auto& info : db.queues())
-        if (info.name == name) { known = true; break; }
-    if (!known && !db.save_queue(name, app->max_concurrent, true)) return false;
+        if (info.name == name) {
+            known = true;
+            was_running = info.running;
+            break;
+        }
+    if (!known && !db.save_queue(name, app->max_concurrent, false)) return false;
     std::vector<long long> ignored;
     if (!db.apply_manual_queue_state(name, true, ignored)) return false;
+    if (!was_running)
+        show_tray_balloon(app, L"Queue \"" + name + L"\" started");
     app->queue_running = true;
     app->refresh();
     advance_queue(app);
@@ -11152,7 +11458,7 @@ void show_queue_picker(App* app, HWND picker, bool start) {
     {
         Store db(app->native_path);
         auto queues = db.queues();
-        if (queues.empty()) queues.push_back({L"Default", app->max_concurrent, 0, true, L""});
+        if (queues.empty()) queues.push_back({L"Default", app->max_concurrent, 10, true, false, L""});
         for (size_t i = 0; i < queues.size(); ++i) {
             const auto& info = queues[i];
             int first = start ? ID_START_QUEUE_FIRST : ID_STOP_QUEUE_FIRST;
@@ -11715,6 +12021,7 @@ void add_from_input(App* app, bool save_as) {
     if (output.empty()) return;
     Row row;
     row.origin = L"manual";
+    row.direct = true;
     row.url = url;
     row.threads = app->default_threads;
     row.filename = output.substr(output.find_last_of(L'\\') + 1);
@@ -11872,6 +12179,10 @@ void submit_link(HWND hwnd, AddLinkState* state) {
                      reinterpret_cast<LPARAM>(queue_name.data()));
         row.queue = queue_name.c_str();
     }
+    // Direct downloads stay in Default and start immediately; selecting any
+    // other queue adds it as an ordinary queued member without starting that
+    // queue.
+    row.direct = row.queue.empty() || row.queue == L"Default";
     std::wstring source = edit_value(state->source);
     if (!source.empty()) {
         if (!valid_url(source)) {
@@ -11921,11 +12232,15 @@ void submit_link(HWND hwnd, AddLinkState* state) {
     std::wstring queue_name = row.queue.empty() ? L"Default" : row.queue;
     SetWindowTextW(app->input, L"");
     DestroyWindow(hwnd);
-    // A user-added URL starts immediately: manual starts ignore queue/global
-    // limits and do not occupy scheduler slots. request_start marks the row
-    // queued (and clears any stale error/retry state) before the worker runs.
-    if (!store.request_start(id)) store.update(id, "queued", 0, 0);
-    manual_start_job(app, id);
+    // A direct Default download starts immediately as a manual worker. A
+    // job added to any other queue is only queued: adding never starts a
+    // queue, even if that queue happens to be stopped.
+    if (row.direct) {
+        if (!store.request_start(id)) store.update(id, "queued", 0, 0);
+        manual_start_job(app, id);
+    } else {
+        store.update(id, "queued", 0, 0);
+    }
     // A manual Add URL is another row-creating path: let an active wait
     // discover it (reservation kept it from starting).
     scan_refresh_candidates(app);
@@ -15051,6 +15366,12 @@ bool delete_incomplete_job_data(App* app, Store& db, const Row& row) {
 
 void finish_download_removals(App* app) {
     if (app->pending_removals.empty() || app->finishing_removals) return;
+    // Removing downloads is never a completion event: a deferred completion
+    // action must not fire merely because a removal emptied the list.
+    if (app->pending_completion.pending) {
+        if (app->window) KillTimer(app->window, kCompletionActionTimer);
+        app->pending_completion.pending = false;
+    }
     app->finishing_removals = true;
     Store native(app->native_path);
     bool failed = false;
@@ -15125,16 +15446,21 @@ void run_pending_completion_action(App* app) {
     completion_actions::CompletionOptions options =
         app->pending_completion.options;
     const std::wstring scope_queue = app->pending_completion.scope_queue;
-    app->pending_completion.pending = false;
-    if (app->shutdown) return;
-    Store native(app->native_path);
-    if (!scope_queue.empty()) {
-        // Queue-scoped action: only that queue must have drained; another
-        // queue may legitimately still be running.
-        if (native.queue_active_count(scope_queue) > 0) return;
-    } else if (native.active_download_count() > 0) {
+    if (app->shutdown) {
+        app->pending_completion.pending = false;
         return;
     }
+    Store native(app->native_path);
+    const bool busy = !scope_queue.empty()
+        ? native.queue_active_count(scope_queue) > 0
+        : native.active_download_count() > 0;
+    if (busy) {
+        // Nothing left to try means waiting/downloading/probing/due retry are
+        // all gone; keep the single remembered action pending until then.
+        SetTimer(app->window, kCompletionActionTimer, 1500, nullptr);
+        return;
+    }
+    app->pending_completion.pending = false;
     if (!options.open_file.empty())
         completion_actions::open_file_after_completion(options.open_file);
     if (options.exit_app) {
@@ -16976,6 +17302,7 @@ ui_windows::SchedulerDialogInput build_scheduler_input(
     sqlite3_stmt* st = nullptr;
     const char* query =
         "SELECT q.name,q.running,q.max_active,q.max_retries,q.schedule_json,"
+        "q.limit_retries,"
         "j.id,j.filename,j.status,j.size,j.done FROM native_queues q "
         "LEFT JOIN native_jobs j ON j.queue=q.name AND j.status!='completed' "
         "ORDER BY q.name,CASE WHEN j.status IN ('downloading','probing') THEN 0 "
@@ -16985,7 +17312,8 @@ ui_windows::SchedulerDialogInput build_scheduler_input(
         std::string json = text(st, 4);
         auto data = ui_windows::scheduler_queue_from_json(
             name, sql.sqlite3_column_int64(st, 1) != 0,
-            int(sql.sqlite3_column_int64(st, 2)), int(sql.sqlite3_column_int64(st, 3)), json);
+            int(sql.sqlite3_column_int64(st, 2)), int(sql.sqlite3_column_int64(st, 3)),
+            json, {}, sql.sqlite3_column_int64(st, 5) != 0);
         Json schedule;
         if (JsonParser(json).parse(schedule) &&
             schedule.type == Json::Type::object) {
@@ -17018,11 +17346,11 @@ ui_windows::SchedulerDialogInput build_scheduler_input(
             auto name = text(st, 0);
             if (input.queues.empty() || input.queues.back().name != name)
                 read_queue(name);
-            if (sql.sqlite3_column_type(st, 5) == 5) continue; // empty queue
-            const long long job_id = sql.sqlite3_column_int64(st, 5);
-            const std::string status = text(st, 7);
-            const long long size = sql.sqlite3_column_int64(st, 8);
-            const long long done = sql.sqlite3_column_int64(st, 9);
+            if (sql.sqlite3_column_type(st, 6) == 5) continue; // empty queue
+            const long long job_id = sql.sqlite3_column_int64(st, 6);
+            const std::string status = text(st, 8);
+            const long long size = sql.sqlite3_column_int64(st, 9);
+            const long long done = sql.sqlite3_column_int64(st, 10);
             std::string time_left;
             if (status == "downloading" && size > done &&
                 app->samples.count(job_id) &&
@@ -17031,7 +17359,7 @@ ui_windows::SchedulerDialogInput build_scheduler_input(
                     double(size - done) / double(app->samples.at(job_id).rate);
                 time_left = ui_dialogs2::format_eta_display(seconds);
             }
-            input.queues.back().jobs.push_back({job_id, text(st, 6), status,
+            input.queues.back().jobs.push_back({job_id, text(st, 7), status,
                 utf8(format_bytes(size)), time_left});
         }
         if (rc != SQLITE_DONE) input.queues.clear(); // never publish a partial order
@@ -17091,6 +17419,7 @@ void open_scheduler_dialog(App* app, const std::wstring& queue_name) {
     // running lookup, clamped save_queue, merged schedule JSON with the
     // startup/sync extras injected, then removals and reorder.
     auto apply_one = [&](const std::wstring& name, int limit, int retries,
+                         bool limit_retries,
                          const std::string& schedule_json, bool startup,
                          bool sync, int interval, bool exit_when_done,
                          const std::string& power_when_done,
@@ -17104,7 +17433,8 @@ void open_scheduler_dialog(App* app, const std::wstring& queue_name) {
         for (const auto& info : store.queues())
             if (info.name == name) running = info.running;
         if (!running || !store.save_queue(name, std::clamp(limit, 1, 16), *running,
-                                           ui_windows::clamp_queue_retries(retries))) {
+                                           ui_windows::clamp_queue_retries(retries),
+                                           -1, limit_retries ? 1 : 0)) {
             store.exec("ROLLBACK");
             return false;
         }
@@ -17172,7 +17502,8 @@ void open_scheduler_dialog(App* app, const std::wstring& queue_name) {
         std::string json, error;
         if (!ui_windows::build_schedule_json(data.schedule, json, error))
             return false;
-        return apply_one(wide(data.name), data.limit, data.retries, json,
+        return apply_one(wide(data.name), data.limit, data.retries,
+                         data.limit_retries, json,
                          data.start_on_startup, data.sync_enabled,
                          data.sync_interval, data.exit_when_done,
                          data.power_when_done, data.force_terminate,
@@ -17224,7 +17555,8 @@ void open_scheduler_dialog(App* app, const std::wstring& queue_name) {
     // only when non-empty is safe either way.
     for (const auto& apply : result.queue_applies) {
         apply_one(wide(apply.name), apply.limit, apply.retries,
-                  apply.schedule_json, apply.start_on_startup,
+                  apply.limit_retries, apply.schedule_json,
+                  apply.start_on_startup,
                   apply.sync_enabled, apply.sync_interval,
                   apply.exit_when_done, apply.power_when_done,
                   apply.force_terminate, apply.open_file_when_done,
@@ -17236,7 +17568,8 @@ void open_scheduler_dialog(App* app, const std::wstring& queue_name) {
         if (store.valid())
             store.save_queue(wide(added.name),
                              std::clamp(added.limit, 1, 16), false,
-                             ui_windows::clamp_queue_retries(added.retries));
+                             ui_windows::clamp_queue_retries(added.retries),
+                             -1, added.limit_retries ? 1 : 0);
     }
     for (const auto& removal : result.removed_queues) {
         Store store(app->native_path);
@@ -17252,7 +17585,8 @@ void open_scheduler_dialog(App* app, const std::wstring& queue_name) {
     if (!callbacks_used && result.queue_applies.empty() && result.accepted) {
         std::wstring name = wide(result.queue_name);
         if (name.empty()) name = target;
-        apply_one(name, result.limit, result.retries, result.schedule_json,
+        apply_one(name, result.limit, result.retries, result.limit_retries,
+                  result.schedule_json,
                   result.start_on_startup, result.sync_enabled,
                   result.sync_interval, result.exit_when_done,
                   result.power_when_done, result.force_terminate,
@@ -17276,6 +17610,7 @@ void open_queues_manager_dialog(App* app) {
         row.name = utf8(info.name);
         row.limit = info.max_active;
         row.retries = info.max_retries;
+        row.limit_retries = info.limit_retries;
         row.running = info.running;
         Json schedule;
         if (JsonParser(utf8(info.schedule)).parse(schedule) &&
@@ -17297,12 +17632,14 @@ void open_queues_manager_dialog(App* app) {
     for (const auto& rename : result.renames)
         store.rename_queue(wide(rename.from), wide(rename.to));
     for (const auto& added : result.added_queues)
-        store.save_queue(wide(added.name), added.limit, false, added.retries);
+        store.save_queue(wide(added.name), added.limit, false, added.retries,
+                         -1, added.limit_retries ? 1 : 0);
     for (const auto& row : result.queues) {
         bool running = row.running;
         for (const auto& info : store.queues())
             if (utf8(info.name) == row.name) running = info.running;
-        store.save_queue(wide(row.name), row.limit, running, row.retries);
+        store.save_queue(wide(row.name), row.limit, running, row.retries, -1,
+                         row.limit_retries ? 1 : 0);
     }
     app->refresh();
     advance_queue(app);
@@ -17313,6 +17650,16 @@ void open_queues_manager_dialog(App* app) {
 // "file"/"folder"/"nothing" from the On Double click submenu).
 void run_double_click_action(App* app) {
     if (!app || !app->window) return;
+    // A queue-started/scheduled run is silent (no automatic progress window),
+    // but an explicit double-click on the job still opens its progress.
+    const Row* selected = app->selected();
+    if (selected && !selected->legacy &&
+        (selected->run_origin == L"queue" ||
+         selected->run_origin == L"scheduled") &&
+        selected->status != L"completed") {
+        present_progress_window(app, selected->id, true);
+        return;
+    }
     if (app->double_click_action == L"file")
         SendMessageW(app->window, WM_COMMAND, ID_OPEN, 0);
     else if (app->double_click_action == L"folder")
@@ -17372,6 +17719,7 @@ int add_batch_items(App* app, const std::vector<BatchAddItem>& items,
     Store store(app->native_path);
     int added = 0;
     std::vector<std::string> batch_taken;
+    std::vector<long long> direct_ids;
     for (const auto& item : items) {
         std::wstring url = wide(item.url);
         if (!valid_url(url)) continue;
@@ -17398,6 +17746,7 @@ int add_batch_items(App* app, const std::vector<BatchAddItem>& items,
         row.filename = output.substr(output.find_last_of(L'\\') + 1);
         row.threads = app->default_threads;
         row.queue = wide(item.queue.empty() ? "Default" : item.queue);
+        row.direct = row.queue == L"Default" && start_now;
         row.category = wide(item.category.empty() ? "General" : item.category);
         row.source_url = wide(item.source_url);
         row.description = wide(item.description);
@@ -17410,12 +17759,19 @@ int add_batch_items(App* app, const std::vector<BatchAddItem>& items,
         batch_taken.push_back(utf8(row.path + L".part"));
         if (start_now) {
             store.update(id, "queued", 0, 0);
-            app->queue_running = true;
+            if (row.direct) direct_ids.push_back(id);
         }
     }
     if (added) {
         app->refresh();
-        if (start_now) advance_queue(app);
+        for (long long id : direct_ids) {
+            Store start_db(app->native_path);
+            if (!start_db.request_start(id)) start_db.update(id, "queued", 0, 0);
+            manual_start_job(app, id);
+        }
+        // Never open the queue gate here: only an already-running queue may
+        // pick up newly queued non-direct members.
+        if (start_now && app->queue_running) advance_queue(app);
     }
     return added;
 }
@@ -17619,7 +17975,7 @@ void open_properties_dialog(App* app, const Row& selected) {
             for (const auto& info : info_store.queues())
                 if (info.name == queue_name) {
                     input.max_retries = info.max_retries;
-                    input.limit_retries = info.max_retries > 0;
+                    input.limit_retries = info.limit_retries;
                     break;
                 }
         }
@@ -18471,6 +18827,14 @@ void show_download_error(App* app, const Row& row) {
     // A live worker still owns this row (it may be inside refresh_expired_link).
     // Defer with no side effects: the next WM_UPDATED after reap() retries.
     if (!app || !app->window || app->is_running(row.id)) return;
+    // Queue-started and scheduled runs are silent; never pop a dialog for
+    // them even if an old pending prompt survived a state transition.
+    if (row.run_origin == L"queue" || row.run_origin == L"scheduled") {
+        app->error_shown.insert(row.id);
+        Store native(app->native_path);
+        native.clear_run_origin(row.id);
+        return;
+    }
     if (app->error_shown.count(row.id)) return;
     app->error_shown.insert(row.id);
     std::wstring detail = row.error_message.empty()
@@ -19505,8 +19869,17 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
                     for (long long id : prompts) {
                         Row row = native.find(id);
                         if (row.id == id && row.status == L"error" &&
-                            !app->refresh_phase_active(id))
+                            !app->refresh_phase_active(id)) {
+                            if (row.run_origin == L"queue" ||
+                                row.run_origin == L"scheduled") {
+                                app->error_shown.insert(id);
+                                native.clear_run_origin(id);
+                                continue;
+                            }
                             show_download_error(app, row);
+                            if (!row.run_origin.empty())
+                                native.clear_run_origin(id);
+                        }
                     }
                 }
             }
@@ -19627,9 +20000,10 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
                 const Row* row = app->selected();
                 if (!row || row->legacy) return 0;
                 Store native(app->native_path);
-                if (native.setting("progress_view") == L"none") return 0;
                 // Opening is driven by the refresh feed: mark by creating
-                // through the same path the auto-open uses.
+                // through the same path the auto-open uses. This is an
+                // explicit user request, so progress_view=none does not block
+                // it (used to inspect silent queue/scheduled jobs).
                 app->progress_windows.erase(row->id);
                 {
                     auto& win = app->progress_windows[row->id];
@@ -19883,7 +20257,8 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
                             L"Retries:", L"Scheduler")) {
                         info.max_retries = ui_windows::clamp_queue_retries(_wtoi(text.c_str()));
                         native.save_queue(info.name, info.max_active,
-                                          info.running, info.max_retries);
+                                          info.running, info.max_retries, -1,
+                                          info.limit_retries ? 1 : 0);
                         app->refresh();
                     }
                     return 0;
@@ -20528,7 +20903,7 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
                 Store db(app->native_path);
                 auto queues = db.queues();
                 if (queues.empty())
-                    queues.push_back({L"Default", app->max_concurrent, 0, true, L""});
+                    queues.push_back({L"Default", app->max_concurrent, 10, true, false, L""});
                 int first = start ? ID_START_QUEUE_FIRST : ID_STOP_QUEUE_FIRST;
                 int last = start ? ID_START_QUEUE_LAST : ID_STOP_QUEUE_LAST;
                 app->queue_menu_targets.clear();
@@ -21658,21 +22033,19 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t*, int show) {
             if (row.status == L"completed") app.notified.insert(row.id);
             if (row.speed_limit > 0) app.limiter.set_job(row.id, row.speed_limit);
         }
+        // Running queues never auto-resume after restart: reset persisted
+        // run state first. Only a user Start Queue, an active schedule, or a
+        // direct download may start work in this session.
+        native.stop_queues_on_startup();
         app.queues = native.queues();
-        // Python DownloadEngine.__init__ restores every queue's persisted
-        // running flag and its scheduler loop always ticks afterwards. Open
-        // the native scheduler gate here for the same state: a queue left
-        // running resumes, and a queue with a schedule stays eligible for an
-        // in-window or start_on_startup fire. An explicit manual Stop still
-        // wins, and schedule_active() keeps gating downloads by window.
         for (const auto& info : app.queues)
-            if (!info.manual_stopped &&
-                (info.running || !info.schedule.empty())) {
+            if (!info.manual_stopped && !info.schedule.empty() &&
+                info.schedule != L"{}") {
                 app.queue_running = true;
                 break;
             }
         if (app.queues.empty())
-            app.queues.push_back({L"Default", app.max_concurrent, true});
+            app.queues.push_back({L"Default", app.max_concurrent, 10, true, false, L""});
         std::wstring agent = native.setting("manual_user_agent");
         if (!agent.empty()) app.user_agent = agent;
         app.proxy_url = native.setting("proxy_url");
