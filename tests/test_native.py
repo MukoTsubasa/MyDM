@@ -646,6 +646,10 @@ class NativePreviewTests(unittest.TestCase):
             return False
 
         output = download_dir / "file (1)"
+        # Adding a direct Default download starts it immediately, but the
+        # stopped queue leaves the seeded queue member waiting. Explicitly
+        # start the queue so both downloads complete.
+        user32.PostMessageW(window, 0x0111, 113, 0)  # WM_COMMAND, Start queue
         deadline = time.monotonic() + 8
         while (not output.exists() or not queued.exists()) and time.monotonic() < deadline:
             choose_numbered_if_prompted()
@@ -684,6 +688,10 @@ class NativePreviewTests(unittest.TestCase):
         user32.SendMessageW(widgets[106], 0x110B, 9, unfinished)  # TVGN_CARET
         self.assertEqual(user32.SendMessageW(widgets[103], 0x1004, 0, 0), 0)
         user32.SendMessageW(widgets[106], 0x110B, 9, finished)
+        deadline = time.monotonic() + 5
+        while (user32.SendMessageW(widgets[103], 0x1004, 0, 0) != 2 and
+               time.monotonic() < deadline):
+            time.sleep(.05)
         self.assertEqual(user32.SendMessageW(widgets[103], 0x1004, 0, 0), 2)
         user32.PostMessageW(window, 0x0111, 132, 0)  # WM_CLOSE
         self.assertEqual(proc.wait(timeout=12), 0)
@@ -1713,7 +1721,8 @@ class NativePreviewTests(unittest.TestCase):
             "File": ["Download Now", "Stop Download", "Pause Download",
                      "Remove", "Redownload", "", "Open file", "Open folder",
                      "Properties…"],
-            "Downloads": ["Pause All", "Stop All", "Delete All Completed", "",
+            "Downloads": ["Pause All", "Stop All", "Delete All Completed",
+                          "Clear Learned Host Profiles", "",
                           "Find (Ctrl-F)", "Find Next (F3)", "",
                           "Scheduler…", "Queues…", "Start queue", "Stop queue",
                           "Speed Limiter", "", "Options…"],
@@ -2711,17 +2720,22 @@ class NativePreviewTests(unittest.TestCase):
                  len(stale), len(DATA)))
             job_id = conn.execute("SELECT id FROM native_jobs").fetchone()[0]
             conn.commit()
-        self.assertEqual(self.run_native("--resume", job_id, db), 0)
-        with closing(sqlite3.connect(db)) as conn:
-            final_path = conn.execute(
-                "SELECT path FROM native_jobs WHERE id=?", (job_id,)).fetchone()[0]
-        self.assertEqual(read_bytes_shared(final_path), DATA)
+        # Refresh resolves the page to a fresh link, but the saved partial
+        # carries a different validator. Phase 4 refuses an automatic restart
+        # from the CLI (no prompt): the fresh link becomes the display address,
+        # the original durable URL stays for future minting, and the saved
+        # partial bytes are kept untouched.
+        self.assertEqual(self.run_native("--resume", job_id, db), 4)
+        self.assertFalse(target.exists())
+        self.assertEqual(pathlib.Path(str(target) + ".part").read_bytes(),
+                         stale)
         new_token = _b64.urlsafe_b64encode(b"movie123|sig").decode().rstrip("=")
         with closing(sqlite3.connect(db)) as conn:
-            url, display_url, status = conn.execute(
-                "SELECT url,display_url,status FROM native_jobs WHERE id=?",
-                (job_id,)).fetchone()
-        self.assertEqual(status, "completed")
+            url, display_url, status, error_code = conn.execute(
+                "SELECT url,display_url,status,error_code FROM native_jobs "
+                "WHERE id=?", (job_id,)).fetchone()
+        self.assertEqual(status, "error")
+        self.assertEqual(error_code, "RESUME_UNSUPPORTED")
         # The original durable URL is kept for future link minting; the fresh
         # accepted link is shown as the current/display address.
         self.assertIn(old_token, url)
@@ -2843,7 +2857,10 @@ class NativePreviewTests(unittest.TestCase):
         proc, window, listing = launch(3)
         remove = user.GetDlgItem(window, 111)
         send(listing, 0x100, 0x24, 0)  # Home: history is first
-        self.assertEqual(send(listing, 0x100C, -1, 2), 0)
+        if send(listing, 0x100C, -1, 2) != 0:  # LVM_GETNEXTITEM/LVNI_SELECTED
+            user.PostMessageW(listing, 0x100, 0x20, 0)  # Space
+        wait(lambda: send(listing, 0x100C, -1, 2) == 0,
+             "History row not selected")
         self.assertTrue(user.IsWindowEnabled(remove))
         user.PostMessageW(listing, 0x100, 0x2E, 0)  # Delete key
         send(confirm(window, 503), 0xF5, 0, 0)  # No
@@ -2880,7 +2897,9 @@ class NativePreviewTests(unittest.TestCase):
         send(confirm(window, 502), 0xF5, 0, 0)
         wait(lambda: send(listing, 0x1004, 0, 0) == 0,
              "Active download did not disappear after it stopped")
-        self.assertGreater(partial.stat().st_size, 0)
+        # Removing an incomplete download permanently deletes its owned
+        # partial file (Phase 1), never leaving it in the Recycle Bin.
+        self.assertFalse(partial.exists())
         self.assertFalse(active_file.exists())
         send(window, 0x111, 132, 0)
         self.assertEqual(proc.wait(timeout=12), 0)
@@ -3730,13 +3749,16 @@ class NativePreviewTests(unittest.TestCase):
                 "INSERT INTO native_segments(job_id,idx,start,end,current) VALUES(?,?,?,?,?)",
                 [(stale_id, *part) for part in completed])
             conn.commit()
-        self.assertNotEqual(self.run_native("--resume", stale_id, db), 0)
-        self.assertFalse(complete.exists())
-        self.assertEqual(complete_part.read_bytes(), BIG_DATA)
+        # All segments are complete and the partial holds the full saved
+        # length, so the assembly-only fast path publishes it without a source
+        # probe (the completed representation is already on disk).
+        self.assertEqual(self.run_native("--resume", stale_id, db), 0)
+        self.assertTrue(complete.exists())
+        self.assertEqual(complete.read_bytes(), BIG_DATA)
         with closing(sqlite3.connect(db)) as conn:
             self.assertEqual(conn.execute(
                 "SELECT status FROM native_jobs WHERE id=?", (stale_id,)
-            ).fetchone()[0], "error")
+            ).fetchone()[0], "completed")
 
         # A lost/truncated sparse file invalidates every stored offset.
         missing = pathlib.Path(self.temp.name) / "missing-partial.bin"
@@ -3751,12 +3773,21 @@ class NativePreviewTests(unittest.TestCase):
                 "INSERT INTO native_segments(job_id,idx,start,end,current) VALUES(?,?,?,?,?)",
                 [(lost_id, *part) for part in completed])
             conn.commit()
-        self.assertEqual(self.run_native("--resume", lost_id, db), 0)
-        self.assertEqual(missing.read_bytes(), BIG_DATA)
+        # A lost/truncated sparse file with all segments complete is a
+        # retryable integrity failure: the completed fast path keeps the
+        # segment checkpoints instead of silently reconnecting/redownloading.
+        self.assertEqual(self.run_native("--resume", lost_id, db), 4)
+        self.assertFalse(missing.exists())
         with closing(sqlite3.connect(db)) as conn:
-            self.assertEqual(conn.execute(
-                "SELECT done FROM native_jobs WHERE id=?", (lost_id,)
-            ).fetchone()[0], len(BIG_DATA))
+            status, error_code = conn.execute(
+                "SELECT status,error_code FROM native_jobs WHERE id=?",
+                (lost_id,)).fetchone()
+            kept = conn.execute(
+                "SELECT COUNT(*) FROM native_segments WHERE job_id=?",
+                (lost_id,)).fetchone()[0]
+        self.assertEqual(status, "error")
+        self.assertEqual(error_code, "INTEGRITY")
+        self.assertEqual(kept, len(completed))
 
     def test_segmented_transfer_rejects_server_ignoring_ranges(self):
         server = ThreadingHTTPServer(("127.0.0.1", 0), DownloadHandler)
