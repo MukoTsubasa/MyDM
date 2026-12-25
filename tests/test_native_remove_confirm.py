@@ -41,24 +41,57 @@ class RemoveConfirmDialogTest(unittest.TestCase):
         self.assertIn("EnableWindow(state->files_check, "
                       "state->can_delete_files)", self.region)
 
-    def test_confirm_gate_skips_purely_incomplete_native_selection(self):
+    def test_incomplete_and_mixed_selection_confirm_permanent_deletion(self):
         start = SOURCE.index('if (LOWORD(wparam) == ID_REMOVE) {')
         end = SOURCE.index('if (LOWORD(wparam) == ID_CLEAR_HOST_PROFILES)',
                            start)
         remove = SOURCE[start:end]
-        # A selection with only incomplete native rows (no legacy history)
-        # must remove without confirmation and never delete files on disk.
-        self.assertIn("bool recycle = false;", remove)
-        self.assertIn("bool proceed = true;", remove)
-        self.assertIn("if (can_delete_files || !history.empty())", remove)
+        # Incomplete rows now always go through a confirmation that says
+        # partial data is permanently deleted; mixed selections add the
+        # explicit opt-in checkbox (default unticked).
+        self.assertIn("RemoveDecision decision;", remove)
         self.assertEqual(remove.count("show_remove_confirm("), 1)
-        gate = remove.index("if (can_delete_files || !history.empty())")
-        self.assertLess(remove.index("bool proceed = true;"), gate)
-        self.assertLess(gate, remove.index("show_remove_confirm("))
         self.assertLess(remove.index("show_remove_confirm("),
                         remove.index("if (proceed && !app->shutdown)"))
-        self.assertIn("app->pending_removals.emplace(id, recycle);", remove)
+        self.assertIn("app->pending_removals.emplace(id, decision.recycle);",
+                      remove)
+        self.assertIn("if (!decision.delete_incomplete)", remove)
         self.assertIn("for (const auto& key : history)", remove)
+        self.assertIn("Also delete incomplete downloads", self.region)
+        self.assertIn("Partial data is permanently deleted", self.region)
+        self.assertIn("Partial data of incomplete downloads is permanently deleted",
+                      self.region)
+        # "Also delete incomplete downloads" starts unticked.
+        self.assertNotIn("BST_CHECKED", self.region.split(
+            "Also delete incomplete downloads", 1)[0][-200:])
+
+    def test_mixed_prompt_has_its_own_remembered_settings(self):
+        self.assertIn('"remove_confirm_mixed_dont_show"', SOURCE)
+        self.assertIn('"remove_confirm_mixed_delete_files"', SOURCE)
+        self.assertIn('"remove_confirm_mixed_delete_incomplete"', SOURCE)
+        self.assertIn('setting("remove_confirm_mixed_dont_show") == L"1"',
+                      SOURCE)
+        self.assertIn('setting("remove_confirm_mixed_delete_incomplete") == L"1"',
+                      SOURCE)
+        # Options reset clears both the completed-only and mixed choices.
+        self.assertIn('"Show remove-confirmation prompts again (reset hidden prompts)"',
+                      (ROOT / "native" / "ui_windows.h").read_text(encoding="utf-8"))
+        self.assertIn('"remove_confirm_mixed_dont_show"', SOURCE)
+
+    def test_incomplete_removal_deletes_owned_data_permanently(self):
+        body = SOURCE[SOURCE.index("bool delete_incomplete_job_data"):]
+        body = body[:body.index("void finish_download_removals")]
+        for needle in ('row.partial_path', '.media', '.refresh-',
+                       'delete_tree_permanently', 'delete_file_permanently'):
+            self.assertIn(needle, body)
+        finish = SOURCE[SOURCE.index("void finish_download_removals"):]
+        finish = finish[:finish.index("// Real exit path shared")]
+        self.assertIn("row.status != L\"completed\"", finish)
+        self.assertIn("delete_incomplete_job_data(app, native, row)", finish)
+        self.assertIn("recycle_file_to_bin(app->window, row.path)", finish)
+        self.assertNotIn("recycle_file_to_bin(app->window, recyclable)",
+                         finish)
+        self.assertIn("app->pause_job(id);", finish)
 
     def test_remembered_choice_settings(self):
         self.assertIn('"remove_confirm_dont_show"', SOURCE)
@@ -70,6 +103,25 @@ class RemoveConfirmDialogTest(unittest.TestCase):
     def test_completion_popup_label(self):
         self.assertEqual(SOURCE.count("The file saved as"), 1)
         self.assertNotIn("Saved as:", SOURCE)
+
+    def test_completion_popup_is_titled_and_gets_a_taskbar_button(self):
+        body = SOURCE[SOURCE.index("bool show_completion_window("):]
+        body = body[:body.index("void show_completion(App* app", 0)]
+        self.assertIn("WS_CAPTION", body)
+        self.assertIn("WS_MINIMIZEBOX", body)
+        self.assertIn("WS_SYSMENU", body)
+        self.assertIn("WS_EX_APPWINDOW", body)
+        self.assertNotIn("WS_EX_TOOLWINDOW", body)
+        self.assertIn("L\"Download complete\"", body)
+
+    def test_file_properties_readonly_edits_autoscroll(self):
+        dialogs = (ROOT / "native" / "ui_dialogs2.h").read_text(encoding="utf-8")
+        body = dialogs[dialogs.index("inline LRESULT CALLBACK file_properties_proc"):]
+        body = body[:body.index("inline bool ensure_file_properties_class")]
+        self.assertIn("ES_READONLY | ES_AUTOHSCROLL", body)
+        self.assertGreaterEqual(body.count("ES_READONLY | ES_AUTOHSCROLL"), 2)
+        self.assertNotIn("add_edit(hwnd, value, ES_READONLY,", body)
+        self.assertNotIn("file_save_to_path(in), ES_READONLY,", body)
 
 
 if __name__ == "__main__":

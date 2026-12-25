@@ -6012,9 +6012,15 @@ bool show_completion_window(App* app, const Row& row) {
         if (IsWindow(existing_window)) ++stacked;
     const popup_geometry::Placement placement = popup_geometry::completion_popup(
         {work.left, work.top, work.right, work.bottom}, dpi, stacked);
-    HWND popup = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW, L"MyDMNativeDone",
-        L"Download complete", WS_POPUP | WS_CLIPSIBLINGS, placement.x,
-        placement.y, placement.width, placement.height, app->window, nullptr,
+    // A real titled window (minimize/close in the caption) with its own
+    // taskbar button when minimized: unowned + WS_EX_APPWINDOW rather than a
+    // tool window. It stays topmost and theme_popup() still applies the
+    // dark-titlebar DWM attribute and per-monitor DPI layout.
+    const DWORD popup_style = WS_POPUP | WS_CAPTION | WS_SYSMENU |
+                              WS_MINIMIZEBOX | WS_CLIPSIBLINGS;
+    HWND popup = CreateWindowExW(WS_EX_TOPMOST | WS_EX_APPWINDOW,
+        L"MyDMNativeDone", L"Download complete", popup_style, placement.x,
+        placement.y, placement.width, placement.height, nullptr, nullptr,
         GetModuleHandleW(nullptr), state);
     if (!popup) {
         delete state;
@@ -14591,13 +14597,23 @@ void stop_refresh_wait(App* app, bool report) {
 }
 
 // --- Remove confirmation (Python _confirm_remove, main.py:3090-3127) ---
+struct RemoveDecision {
+    bool proceed = false;
+    bool recycle = false;            // completed files: send to Recycle Bin
+    bool delete_incomplete = false;  // mixed prompt: also delete incomplete jobs
+};
 struct RemoveConfirmState {
     Store* store = nullptr;
     int count = 0;
     bool can_delete_files = false;
+    bool has_complete = false;    // completed native rows or legacy history rows
+    bool has_incomplete = false;  // native rows with no completed output
+    bool mixed = false;
     bool recycle = false;
+    bool delete_incomplete = false;
     bool yes = false;
     HWND files_check = nullptr;
+    HWND incomplete_check = nullptr;
     HWND dont_show_check = nullptr;
 };
 LRESULT CALLBACK remove_confirm_proc(HWND hwnd, UINT msg, WPARAM wparam,
@@ -14615,37 +14631,77 @@ LRESULT CALLBACK remove_confirm_proc(HWND hwnd, UINT msg, WPARAM wparam,
         HFONT font = ui_font();
         const int dpi = dpi_for_window(hwnd);
         auto px = [dpi](int n) { return px_at(n, dpi); };
-        HWND label = CreateWindowW(L"STATIC",
-            L"Are you sure you want to delete selected downloads from MyDM list of downloads?",
-            WS_CHILD | WS_VISIBLE | SS_LEFT, px(16), px(14), px(368), px(30),
+        const bool incomplete_only =
+            state->has_incomplete && !state->has_complete;
+        const wchar_t* heading = incomplete_only
+            ? L"Delete the selected incomplete downloads and their partial data permanently?"
+            : L"Are you sure you want to delete selected downloads from MyDM list of downloads?";
+        HWND label = CreateWindowW(L"STATIC", heading,
+            WS_CHILD | WS_VISIBLE | SS_LEFT, px(16), px(14), px(368), px(40),
             hwnd, nullptr, nullptr, nullptr);
         SendMessageW(label, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
-        state->files_check = CreateWindowW(L"BUTTON",
-            L"Delete completely downloaded files from your hard disk as well. Be careful !",
-            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX,
-            px(16), px(50), px(368), px(22), hwnd,
-            reinterpret_cast<HMENU>(501), nullptr, nullptr);
-        SendMessageW(state->files_check, WM_SETFONT,
-                     reinterpret_cast<WPARAM>(font), TRUE);
-        // Disk deletion only applies to completed native rows; legacy rows
-        // always keep their files on disk.
-        EnableWindow(state->files_check, state->can_delete_files);
-        state->dont_show_check = CreateWindowW(L"BUTTON",
-            L"Don't show this dialog again",
-            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX,
-            px(16), px(76), px(368), px(22), hwnd,
-            reinterpret_cast<HMENU>(504), nullptr, nullptr);
-        SendMessageW(state->dont_show_check, WM_SETFONT,
-                     reinterpret_cast<WPARAM>(font), TRUE);
+        int button_y = 126;
+        if (state->has_complete) {
+            state->files_check = CreateWindowW(L"BUTTON",
+                L"Delete completely downloaded files from your hard disk as well. Be careful !",
+                WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX,
+                px(16), px(50), px(368), px(22), hwnd,
+                reinterpret_cast<HMENU>(501), nullptr, nullptr);
+            SendMessageW(state->files_check, WM_SETFONT,
+                         reinterpret_cast<WPARAM>(font), TRUE);
+            // Disk deletion only applies to completed native rows; legacy rows
+            // always keep their files on disk.
+            EnableWindow(state->files_check, state->can_delete_files);
+        }
+        if (state->has_incomplete) {
+            HWND warning = nullptr;
+            if (state->mixed) {
+                // Unticked by default: removing completed/legacy entries must
+                // never discard an unfinished download unless the user opts in.
+                state->incomplete_check = CreateWindowW(L"BUTTON",
+                    L"Also delete incomplete downloads",
+                    WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX,
+                    px(16), px(76), px(368), px(22), hwnd,
+                    reinterpret_cast<HMENU>(505), nullptr, nullptr);
+                SendMessageW(state->incomplete_check, WM_SETFONT,
+                             reinterpret_cast<WPARAM>(font), TRUE);
+                warning = CreateWindowW(L"STATIC",
+                    L"Partial data of incomplete downloads is permanently deleted, not moved to the Recycle Bin.",
+                    WS_CHILD | WS_VISIBLE | SS_LEFT, px(16), px(102), px(368),
+                    px(34), hwnd, nullptr, nullptr, nullptr);
+            } else {
+                warning = CreateWindowW(L"STATIC",
+                    L"Partial data is permanently deleted and cannot be restored from the Recycle Bin.",
+                    WS_CHILD | WS_VISIBLE | SS_LEFT, px(16), px(60), px(368),
+                    px(34), hwnd, nullptr, nullptr, nullptr);
+            }
+            if (warning)
+                SendMessageW(warning, WM_SETFONT,
+                             reinterpret_cast<WPARAM>(font), TRUE);
+        }
+        if (state->has_complete) {
+            const wchar_t* dont_show = state->mixed
+                ? L"Don't show this again"
+                : L"Don't show this dialog again";
+            const int dont_y = state->mixed ? 138 : 76;
+            state->dont_show_check = CreateWindowW(L"BUTTON", dont_show,
+                WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX,
+                px(16), px(dont_y), px(368), px(22), hwnd,
+                reinterpret_cast<HMENU>(504), nullptr, nullptr);
+            SendMessageW(state->dont_show_check, WM_SETFONT,
+                         reinterpret_cast<WPARAM>(font), TRUE);
+        }
+        if (state->mixed) button_y = 168;
+        else if (incomplete_only) button_y = 112;
         // IDM keeps "No" as the safe default so Enter never deletes.
         HWND yes = CreateWindowW(L"BUTTON", L"Yes",
             WS_CHILD | WS_VISIBLE | WS_TABSTOP,
-            px(104), px(126), px(90), px(26), hwnd,
+            px(104), px(button_y), px(90), px(26), hwnd,
             reinterpret_cast<HMENU>(502), nullptr, nullptr);
         SendMessageW(yes, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
         HWND no = CreateWindowW(L"BUTTON", L"No",
             WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON,
-            px(206), px(126), px(90), px(26), hwnd,
+            px(206), px(button_y), px(90), px(26), hwnd,
             reinterpret_cast<HMENU>(503), nullptr, nullptr);
         SendMessageW(no, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
         return 0;
@@ -14658,12 +14714,31 @@ LRESULT CALLBACK remove_confirm_proc(HWND hwnd, UINT msg, WPARAM wparam,
                 IsWindowEnabled(state->files_check) &&
                 SendMessageW(state->files_check, BM_GETCHECK, 0, 0) ==
                     BST_CHECKED;
+            if (state->has_incomplete) {
+                // Mixed selections decide with the explicit checkbox
+                // (unchecked keeps unfinished jobs and their data). A
+                // selection of only incomplete jobs always deletes them.
+                state->delete_incomplete = state->incomplete_check
+                    ? SendMessageW(state->incomplete_check, BM_GETCHECK, 0, 0) ==
+                          BST_CHECKED
+                    : true;
+            }
             if (state->store && state->dont_show_check &&
                 SendMessageW(state->dont_show_check, BM_GETCHECK, 0, 0) ==
                     BST_CHECKED) {
-                state->store->set_setting("remove_confirm_dont_show", L"1");
-                state->store->set_setting("remove_confirm_last_delete_files",
-                    state->recycle ? L"1" : L"0");
+                if (state->mixed) {
+                    // The mixed prompt has its own remembered choices so it
+                    // never inherits (or overwrites) the completed-only skip.
+                    state->store->set_setting("remove_confirm_mixed_dont_show", L"1");
+                    state->store->set_setting("remove_confirm_mixed_delete_files",
+                        state->recycle ? L"1" : L"0");
+                    state->store->set_setting("remove_confirm_mixed_delete_incomplete",
+                        state->delete_incomplete ? L"1" : L"0");
+                } else {
+                    state->store->set_setting("remove_confirm_dont_show", L"1");
+                    state->store->set_setting("remove_confirm_last_delete_files",
+                        state->recycle ? L"1" : L"0");
+                }
             }
             DestroyWindow(hwnd);
             return 0;
@@ -14680,12 +14755,26 @@ LRESULT CALLBACK remove_confirm_proc(HWND hwnd, UINT msg, WPARAM wparam,
     return DefWindowProcW(hwnd, msg, wparam, lparam);
 }
 bool show_remove_confirm(HWND parent, Store& store, int count,
-                         bool can_delete_files, bool& recycle) {
-    recycle = false;
-    // "Don't show this dialog again" replays the remembered disk choice.
-    if (store.setting("remove_confirm_dont_show") == L"1") {
-        recycle = store.setting("remove_confirm_last_delete_files") == L"1";
-        return true;
+                         bool has_complete, bool has_incomplete,
+                         bool can_delete_files, RemoveDecision& decision) {
+    decision = RemoveDecision{};
+    const bool mixed = has_complete && has_incomplete;
+    if (has_complete) {
+        if (mixed && store.setting("remove_confirm_mixed_dont_show") == L"1") {
+            decision.proceed = true;
+            decision.recycle =
+                store.setting("remove_confirm_mixed_delete_files") == L"1";
+            decision.delete_incomplete =
+                store.setting("remove_confirm_mixed_delete_incomplete") == L"1";
+            return true;
+        }
+        if (!mixed && store.setting("remove_confirm_dont_show") == L"1") {
+            // "Don't show this dialog again" replays the remembered disk choice.
+            decision.proceed = true;
+            decision.recycle =
+                store.setting("remove_confirm_last_delete_files") == L"1";
+            return true;
+        }
     }
     static bool registered = [] {
         WNDCLASSW klass{};
@@ -14701,6 +14790,9 @@ bool show_remove_confirm(HWND parent, Store& store, int count,
     state.store = &store;
     state.count = count;
     state.can_delete_files = can_delete_files;
+    state.has_complete = has_complete;
+    state.has_incomplete = has_incomplete;
+    state.mixed = mixed;
     RECT area{};
     GetWindowRect(parent, &area);
     const DWORD style = WS_POPUPWINDOW | WS_DLGFRAME | WS_CLIPSIBLINGS |
@@ -14708,8 +14800,10 @@ bool show_remove_confirm(HWND parent, Store& store, int count,
     RECT frame{};
     AdjustWindowRectExForDpi(&frame, style, FALSE, WS_EX_DLGMODALFRAME,
                              dpi_for_window(parent));
-    const int width = px_for(parent, 400) + (frame.right - frame.left);
-    const int height = px_for(parent, 170) + (frame.bottom - frame.top);
+    const int client_w = mixed ? 404 : 400;
+    const int client_h = mixed ? 208 : (has_incomplete ? 156 : 170);
+    const int width = px_for(parent, client_w) + (frame.right - frame.left);
+    const int height = px_for(parent, client_h) + (frame.bottom - frame.top);
     HWND dialog = CreateWindowExW(
         WS_EX_DLGMODALFRAME, L"MyDMNativeRemoveConfirm",
         L"Confirm deletion of downloads",
@@ -14739,7 +14833,9 @@ bool show_remove_confirm(HWND parent, Store& store, int count,
         EnableWindow(parent, TRUE);
         SetForegroundWindow(parent);
     }
-    recycle = state.recycle;
+    decision.proceed = state.yes;
+    decision.recycle = state.recycle;
+    decision.delete_incomplete = state.delete_incomplete;
     return state.yes;
 }
 bool recycle_file_to_bin(HWND owner, const std::wstring& path) {
@@ -14761,26 +14857,166 @@ bool recycle_file_to_bin(HWND owner, const std::wstring& path) {
            GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES;
 }
 
+std::wstring path_parent_folder(const std::wstring& path) {
+    const size_t slash = path.find_last_of(L"\\/");
+    return slash == std::wstring::npos ? std::wstring() : path.substr(0, slash);
+}
+std::wstring path_leaf_name(const std::wstring& path) {
+    const size_t slash = path.find_last_of(L"\\/");
+    return slash == std::wstring::npos ? path : path.substr(slash + 1);
+}
+// Permanent deletion helpers for incomplete rows never use the Recycle Bin.
+bool delete_file_permanently(const std::wstring& path) {
+    if (path.empty()) return true;
+    DWORD attributes = GetFileAttributesW(path.c_str());
+    if (attributes == INVALID_FILE_ATTRIBUTES) {
+        const DWORD error = GetLastError();
+        return error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND;
+    }
+    if (attributes & FILE_ATTRIBUTE_DIRECTORY) return true;  // not a file
+    if (attributes & FILE_ATTRIBUTE_READONLY)
+        SetFileAttributesW(path.c_str(), attributes & ~FILE_ATTRIBUTE_READONLY);
+    if (DeleteFileW(path.c_str())) return true;
+    const DWORD error = GetLastError();
+    return error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND;
+}
+bool delete_tree_permanently(const std::wstring& dir) {
+    if (dir.empty()) return true;
+    const DWORD attributes = GetFileAttributesW(dir.c_str());
+    if (attributes == INVALID_FILE_ATTRIBUTES) {
+        const DWORD error = GetLastError();
+        return error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND;
+    }
+    if (!(attributes & FILE_ATTRIBUTE_DIRECTORY))
+        return delete_file_permanently(dir);
+    if (attributes & FILE_ATTRIBUTE_REPARSE_POINT) return false;
+    bool ok = true;
+    WIN32_FIND_DATAW entry{};
+    HANDLE find = FindFirstFileW((dir + L"\\*").c_str(), &entry);
+    if (find != INVALID_HANDLE_VALUE) {
+        do {
+            if (wcscmp(entry.cFileName, L".") == 0 ||
+                wcscmp(entry.cFileName, L"..") == 0)
+                continue;
+            const std::wstring child = dir + L"\\" + entry.cFileName;
+            if (entry.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
+                ok = delete_tree_permanently(child) && ok;
+            else
+                ok = delete_file_permanently(child) && ok;
+        } while (FindNextFileW(find, &entry));
+        FindClose(find);
+    }
+    if (ok && !RemoveDirectoryW(dir.c_str())) {
+        const DWORD error = GetLastError();
+        if (error != ERROR_FILE_NOT_FOUND && error != ERROR_PATH_NOT_FOUND)
+            ok = false;
+    }
+    return ok;
+}
+// Delete only artifacts this row owns: its persisted partial, refresh
+// backups next to it, its .media work folder(s), and per-job refresh swap
+// tombstones at the final path. Shared legacy partials are never touched.
+bool delete_incomplete_job_data(App* app, Store& db, const Row& row) {
+    (void)db;
+    bool ok = true;
+    const std::wstring suffix = app->work_suffix(row);
+    const std::wstring media_name = row.filename + suffix + L".media";
+    std::vector<std::wstring> media_dirs;
+    auto add_media_dir = [&](const std::wstring& folder) {
+        if (folder.empty()) return;
+        std::wstring candidate = folder + L"\\" + media_name;
+        if (std::find(media_dirs.begin(), media_dirs.end(), candidate) ==
+            media_dirs.end())
+            media_dirs.push_back(std::move(candidate));
+    };
+    if (!app->temp_dir.empty()) add_media_dir(app->temp_dir);
+    const std::wstring dest_folder = path_parent_folder(row.path);
+    add_media_dir(dest_folder);
+    std::wstring partial = row.partial_path;
+    if (partial.empty() && app->temp_dir.empty() && !row.path.empty())
+        partial = app->legacy_partial_path(row);
+    if (!partial.empty()) {
+        const std::wstring partial_folder = path_parent_folder(partial);
+        const std::wstring partial_name = path_leaf_name(partial);
+        add_media_dir(partial_folder);
+        ok = delete_file_permanently(partial) && ok;
+        ok = delete_file_permanently(partial + L".refresh-old") && ok;
+        ok = delete_file_permanently(partial + L".redownload-old") && ok;
+        // Refresh backups carry a ".refresh-" infix (including
+        // ".refresh-old" and the per-process temporary backup names).
+        const std::wstring prefix = partial_name + L".refresh-";
+        WIN32_FIND_DATAW entry{};
+        HANDLE find = FindFirstFileW((partial_folder + L"\\" + prefix + L"*").c_str(),
+                                     &entry);
+        if (find != INVALID_HANDLE_VALUE) {
+            do {
+                if (!(entry.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY))
+                    ok = delete_file_permanently(partial_folder + L"\\" +
+                                                 entry.cFileName) && ok;
+            } while (FindNextFileW(find, &entry));
+            FindClose(find);
+        }
+        // Per-job identity folder created by choose_partial_path().
+        if (path_leaf_name(partial_folder) ==
+            L"mydm-" + std::to_wstring(row.id))
+            ok = delete_tree_permanently(partial_folder) && ok;
+    }
+    for (const auto& dir : media_dirs)
+        ok = delete_tree_permanently(dir) && ok;
+    if (!row.path.empty()) {
+        const std::wstring id_text = std::to_wstring(row.id);
+        ok = delete_file_permanently(row.path + L".refresh-old-" + id_text) && ok;
+        ok = delete_file_permanently(row.path + L".refresh-capture-" + id_text) && ok;
+        ok = delete_file_permanently(row.path + L".redownload-old") && ok;
+        // Sweep any other refresh backup/tombstone derived from this final
+        // path (e.g. ".refresh-old-N" or ".refresh-capture-N" left by a swap).
+        const std::wstring prefix = path_leaf_name(row.path) + L".refresh-";
+        WIN32_FIND_DATAW entry{};
+        HANDLE find = FindFirstFileW(
+            (dest_folder + L"\\" + prefix + L"*").c_str(), &entry);
+        if (find != INVALID_HANDLE_VALUE) {
+            do {
+                if (!(entry.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY))
+                    ok = delete_file_permanently(dest_folder + L"\\" +
+                                                 entry.cFileName) && ok;
+            } while (FindNextFileW(find, &entry));
+            FindClose(find);
+        }
+    }
+    return ok;
+}
+
 void finish_download_removals(App* app) {
     if (app->pending_removals.empty() || app->finishing_removals) return;
     app->finishing_removals = true;
     Store native(app->native_path);
     bool failed = false;
     bool recycle_failed = false;
+    bool partial_failed = false;
     for (auto it = app->pending_removals.begin(); it != app->pending_removals.end();) {
         const auto [id, recycle] = *it;
         if (app->is_running(id)) {
+            // Stop the running job first; the removal completes after the
+            // worker exits (WM_UPDATED retries finish_download_removals).
+            app->pause_job(id);
             ++it;
             continue;
         }
         Row row = native.find(id);
-        const std::wstring recyclable = row.status == L"completed"
-            ? row.path : s8_operable_partial(app, native, row);
         if (!native.valid()) {
             failed = true;
+        } else if (row.id && row.status != L"completed" &&
+                   row.legacy_key.empty()) {
+            // Incomplete: permanently delete owned partial + .media folder +
+            // refresh backups, never via the Recycle Bin.
+            if (!delete_incomplete_job_data(app, native, row)) {
+                partial_failed = true;
+            } else if (!native.remove(id, true)) {
+                failed = true;
+            }
         } else if (row.id && recycle && row.legacy_key.empty() &&
-                   !recyclable.empty() &&
-                   !recycle_file_to_bin(app->window, recyclable)) {
+                   row.status == L"completed" && !row.path.empty() &&
+                   !recycle_file_to_bin(app->window, row.path)) {
             recycle_failed = true;
         } else if (row.id && !native.remove(id, true)) {
             failed = true;
@@ -14789,10 +15025,13 @@ void finish_download_removals(App* app) {
         app->forget_refresh(id);
         it = app->pending_removals.erase(it);
     }
-    if (failed || recycle_failed)
-        MessageBoxW(app->window, recycle_failed
-            ? L"Could not send a file to the Recycle Bin. Its entry was kept."
-            : L"Could not remove a download entry.",
+    if (failed || recycle_failed || partial_failed)
+        MessageBoxW(app->window,
+            partial_failed
+                ? L"Could not permanently delete the partial data. Its entry was kept."
+                : (recycle_failed
+                    ? L"Could not send a file to the Recycle Bin. Its entry was kept."
+                    : L"Could not remove a download entry."),
             L"MyDM", MB_ICONERROR);
     app->finishing_removals = false;
 }
@@ -16526,6 +16765,16 @@ void open_options_dialog(App* app) {
     ui_windows::OptionsDialogResult result =
         ui_windows::show_options_dialog(app->window, input);
     if (!result.accepted || !result.validation.valid()) return;
+    if (result.reset_hidden_prompts) {
+        // Options reset: forget every remembered remove-confirmation choice so
+        // both the completed/legacy prompt and the mixed prompt reappear.
+        for (const char* key : {"remove_confirm_dont_show",
+                                "remove_confirm_last_delete_files",
+                                "remove_confirm_mixed_dont_show",
+                                "remove_confirm_mixed_delete_files",
+                                "remove_confirm_mixed_delete_incomplete"})
+            store.set_setting(key, L"0");
+    }
     const auto& n = result.validation.normalized;
     const auto& v = result.values;
     auto set = [&](const char* key, const std::wstring& value) {
@@ -20077,33 +20326,51 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
                         history.push_back(app->shown[i].legacy_key);
                 }
                 if (ids.empty() && history.empty()) return 0;
-                // Disk deletion is offered only when a selected native row is
-                // completed; legacy rows always keep their files on disk.
-                bool can_delete_files = false;
+                // Completed rows offer the Recycle Bin choice; incomplete rows
+                // always permanently delete their own partial/work data, and a
+                // mixed selection gets the mixed confirmation with an explicit
+                // (default unticked) "Also delete incomplete downloads" choice.
+                bool can_delete_files = false, has_completed = false;
+                bool has_incomplete = false;
                 for (long long id : ids) {
                     auto row = std::find_if(app->shown.begin(), app->shown.end(),
                         [id](const Row& item) { return item.id == id; });
-                    if (row != app->shown.end() && !row->legacy &&
-                        row->status == L"completed") {
-                        can_delete_files = true;
-                        break;
+                    if (row != app->shown.end() && !row->legacy) {
+                        if (row->status == L"completed") {
+                            has_completed = true;
+                            can_delete_files = true;
+                        } else {
+                            has_incomplete = true;
+                        }
                     }
                 }
-                bool recycle = false;
                 Store native(app->native_path);
+                const bool has_complete_or_legacy =
+                    has_completed || !history.empty();
+                RemoveDecision decision;
                 bool proceed = true;
-                if (can_delete_files || !history.empty())
-                    proceed = show_remove_confirm(hwnd, native,
-                                                  int(ids.size() + history.size()),
-                                                  can_delete_files, recycle);
+                if (!ids.empty() || !history.empty())
+                    proceed = show_remove_confirm(
+                        hwnd, native, int(ids.size() + history.size()),
+                        has_complete_or_legacy, has_incomplete,
+                        can_delete_files, decision);
                 if (proceed && !app->shutdown) {
                     bool failed = false;
                     for (const auto& key : history)
                         failed = !native.hide_history_entry(key) || failed;
                     for (long long id : ids) {
+                        if (!decision.delete_incomplete) {
+                            auto row = std::find_if(app->shown.begin(),
+                                app->shown.end(), [id](const Row& item) {
+                                    return item.id == id;
+                                });
+                            if (row != app->shown.end() && !row->legacy &&
+                                row->status != L"completed")
+                                continue;  // keep incomplete job and its data
+                        }
                         if (refresh_wait_owns_task(app, id))
                             stop_refresh_wait(app, false);
-                        app->pending_removals.emplace(id, recycle);
+                        app->pending_removals.emplace(id, decision.recycle);
                         app->pause_job(id);
                     }
                     app->reap();

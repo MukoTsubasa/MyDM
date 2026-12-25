@@ -660,7 +660,9 @@ inline LRESULT CALLBACK file_info_proc(HWND hwnd, UINT msg, WPARAM wparam,
         };
         label(L"URL", 16);
         HWND url = add_edit(hwnd, to_wide(in.fields.url),
-                            in.fields.url_editable ? 0 : ES_READONLY, 130,
+                            in.fields.url_editable
+                         ? ES_AUTOHSCROLL
+                         : (ES_READONLY | ES_AUTOHSCROLL), 130,
                             12, 536, 24, kInfoUrl, font);
         (void)url;
         label(L"Category", 50);
@@ -704,7 +706,7 @@ inline LRESULT CALLBACK file_info_proc(HWND hwnd, UINT msg, WPARAM wparam,
         if (state->remember && in.remember_checked)
             SendMessageW(state->remember, BM_SETCHECK, BST_CHECKED, 0);
         const int y_hint = y_rem + 24;
-        state->path_hint = add_edit(hwnd, L"", ES_READONLY, 130, y_hint, 432,
+        state->path_hint = add_edit(hwnd, L"", ES_READONLY | ES_AUTOHSCROLL, 130, y_hint, 432,
                                     24, kInfoPathHint, font);
         const int y_desc = y_hint + 34;
         label(L"Description", y_desc + 4);

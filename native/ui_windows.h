@@ -370,6 +370,7 @@ struct OptionsDialogResult {
     bool accepted = false;  // OK pressed with valid values
     OptionsWindowInput values;  // collected model (input, on cancel)
     ui_parity::OptionsResult validation;
+    bool reset_hidden_prompts = false;  // reset all remove-confirm "don't show" state
     bool valid() const { return validation.valid(); }
 };
 
@@ -1357,6 +1358,7 @@ constexpr int kAdvTray = 5206;
 constexpr int kAdvOK = 5207;
 constexpr int kAdvCancel = 5208;
 constexpr int kAdvTempOptional = 5209;
+constexpr int kAdvResetPrompts = 5210;
 // Checkboxes (ids are only for tab-order uniqueness).
 constexpr int kOptChkStartup = 5101;
 constexpr int kOptChkClipboard = 5102;
@@ -1379,6 +1381,7 @@ struct OptionsState {
     // lost from the form model.
     OptionsWindowValues values;
     OptionsDialogResult result;
+    bool reset_hidden_prompts = false;
     HWND tab = nullptr;
     std::vector<std::vector<HWND>> pages;  // per-tab controls
     HWND download_dir = nullptr, temp_dir = nullptr, threads = nullptr;
@@ -1459,13 +1462,15 @@ inline void options_refresh_logins(OptionsState* state) {
 // tray, raw categories JSON). They live here, one click away from the
 // eight Python-facing tabs, instead of altering that form.
 
-constexpr SIZE advanced_client{440, 390};
+constexpr SIZE advanced_client{440, 430};
 
 struct OptionsAdvancedState {
     OptionsWindowValues* values = nullptr;
     HWND max_concurrent = nullptr, per_job = nullptr, theme = nullptr;
     HWND categories = nullptr, chk_limiter = nullptr, chk_tray = nullptr;
     HWND chk_temp_optional = nullptr;
+    HWND chk_reset_prompts = nullptr;
+    bool accepted = false;
 };
 
 inline LRESULT CALLBACK advanced_options_proc(HWND hwnd, UINT msg,
@@ -1515,6 +1520,11 @@ inline LRESULT CALLBACK advanced_options_proc(HWND hwnd, UINT msg,
         state->categories = add_edit(hwnd, v.categories_json,
             ES_MULTILINE | ES_AUTOVSCROLL | WS_VSCROLL, px, 274, pw, 64,
             kAdvCategories, font);
+        // Options reset for the remove-confirmation "Don't show this
+        // again" choices (completed-only and mixed prompts store separately).
+        state->chk_reset_prompts = add_check(hwnd,
+            L"Show remove-confirmation prompts again (reset hidden prompts)",
+            px, 346, pw, false, 0, kAdvResetPrompts, font);
         add_control(L"BUTTON", L"OK", WS_TABSTOP | BS_DEFPUSHBUTTON,
                     advanced_client.cx - 152, advanced_client.cy - 36, 64, 26,
                     hwnd, kAdvOK, font);
@@ -1534,6 +1544,7 @@ inline LRESULT CALLBACK advanced_options_proc(HWND hwnd, UINT msg,
             v.minimize_to_tray = check_state(state->chk_tray);
             v.temp_dir_required = !check_state(state->chk_temp_optional);
             v.categories_json = edit_text(state->categories);
+            state->accepted = true;
             DestroyWindow(hwnd);
             return 0;
         }
@@ -1576,6 +1587,9 @@ inline void show_advanced_options(HWND parent, OptionsState* state) {
                                 &advanced);
     if (!dialog) return;
     run_modal(parent, dialog);
+    if (advanced.accepted && advanced.chk_reset_prompts &&
+        check_state(advanced.chk_reset_prompts))
+        state->reset_hidden_prompts = true;
 }
 
 inline LRESULT CALLBACK options_proc(HWND hwnd, UINT msg, WPARAM wparam,
@@ -1816,6 +1830,7 @@ inline LRESULT CALLBACK options_proc(HWND hwnd, UINT msg, WPARAM wparam,
             state->result.accepted = true;
             state->result.values = collected;
             state->result.validation = validation;
+            state->result.reset_hidden_prompts = state->reset_hidden_prompts;
             DestroyWindow(hwnd);
             return 0;
         }

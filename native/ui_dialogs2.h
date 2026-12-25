@@ -2010,14 +2010,16 @@ inline LRESULT CALLBACK file_properties_proc(HWND hwnd, UINT msg,
                          int id) {
             add_control(L"STATIC", label, SS_LEFT, 14, y + 3, 110, 20, hwnd, 0,
                         font);
-            return add_edit(hwnd, value, ES_READONLY, 130, y, 464, 24, id, font);
+            return add_edit(hwnd, value, ES_READONLY | ES_AUTOHSCROLL, 130, y, 464,
+                            24, id, font);
         };
         field(L"Type:", 40, file_type_display(in.filename), kPropsType);
         field(L"Status:", 72, capitalize_ascii(in.status), kPropsStatus);
         field(L"Size:", 104, file_size_display(in.total_size), kPropsSize);
         add_control(L"STATIC", L"Save To:", SS_LEFT, 14, 139, 110, 20, hwnd, 0,
                     font);
-        state->path = add_edit(hwnd, file_save_to_path(in), ES_READONLY, 130,
+        state->path = add_edit(hwnd, file_save_to_path(in),
+                               ES_READONLY | ES_AUTOHSCROLL, 130,
                                136, 370, 24, kPropsPath, font);
         HWND move_button = add_control(
             L"BUTTON", L"Move", WS_TABSTOP, 508, 136, 86, 24, hwnd, kPropsMove,
