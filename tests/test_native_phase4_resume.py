@@ -185,6 +185,15 @@ class SourceTests(unittest.TestCase):
         transfer = MAIN[MAIN.index("SegmentResult transfer_segment("):]
         transfer = transfer[:transfer.index("bool s8_same_volume(")]
         self.assertIn("req.suppress_if_range = true;", transfer)
+        # A sampled validator change is never adopted silently: direct workers
+        # ask first, and denied/queue/CLI runs keep the partial with a reason.
+        self.assertIn("confirmation is required to resume", MAIN)
+        refresh = MAIN[MAIN.index("bool refresh_expired_link("):]
+        refresh = refresh[:refresh.index("void clear_signed_hint(")]
+        self.assertIn("request_resume_reset_approval", refresh)
+        self.assertIn("RESUME_UNSUPPORTED", refresh)
+        self.assertNotIn("could not save the verified source version", segmented)
+        self.assertNotIn("could not save the verified source version", transfer)
 
     def test_queue_scheduled_never_prompt(self):
         helper = MAIN[MAIN.index("ResumeResetApproval request_resume_reset_approval("):]
@@ -289,7 +298,7 @@ class Phase4ExecutableTests(unittest.TestCase):
         with partial.open("wb") as out:
             out.truncate(len(DATA))
             out.seek(0)
-            out.write(SEED[:half])
+            out.write(DATA[:half])
         with closing(sqlite3.connect(self.db, timeout=10)) as conn:
             job = conn.execute(
                 "INSERT INTO native_jobs(url,filename,path,status,origin,queue,"
@@ -487,6 +496,80 @@ class Phase4ExecutableTests(unittest.TestCase):
         self.assertGreaterEqual(len(attempts), 1)
         self.assertTrue(all(r[1] for r in attempts))
         self.assertTrue(all(r[2] == "" for r in attempts))
+
+    def _soft_validator_dialog(self):
+        def visible_prompt():
+            for h in self.u.windows(self.process.pid, "#32770"):
+                if not self.u.lib.IsWindowVisible(h):
+                    continue
+                if "different version" in self.u.dialog_text(h):
+                    return h
+            return None
+        return self.wait_for(visible_prompt, 10)
+
+    def test_soft_validator_change_prompts_direct_and_keeps_partial_on_no(self):
+        for label, button in (("yes", 6), ("no", 7)):
+            with self.subTest(answer=label):
+                self.stop_app()
+                self.execute("DELETE FROM native_jobs")
+                self.execute("DELETE FROM native_segments")
+                _Handler.requests = []
+                _Handler.body = DATA
+                _Handler.etag = '"phase4-v1"'
+                job, target, partial, _ = self.add_segment_job(
+                    f"soft-{label}", f"soft-{label}.bin")
+                before = partial.read_bytes()
+                _Handler.etag = '"phase4-v2"'
+                self.launch(select_id=job)
+                self.u.lib.PostMessageW(self.window, 0x0111, 104, 0)  # ID_RESUME
+                dialog = self._soft_validator_dialog()
+                self.assertTrue(dialog, "soft validator confirmation did not appear")
+                text = self.u.dialog_text(dialog)
+                self.assertIn("resume this file", text)
+                self.assertIn("new version", text)
+                self.assertNotIn("can\u2019t resume", text)
+                self.click_dialog(dialog, button)
+                if label == "yes":
+                    self.assertTrue(self.wait_for(
+                        lambda: self.job(job).get("status") == "completed", 25),
+                        self.job(job))
+                    self.assertEqual(self.job(job).get("validator"), '"phase4-v2"')
+                    self.assertEqual(hashlib.sha256(target.read_bytes()).hexdigest(),
+                                     hashlib.sha256(DATA).hexdigest())
+                else:
+                    self.assertTrue(self.wait_for(
+                        lambda: self.job(job).get("status") == "error", 20),
+                        self.job(job))
+                    row = self.job(job)
+                    self.assertEqual(row["error_code"], "RESUME_UNSUPPORTED", row)
+                    self.assertIn("confirm", row["error_message"])
+                    self.assertEqual(row["validator"], '"phase4-v1"')
+                    self.assertEqual(partial.read_bytes(), before)
+                    self.assertFalse(target.exists())
+                self.exit_app()
+
+    def test_soft_validator_change_never_prompts_queue_job(self):
+        self.execute("INSERT OR REPLACE INTO native_queues"
+                     "(name,max_active,running,manual_stopped) VALUES('Default',1,0,0)")
+        job, target, partial, _ = self.add_segment_job(
+            "soft-queue", "soft-queue.bin", status="queued")
+        before = partial.read_bytes()
+        _Handler.etag = '"phase4-v2"'
+        self.launch()
+        self.u.lib.PostMessageW(self.window, 0x0111, 113, 0)  # Start queue
+        self.assertTrue(self.wait_for(
+            lambda: self.job(job).get("status") == "error", 25), self.job(job))
+        row = self.job(job)
+        self.assertEqual(row["error_code"], "RESUME_UNSUPPORTED", row)
+        self.assertIn("confirm", row["error_message"])
+        self.assertEqual(row["validator"], '"phase4-v1"')
+        self.assertEqual(partial.read_bytes(), before)
+        self.assertFalse(target.exists())
+        self.assertEqual(self.query("SELECT running FROM native_queues "
+                                    "WHERE name='Default'")[0][0], 1)
+        self.assertEqual([h for h in self.u.windows(self.process.pid, "#32770")
+                          if self.u.lib.IsWindowVisible(h)], [])
+        self.exit_app()
 
     def test_accept_ranges_header_alone_is_not_trusted(self):
         # /ignore sends Accept-Ranges: bytes yet ignores Range with 200; the

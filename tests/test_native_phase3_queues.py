@@ -31,6 +31,26 @@ class _Handler(BaseHTTPRequestHandler):
             self.send_header("Content-Length", "0")
             self.end_headers()
             return
+        if self.path.startswith("/missing"):
+            self.send_response(404)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        if self.path.startswith("/forbidden"):
+            self.send_response(403)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        if self.path.startswith("/ignore"):
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(DATA)))
+            self.send_header("ETag", '"phase3-v1"')
+            self.end_headers()
+            try:
+                self.wfile.write(DATA)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+            return
         match = re.fullmatch(r"bytes=(\d+)-(\d*)", self.headers.get("Range", ""))
         start, end = 0, len(DATA) - 1
         if match:
@@ -220,6 +240,42 @@ class SourceInvariantTests(unittest.TestCase):
         finish = finish[:finish.index("void exit_application(")]
         self.assertNotIn("native_queues SET running", finish)
         self.assertNotIn("apply_manual_queue_state", finish)
+
+    def test_assign_queue_is_transactional_and_unpauses_into_running_target(self):
+        assign = MAIN[MAIN.index("bool assign_queue("):]
+        assign = assign[:assign.index("bool request_start(")]
+        self.assertIn('BEGIN IMMEDIATE', assign)
+        self.assertIn("manual_stopped", assign)
+        self.assertIn("status='queued'", assign)
+        self.assertIn("pause_reason=''", assign)
+        self.assertIn("direct=0", assign)
+        self.assertIn('exec("COMMIT")', assign)
+        self.assertIn('exec("ROLLBACK")', assign)
+        delete = MAIN[MAIN.index("bool delete_queue("):]
+        delete = delete[:delete.index("bool reorder_jobs(")]
+        self.assertIn("manual_stopped", delete)
+        self.assertIn("status='queued'", delete)
+        self.assertIn("queue_position", delete)
+        sidebar = MAIN[MAIN.index("if (LOWORD(wparam) == ID_SIDEBAR_REMOVE_QUEUE)"):]
+        sidebar = sidebar[:sidebar.index("if (LOWORD(wparam) == ID_SIDEBAR_OPEN_PROJECT)")]
+        self.assertIn("advance_queue(app);", sidebar)
+        self.assertIn("delete_queue_from_ui", sidebar)
+
+    def test_terminal_failure_arms_queue_completion_after_retry_decision(self):
+        download = MAIN[MAIN.index("void download(App* app"):]
+        download = download[:download.index("bool App::start(")]
+        retry_at = download.index("db.record_retry(")
+        self.assertIn("arm_queue_completion(row.id)", download)
+        self.assertGreater(download.index("arm_queue_completion(row.id)"),
+                           retry_at)
+        self.assertNotIn("queue_drain_candidate", download)
+        finish = MAIN[MAIN.index("void run_pending_completion_action("):]
+        self.assertIn("queue_active_count", finish)
+        # Removal never arms a completion marker; pause paths never do either.
+        finish_removal = MAIN[MAIN.index("void finish_download_removals("):]
+        finish_removal = finish_removal[:finish_removal.index("void exit_application(")]
+        self.assertNotIn("queue_drain_candidate", finish_removal)
+        self.assertNotIn("arm_queue_completion", finish_removal)
 
     def test_silent_origins_balloon_and_progress(self):
         self.assertIn("run_origin TEXT NOT NULL DEFAULT ''", MAIN)
@@ -446,6 +502,69 @@ class Phase3ExecutableTests(unittest.TestCase):
         self.assertTrue(self.wait_for(lambda: self.queue_running("Default") == 0, 5))
         self.exit_app()
 
+    def list_count(self):
+        listing = self.u.lib.GetDlgItem(self.window_handle, 103)
+        if not listing:
+            return 0  # window found during WM_CREATE before children exist
+        return self.u.lib.SendMessageW(listing, 0x1004, 0, 0)
+
+    def select_indices(self, indices):
+        listing = self.u.lib.GetDlgItem(self.window_handle, 103)
+        self.assertTrue(listing, "download list missing")
+
+        class LVITEM(ctypes.Structure):
+            _fields_ = [
+                ("mask", wintypes.UINT),
+                ("iItem", ctypes.c_int),
+                ("iSubItem", ctypes.c_int),
+                ("state", wintypes.UINT),
+                ("stateMask", wintypes.UINT),
+                ("pszText", wintypes.LPWSTR),
+                ("cchTextMax", ctypes.c_int),
+                ("iImage", ctypes.c_int),
+                ("lParam", wintypes.LPARAM),
+            ]
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.OpenProcess.restype = wintypes.HANDLE
+        kernel32.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+        kernel32.VirtualAllocEx.restype = ctypes.c_void_p
+        kernel32.VirtualAllocEx.argtypes = (wintypes.HANDLE, ctypes.c_void_p,
+                                            ctypes.c_size_t, wintypes.DWORD,
+                                            wintypes.DWORD)
+        kernel32.WriteProcessMemory.argtypes = (wintypes.HANDLE, ctypes.c_void_p,
+                                                ctypes.c_void_p, ctypes.c_size_t,
+                                                ctypes.POINTER(ctypes.c_size_t))
+        kernel32.VirtualFreeEx.argtypes = (wintypes.HANDLE, ctypes.c_void_p,
+                                           ctypes.c_size_t, wintypes.DWORD)
+        process = kernel32.OpenProcess(0x0008 | 0x0010 | 0x0020, False,
+                                       self.process.pid)
+        self.assertTrue(process, "could not open preview process")
+        item = LVITEM()
+        item.mask = 0x0002  # LVIF_STATE
+        remote = kernel32.VirtualAllocEx(process, None, ctypes.sizeof(item),
+                                         0x3000, 0x04)
+        self.assertTrue(remote, "could not allocate remote LVITEM")
+        self.addCleanup(kernel32.CloseHandle, process)
+        self.addCleanup(kernel32.VirtualFreeEx, process, remote, 0, 0x8000)
+        def set_state(index, state):
+            item.iItem = index
+            item.state = state
+            item.stateMask = 0x0003  # LVIS_FOCUSED | LVIS_SELECTED
+            written = ctypes.c_size_t()
+            self.assertTrue(kernel32.WriteProcessMemory(
+                process, remote, ctypes.byref(item), ctypes.sizeof(item),
+                ctypes.byref(written)))
+            # LVM_SETITEMSTATE takes the item index in wParam; the LVITEM
+            # pointer in lParam carries the state/stateMask.
+            self.u.lib.SendMessageW(listing, 0x102B, index, remote)
+        for index in range(self.list_count()):
+            set_state(index, 0)
+        for index in indices:
+            set_state(index, 0x0003)
+        selected = self.u.lib.SendMessageW(listing, 0x1032, 0, 0)
+        self.assertEqual(selected, len(indices), "selection count mismatch")
+
     def _edit_text(self, hwnd):
         n = self.u.lib.SendMessageW(hwnd, 0x000E, 0, 0)  # WM_GETTEXTLENGTH
         buf = ctypes.create_unicode_buffer(n + 1)
@@ -540,6 +659,263 @@ class Phase3ExecutableTests(unittest.TestCase):
         self.process = None
         self.assertEqual(self.queue_running("Default"), 1)
         self.assertEqual(self.job(left)["status"], "error")
+
+    def test_paused_jobs_move_to_running_queue_at_bottom_as_silent_queue_jobs(self):
+        _Handler.gate = threading.Event()
+        _Handler.requests = []
+        self.execute("INSERT OR REPLACE INTO native_queues"
+                     "(name,max_active,running,manual_stopped) VALUES('Default',1,0,0)")
+        self.execute("INSERT OR REPLACE INTO native_queues"
+                     "(name,max_active,running,manual_stopped) VALUES('Night',2,0,0)")
+        ahead = self.add_job("ahead.bin", url_name="gate-ahead.bin")
+        self.execute("UPDATE native_jobs SET queue_position=5 WHERE id=?", (ahead,))
+        first = self.add_job("paused-one.bin", queue="Night", status="paused")
+        second = self.add_job("paused-two.bin", queue="Night", status="paused")
+        self.execute("UPDATE native_jobs SET queue_position=0,pause_reason='user',"
+                     "retry_count=2,next_retry_at=99,resume_override=1,direct=1 "
+                     "WHERE id=?", (first,))
+        self.execute("UPDATE native_jobs SET queue_position=1,pause_reason='user',"
+                     "direct=1 WHERE id=?", (second,))
+        self.tray_log.write_text("", encoding="utf-8")
+        self.launch()
+        self.assertTrue(self.wait_for(lambda: self.list_count() == 3, 8))
+        self.u.lib.PostMessageW(self.window_handle, 0x0111, 113, 0)  # Start Default
+        self.assertTrue(self.wait_for(
+            lambda: self.job(ahead).get("status") == "downloading", 20),
+            self.job(ahead))
+        self.assertEqual(self.queue_running("Default"), 1)
+        # Both paused Night members are selected and moved to running Default.
+        self.select_indices([1, 2])
+        _Handler.requests.clear()
+        self.u.lib.PostMessageW(self.window_handle, 0x0111, 182, 0)  # queue 0 Default
+        self.assertTrue(self.wait_for(
+            lambda: self.job(first).get("status") == "queued" and
+            self.job(second).get("status") == "queued", 10),
+            (self.job(first), self.job(second)))
+        one, two = self.job(first), self.job(second)
+        ahead_position = self.job(ahead)["queue_position"]
+        self.assertEqual((one["queue"], one["direct"], one["pause_reason"]),
+                         ("Default", 0, ""), one)
+        self.assertEqual((two["queue"], two["direct"], two["pause_reason"]),
+                         ("Default", 0, ""), two)
+        self.assertEqual(one["resume_override"], 0)
+        self.assertEqual(one["retry_count"], 0)
+        self.assertEqual(one["next_retry_at"], 0)
+        self.assertEqual(one["queue_position"], ahead_position + 1, one)
+        self.assertEqual(two["queue_position"], ahead_position + 2, two)
+        # The gate still holds the one active slot; release it and both run.
+        _Handler.gate.set()
+        self.assertTrue(self.wait_for(
+            lambda: self.job(ahead).get("status") == "completed", 20))
+        self.assertTrue(self.wait_for(
+            lambda: self.job(first).get("status") == "completed" and
+            self.job(second).get("status") == "completed", 30),
+            (self.job(first), self.job(second)))
+        self.assertTrue((self.downloads / "paused-one.bin").exists())
+        self.assertTrue((self.downloads / "paused-two.bin").exists())
+        time.sleep(.4)
+        self.assertFalse(any(c in ("MyDMNativeDone", "#32770")
+                             for c in self.u.visible_windows(self.process.pid)))
+        notifications = [l for l in self.tray_lines()
+                         if l.startswith(("notify ", "window "))]
+        self.assertFalse(any("paused-one.bin" in l or "paused-two.bin" in l
+                             for l in notifications), notifications)
+        self.exit_app()
+
+    def test_paused_stopped_same_queue_and_error_assignments_stay_put(self):
+        self.execute("INSERT OR REPLACE INTO native_queues"
+                     "(name,max_active,running,manual_stopped) VALUES('Default',2,0,0)")
+        self.execute("INSERT OR REPLACE INTO native_queues"
+                     "(name,max_active,running,manual_stopped) VALUES('Night',2,0,0)")
+        paused = self.add_job("stopped-target.bin", queue="Night", status="paused")
+        error = self.add_job("error-target.bin", queue="Night", status="error")
+        self.execute("UPDATE native_jobs SET error_code='NEEDS_REFRESH',"
+                     "error_message='HTTP 403',pause_reason='' WHERE id=?", (error,))
+        self.launch()
+        self.assertTrue(self.wait_for(lambda: self.list_count() == 2, 8))
+        self.select_indices([0])
+        self.u.lib.PostMessageW(self.window_handle, 0x0111, 113, 0)  # Start Default
+        self.assertTrue(self.wait_for(lambda: self.queue_running("Default") == 1, 8))
+        _Handler.requests.clear()
+        # Paused member assigned to the stopped Night queue stays paused.
+        self.u.lib.PostMessageW(self.window_handle, 0x0111, 183, 0)  # queue 1 Night
+        time.sleep(.8)
+        row = self.job(paused)
+        self.assertEqual((row["queue"], row["status"]), ("Night", "paused"), row)
+        self.assertEqual(_Handler.requests, [])
+        # Error member assigned to running Default stays an error, never starts.
+        self.select_indices([1])
+        self.u.lib.PostMessageW(self.window_handle, 0x0111, 182, 0)  # Default
+        time.sleep(.8)
+        row = self.job(error)
+        self.assertEqual((row["queue"], row["status"], row["error_code"]),
+                         ("Default", "error", "NEEDS_REFRESH"), row)
+        self.assertEqual(_Handler.requests, [])
+        # Inserting a paused member directly into the already-running Default
+        # and reassigning it to Default must not unpause it.
+        same = self.add_job("same-queue.bin", queue="Default", status="paused")
+        self.execute("UPDATE native_jobs SET pause_reason='user' WHERE id=?", (same,))
+        self.u.lib.PostMessageW(self.window_handle, 0x8001, 0, 0)
+        self.assertTrue(self.wait_for(lambda: self.list_count() == 3, 8))
+        self.select_indices([2])
+        self.u.lib.PostMessageW(self.window_handle, 0x0111, 182, 0)  # Default
+        time.sleep(.8)
+        row = self.job(same)
+        self.assertEqual((row["queue"], row["status"], row["pause_reason"]),
+                         ("Default", "paused", "user"), row)
+        self.assertEqual(_Handler.requests, [])
+        self.exit_app()
+
+    def test_remove_from_queue_moves_paused_to_running_default_silently(self):
+        self.execute("INSERT OR REPLACE INTO native_queues"
+                     "(name,max_active,running,manual_stopped) VALUES('Default',2,0,0)")
+        self.execute("INSERT OR REPLACE INTO native_queues"
+                     "(name,max_active,running,manual_stopped) VALUES('Night',2,0,0)")
+        job = self.add_job("to-default.bin", queue="Night", status="paused")
+        target = self.downloads / "to-default.bin"
+        self.tray_log.write_text("", encoding="utf-8")
+        self.launch()
+        self.assertTrue(self.wait_for(lambda: self.list_count() == 1, 8))
+        self.select_indices([0])
+        self.u.lib.PostMessageW(self.window_handle, 0x0111, 113, 0)  # Start Default
+        self.assertTrue(self.wait_for(lambda: self.queue_running("Default") == 1, 8))
+        self.u.lib.PostMessageW(self.window_handle, 0x0111, 216, 0)  # Remove from queue
+        self.assertTrue(self.wait_for(
+            lambda: self.job(job).get("status") == "completed", 25),
+            self.job(job))
+        row = self.job(job)
+        self.assertEqual(row["queue"], "")
+        self.assertEqual(row["direct"], 0, row)
+        self.assertEqual(read_shared(target), DATA)
+        time.sleep(.4)
+        self.assertFalse(any(c in ("MyDMNativeDone", "#32770")
+                             for c in self.u.visible_windows(self.process.pid)))
+        notifications = [l for l in self.tray_lines()
+                         if l.startswith(("notify ", "window "))]
+        self.assertFalse(any("to-default.bin" in l for l in notifications),
+                         notifications)
+        self.exit_app()
+
+    def test_new_queue_keeps_selected_paused_job_paused(self):
+        self.execute("INSERT OR REPLACE INTO native_queues"
+                     "(name,max_active,running,manual_stopped) VALUES('Default',2,0,0)")
+        job = self.add_job("new-queue.bin", status="paused")
+        self.launch()
+        self.assertTrue(self.wait_for(lambda: self.list_count() == 1, 8))
+        self.select_indices([0])
+        self.u.lib.PostMessageW(self.window_handle, 0x0111, 180, 0)  # New queue
+        self.assertTrue(self.wait_for(
+            lambda: self.job(job).get("queue") == "Queue 2", 8),
+            self.job(job))
+        time.sleep(.8)
+        row = self.job(job)
+        self.assertEqual(row["status"], "paused", row)
+        self.assertEqual(self.queue_running("Queue 2"), 0)
+        self.assertEqual(_Handler.requests, [])
+        self.exit_app()
+
+    def test_queue_completion_action_fires_on_terminal_failure_states(self):
+        cases = [
+            ("http-fatal", "missing.bin", "error", "HTTP_FATAL", None, 0),
+            ("needs-refresh", "forbidden.bin", "error", "NEEDS_REFRESH", None, 0),
+            ("retries-used-up", "bad.bin", "error", "HTTP_RETRYABLE", None, 1),
+            ("resume-unsupported", "ignore.bin", "error", "RESUME_UNSUPPORTED", "partial", 0),
+        ]
+        for label, name, final_status, error_code, extra, max_retries in cases:
+            with self.subTest(case=label):
+                self.stop_app()
+                self.execute("DELETE FROM native_jobs")
+                self.execute("DELETE FROM native_segments")
+                self.execute("DELETE FROM native_settings WHERE key='queue_drain_candidate'")
+                self.execute("INSERT OR REPLACE INTO native_queues"
+                             "(name,max_active,running,manual_stopped,max_retries,"
+                             "limit_retries,schedule_json) VALUES('Default',1,0,0,?,1,?)",
+                             (max_retries, json.dumps({"enabled": False,
+                                                       "exit_when_done": True})))
+                if extra == "partial":
+                    target = self.downloads / name
+                    partial = pathlib.Path(str(target) + ".part")
+                    partial.write_bytes(DATA[:4096])
+                    self.execute(
+                        "INSERT INTO native_jobs(url,filename,path,status,origin,"
+                        "queue,validator,size,done) "
+                        "VALUES(?,?,?,'queued','manual','Default',?,?,?)",
+                        (self.url("ignore-" + name), name, str(target),
+                         '"phase3-v1"', len(DATA), 4096))
+                    job = self.query("SELECT id FROM native_jobs WHERE filename=?",
+                                     (name,))[0][0]
+                else:
+                    job = self.add_job(name)
+                self.launch()
+                self.u.lib.PostMessageW(self.window_handle, 0x0111, 113, 0)  # Start
+                if label == "retries-used-up":
+                    self.assertTrue(self.wait_for(
+                        lambda: self.job(job).get("status") == "queued" and
+                        self.job(job).get("retry_count") == 1, 20),
+                        self.job(job))
+                    self.execute("UPDATE native_jobs SET next_retry_at=0 WHERE id=?",
+                                 (job,))
+                    self.u.lib.PostMessageW(self.window_handle, 0x8001, 0, 0)
+                self.assertTrue(self.wait_for(
+                    lambda: self.job(job).get("status") == final_status, 25),
+                    self.job(job))
+                self.assertEqual(self.job(job).get("error_code"), error_code,
+                                 self.job(job))
+                self.assertTrue(self.wait_for(
+                    lambda: self.process.poll() is not None, 12),
+                    f"completion action did not fire for {label}: {self.job(job)}")
+                self.assertEqual(self.process.returncode, 0)
+                self.process = None
+                self.assertEqual(self.queue_running("Default"), 1)
+                if extra == "partial":
+                    self.assertEqual(partial.read_bytes(), DATA[:4096])
+
+    def test_pausing_or_removing_jobs_never_fires_completion_action(self):
+        for label in ("pause", "remove"):
+            with self.subTest(action=label):
+                self.stop_app()
+                self.execute("DELETE FROM native_jobs")
+                self.execute("DELETE FROM native_segments")
+                self.execute("DELETE FROM native_settings WHERE key='queue_drain_candidate'")
+                _Handler.gate = threading.Event()
+                self.execute("INSERT OR REPLACE INTO native_queues"
+                             "(name,max_active,running,manual_stopped,schedule_json) "
+                             "VALUES('Default',1,0,0,?)",
+                             (json.dumps({"enabled": False,
+                                          "exit_when_done": True}),))
+                job = self.add_job(f"gate-{label}.bin",
+                                   url_name=f"gate-{label}.bin")
+                target = self.downloads / f"gate-{label}.bin"
+                self.launch()
+                self.assertTrue(self.wait_for(lambda: self.list_count() == 1, 8))
+                self.select_indices([0])
+                self.u.lib.PostMessageW(self.window_handle, 0x0111, 113, 0)
+                self.assertTrue(self.wait_for(
+                    lambda: self.job(job).get("status") == "downloading", 20),
+                    self.job(job))
+                if label == "pause":
+                    self.u.lib.PostMessageW(self.window_handle, 0x0111, 105, 0)
+                    self.assertTrue(self.wait_for(
+                        lambda: self.job(job).get("status") == "paused", 15),
+                        self.job(job))
+                else:
+                    self.u.lib.PostMessageW(self.window_handle, 0x0111, 111, 0)
+                    dialog = self.wait_for(lambda: self.u.find_class(
+                        self.process.pid, "MyDMNativeRemoveConfirm", 2), 8)
+                    self.assertTrue(dialog, "remove confirmation did not appear")
+                    button = self.u.lib.GetDlgItem(dialog, 502)
+                    self.assertTrue(button, "remove Yes button missing")
+                    self.u.lib.PostMessageW(button, 0x00F5, 0, 0)  # BM_CLICK
+                    self.assertTrue(self.wait_for(
+                        lambda: not self.query("SELECT id FROM native_jobs WHERE id=?",
+                                               (job,)), 15),
+                        "job was not removed")
+                _Handler.gate.set()
+                time.sleep(3.0)
+                self.assertIsNone(self.process.poll(),
+                                  "completion action fired after " + label)
+                self.assertFalse(target.exists())
+                self.exit_app()
 
     def test_retry_limit_exhaustion_unlimited_and_start_reset(self):
         self.execute("INSERT OR REPLACE INTO native_queues"

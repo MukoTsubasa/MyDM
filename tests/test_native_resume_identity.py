@@ -161,8 +161,8 @@ class ResumeIdentityTests(unittest.TestCase):
         return hashlib.sha256(target.read_bytes()).hexdigest() == \
             hashlib.sha256(self.server.body).hexdigest()
 
-    def test_flapping_validator_resumes_and_completes(self):
-        job, target, _ = self.add_job()
+    def test_flapping_validator_requires_confirmation_and_keeps_partial(self):
+        job, target, partial = self.add_job()
         with self.server.lock:
             baseline = self.server.served
         proc = subprocess.Popen((str(EXE), "--resume", str(job), str(self.db)),
@@ -174,13 +174,22 @@ class ResumeIdentityTests(unittest.TestCase):
         finally:
             proc.wait(timeout=20)
         self.assertEqual(self.invoke("--recover").returncode, 0)
+        before = partial.read_bytes()
+        self.assertTrue(before)
+        saved_validator = self.job(job)["validator"]
         # Every later answer claims a different version tag for the same bytes.
+        # The sample matches, but a CLI run has no prompt to approve adopting
+        # the new validator, so the partial is preserved and the reason recorded.
         self.server.flap = True
         result = self.invoke("--resume", job)
         row = self.job(job)
-        self.assertEqual(result.returncode, 0, f"{result.stderr!r} {dict(row)}")
-        self.assertEqual(row["status"], "completed", dict(row))
-        self.assertTrue(self.hash_ok(target))
+        self.assertEqual(result.returncode, 4, f"{result.stderr!r} {dict(row)}")
+        self.assertEqual(row["status"], "error", dict(row))
+        self.assertEqual(row["error_code"], "RESUME_UNSUPPORTED", dict(row))
+        self.assertIn("confirm", row["error_message"])
+        self.assertEqual(row["validator"], saved_validator)
+        self.assertEqual(partial.read_bytes(), before)
+        self.assertFalse(target.exists())
 
     def test_etag_flap_with_stable_last_modified_skips_sampling(self):
         # A modern row already stores Last-Modified: edges disagreeing on the
@@ -199,20 +208,25 @@ class ResumeIdentityTests(unittest.TestCase):
         self.assertEqual(self.server.if_range_requests, 0)
         self.assertGreater(self.server.plain_nonzero, 0)
 
-    def test_last_modified_differs_same_bytes_samples_and_adopts(self):
-        job, target, _ = self.add_job(
-            done=256 * 1024, validator=self.server.saved_stamp,
+    def test_last_modified_differs_same_bytes_asks_and_cli_refuses(self):
+        old_stamp = self.server.saved_stamp
+        job, target, partial = self.add_job(
+            done=256 * 1024, validator=old_stamp,
             segments=((0, 0, SIZE // 2 - 1, 256 * 1024),
                       (1, SIZE // 2, SIZE - 1, SIZE // 2)))
+        before = partial.read_bytes()
         changed_stamp = "Thu, 19 Nov 2026 23:41:52 GMT"
         self.server.saved_stamp = changed_stamp
         result = self.invoke("--resume", job)
         row = self.job(job)
-        self.assertEqual(result.returncode, 0, f"{result.stderr!r} {dict(row)}")
-        self.assertEqual(row["status"], "completed", dict(row))
-        self.assertTrue(self.hash_ok(target))
+        self.assertEqual(result.returncode, 4, f"{result.stderr!r} {dict(row)}")
+        self.assertEqual(row["status"], "error", dict(row))
+        self.assertEqual(row["error_code"], "RESUME_UNSUPPORTED", dict(row))
+        self.assertIn("confirm", row["error_message"])
         self.assertGreater(self.server.plain_nonzero, 0)  # sampling was used
-        self.assertEqual(row["validator"], changed_stamp)
+        self.assertEqual(row["validator"], old_stamp)
+        self.assertEqual(partial.read_bytes(), before)
+        self.assertFalse(target.exists())
 
     def test_real_change_same_size_fails_sampling(self):
         job, target, partial = self.add_job(
@@ -231,8 +245,10 @@ class ResumeIdentityTests(unittest.TestCase):
 
     def test_transient_probe_failure_is_retried(self):
         self.server.fail_once = True
+        # Store the stable Last-Modified identity the server advertises so
+        # this scenario exercises the 429 retry without a validator change.
         job, target, _ = self.add_job(
-            done=256 * 1024, validator=ETAG,
+            done=256 * 1024, validator=self.server.saved_stamp,
             segments=((0, 0, SIZE // 2 - 1, 256 * 1024),
                       (1, SIZE // 2, SIZE - 1, SIZE // 2)))
         result = self.invoke("--resume", job)
@@ -242,15 +258,20 @@ class ResumeIdentityTests(unittest.TestCase):
         self.assertTrue(self.hash_ok(target))
 
     def test_synthetic_saved_validator_vs_real_fresh(self):
-        job, target, _ = self.add_job(
+        job, target, partial = self.add_job(
             done=256 * 1024, validator=f"size:{SIZE}",
             segments=((0, 0, SIZE // 2 - 1, 256 * 1024),
                       (1, SIZE // 2, SIZE - 1, SIZE // 2)))
+        before = partial.read_bytes()
         result = self.invoke("--resume", job)
         row = self.job(job)
-        self.assertEqual(result.returncode, 0, f"{result.stderr!r} {dict(row)}")
-        self.assertEqual(row["status"], "completed", dict(row))
-        self.assertTrue(self.hash_ok(target))
+        self.assertEqual(result.returncode, 4, f"{result.stderr!r} {dict(row)}")
+        self.assertEqual(row["status"], "error", dict(row))
+        self.assertEqual(row["error_code"], "RESUME_UNSUPPORTED", dict(row))
+        self.assertIn("confirm", row["error_message"])
+        self.assertEqual(row["validator"], f"size:{SIZE}")
+        self.assertEqual(partial.read_bytes(), before)
+        self.assertFalse(target.exists())
 
     def test_range_ignoring_source_is_unverifiable(self):
         self.server.ignore_range = True

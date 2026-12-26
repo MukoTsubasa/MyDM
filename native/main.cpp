@@ -1086,6 +1086,31 @@ public:
         sql.sqlite3_finalize(st);
         return found;
     }
+    // A queue-level completion action must still arm when the last pending
+    // job finishes as a terminal failure (failed, retries used up, needs
+    // refresh, resume unsupported). Called after the retry decision so a
+    // transient failure that is immediately put back on the retry queue never
+    // writes the marker. Compare-and-delete consumption and the busy re-check
+    // in the timer keep the action pending until nothing active is left.
+    bool arm_queue_completion(long long id) {
+        if (!db) return false;
+        if (!exec("BEGIN IMMEDIATE")) return false;
+        std::wstring queue;
+        sqlite3_stmt* read = nullptr;
+        bool ok = sql.sqlite3_prepare_v2(db,
+            "SELECT queue FROM native_jobs WHERE id=? AND status='error'",
+            -1, &read, nullptr) == SQLITE_OK;
+        if (ok) {
+            sql.sqlite3_bind_int64(read, 1, id);
+            if (sql.sqlite3_step(read) == SQLITE_ROW)
+                queue = wide(text(read, 0));
+        }
+        if (read) sql.sqlite3_finalize(read);
+        if (ok && !queue.empty() && queue_has_completion_action(queue))
+            ok = set_setting("queue_drain_candidate", queue);
+        if (!ok || !exec("COMMIT")) { exec("ROLLBACK"); return false; }
+        return true;
+    }
     enum class UrlSource { local_edit, browser };
     bool update_url(long long id, const std::wstring& url,
                     const std::wstring& headers, UrlSource source) {
@@ -1990,19 +2015,52 @@ public:
     }
     bool assign_queue(long long id, const std::wstring& name) {
         if (!db || name.empty()) return false;
+        if (!exec("BEGIN IMMEDIATE")) return false;
+        Row before = find(id);
+        if (before.id != id) { exec("ROLLBACK"); return false; }
+        bool target_running = false;
+        {
+            sqlite3_stmt* q = nullptr;
+            if (sql.sqlite3_prepare_v2(db,
+                    "SELECT running,manual_stopped,enabled FROM native_queues "
+                    "WHERE name=?", -1, &q, nullptr) == SQLITE_OK) {
+                bind_text_value(q, 1, utf8(name));
+                if (sql.sqlite3_step(q) == SQLITE_ROW)
+                    target_running =
+                        sql.sqlite3_column_int64(q, 0) != 0 &&
+                        sql.sqlite3_column_int64(q, 1) == 0 &&
+                        sql.sqlite3_column_int64(q, 2) != 0;
+                sql.sqlite3_finalize(q);
+            }
+        }
+        // Moving a paused incomplete job into an effectively running queue
+        // admits it to that queue in the same transaction as the move. The
+        // status change, tail position and queue-origin marker commit or roll
+        // back together; errors and same-queue reassignment never start it.
+        const bool start_paused = before.queue != name &&
+            before.status == L"paused" && target_running;
         sqlite3_stmt* st = nullptr;
-        if (sql.sqlite3_prepare_v2(db,
-                "UPDATE native_jobs SET queue=?1,resume_override=0,"
-                "direct=CASE WHEN ?1='Default' THEN direct ELSE 0 END,"
-                "queue_position=COALESCE((SELECT MAX(queue_position) "
-                "FROM native_jobs WHERE queue=?1 AND status!='completed'),-1)+1 "
-                "WHERE id=?2", -1,
-                &st, nullptr) != SQLITE_OK) return false;
-        bind_text_value(st, 1, utf8(name));
-        sql.sqlite3_bind_int64(st, 2, id);
-        bool ok = sql.sqlite3_step(st) == SQLITE_DONE;
-        sql.sqlite3_finalize(st);
-        return ok;
+        const char* sql_text = start_paused
+            ? "UPDATE native_jobs SET queue=?1,resume_override=0,direct=0,"
+              "queue_position=COALESCE((SELECT MAX(queue_position) "
+              "FROM native_jobs WHERE queue=?1 AND status!='completed'),-1)+1,"
+              "status='queued',pause_reason='',error_message='',error_code='',"
+              "retry_count=0,next_retry_at=0 WHERE id=?2"
+            : "UPDATE native_jobs SET queue=?1,resume_override=0,"
+              "direct=CASE WHEN ?1='Default' THEN direct ELSE 0 END,"
+              "queue_position=COALESCE((SELECT MAX(queue_position) "
+              "FROM native_jobs WHERE queue=?1 AND status!='completed'),-1)+1 "
+              "WHERE id=?2";
+        bool ok = sql.sqlite3_prepare_v2(db, sql_text, -1, &st, nullptr) ==
+                  SQLITE_OK;
+        if (ok) {
+            bind_text_value(st, 1, utf8(name));
+            sql.sqlite3_bind_int64(st, 2, id);
+            ok = sql.sqlite3_step(st) == SQLITE_DONE;
+        }
+        if (st) sql.sqlite3_finalize(st);
+        if (!ok || !exec("COMMIT")) { exec("ROLLBACK"); return false; }
+        return true;
     }
     // Selective Start is a queue request, not an unrestricted worker launch:
     // claim only this job. A stopped queue remains stopped; the UI keeps a
@@ -3380,8 +3438,10 @@ public:
         return true;
     }
     // delete_queue(name, move_to): move_to non-empty moves members there
-    // (fresh positions at the target tail); empty leaves them paused and
-    // unassigned (empty queue, no position or resume override).
+    // (fresh distinct positions at the target tail); empty leaves them paused
+    // and unassigned (empty queue, no position or resume override). Moving a
+    // paused member into an effectively running target admits it there in the
+    // same transaction, just like assign_queue.
     bool delete_queue(const std::wstring& name,
                       const std::wstring& move_to) {
         if (!db || name.empty() || name == L"Default") return false;
@@ -3389,36 +3449,95 @@ public:
         bool ok = true;
         sqlite3_stmt* st = nullptr;
         const auto& target = move_to;
+        bool target_running = false;
         if (!move_to.empty()) {
             if (sql.sqlite3_prepare_v2(db,
                     "INSERT OR IGNORE INTO native_queues(name,max_active,running) "
                     "VALUES(?1,3,0)", -1, &st, nullptr) == SQLITE_OK) {
                 bind_text_value(st, 1, utf8(target));
-                sql.sqlite3_step(st);
+                ok = sql.sqlite3_step(st) == SQLITE_DONE;
+            } else {
+                ok = false;
+            }
+            if (st) sql.sqlite3_finalize(st);
+            st = nullptr;
+            if (ok && sql.sqlite3_prepare_v2(db,
+                    "SELECT running,manual_stopped,enabled FROM native_queues "
+                    "WHERE name=?", -1, &st, nullptr) == SQLITE_OK) {
+                bind_text_value(st, 1, utf8(target));
+                if (sql.sqlite3_step(st) == SQLITE_ROW)
+                    target_running =
+                        sql.sqlite3_column_int64(st, 0) != 0 &&
+                        sql.sqlite3_column_int64(st, 1) == 0 &&
+                        sql.sqlite3_column_int64(st, 2) != 0;
             }
             if (st) sql.sqlite3_finalize(st);
             st = nullptr;
         }
-        std::string members_sql =
-            "UPDATE native_jobs SET queue=?1,resume_override=0,"
-            + std::string(move_to.empty()
-                ? "status=CASE WHEN status='queued' THEN 'paused' ELSE status END,"
+        struct Member { long long id; std::wstring status; };
+        std::vector<Member> members;
+        if (ok && sql.sqlite3_prepare_v2(db,
+                "SELECT id,status FROM native_jobs WHERE queue=? "
+                "ORDER BY CASE WHEN queue_position IS NULL "
+                "THEN 9223372036854775807 ELSE queue_position END,id",
+                -1, &st, nullptr) == SQLITE_OK) {
+            bind_text_value(st, 1, utf8(name));
+            while (sql.sqlite3_step(st) == SQLITE_ROW)
+                members.push_back({sql.sqlite3_column_int64(st, 0),
+                                   wide(text(st, 1))});
+            if (st) sql.sqlite3_finalize(st);
+            st = nullptr;
+        } else {
+            ok = false;
+        }
+        long long next_position = 0;
+        if (ok && !move_to.empty()) {
+            if (sql.sqlite3_prepare_v2(db,
+                    "SELECT COALESCE(MAX(queue_position),-1) FROM native_jobs "
+                    "WHERE queue=? AND status!='completed'", -1, &st, nullptr) ==
+                SQLITE_OK) {
+                bind_text_value(st, 1, utf8(target));
+                if (sql.sqlite3_step(st) == SQLITE_ROW)
+                    next_position = sql.sqlite3_column_int64(st, 0) + 1;
+                sql.sqlite3_finalize(st);
+                st = nullptr;
+            } else {
+                ok = false;
+            }
+        }
+        for (const Member& member : members) {
+            if (!ok) break;
+            const bool admit = !move_to.empty() && target_running &&
+                               member.status == L"paused";
+            sqlite3_stmt* update = nullptr;
+            const char* sql_text = move_to.empty()
+                ? "UPDATE native_jobs SET queue='',resume_override=0,"
+                  "status=CASE WHEN status='queued' THEN 'paused' ELSE status END,"
                   "pause_reason=CASE WHEN status='queued' THEN 'queue' ELSE pause_reason END,"
                   "error_message=CASE WHEN status='queued' THEN '' ELSE error_message END,"
                   "error_code=CASE WHEN status='queued' THEN '' ELSE error_code END,"
-                  "queue_position=NULL "
-                : "queue_position=COALESCE((SELECT MAX(queue_position) FROM native_jobs "
-                  "WHERE queue=?1 AND status!='completed'),-1)+1 ")
-            + "WHERE queue=?2";
-        if (ok) ok = sql.sqlite3_prepare_v2(db, members_sql.c_str(),
-            -1, &st, nullptr) == SQLITE_OK;
-        if (ok) {
-            bind_text_value(st, 1, utf8(target));
-            bind_text_value(st, 2, utf8(name));
-            ok = sql.sqlite3_step(st) == SQLITE_DONE;
+                  "queue_position=NULL WHERE id=?"
+                : admit
+                    ? "UPDATE native_jobs SET queue=?1,resume_override=0,direct=0,"
+                      "status='queued',pause_reason='',error_message='',error_code='',"
+                      "retry_count=0,next_retry_at=0,queue_position=?3 WHERE id=?2"
+                    : "UPDATE native_jobs SET queue=?1,resume_override=0,"
+                      "queue_position=?3 WHERE id=?2";
+            ok = sql.sqlite3_prepare_v2(db, sql_text, -1, &update, nullptr) ==
+                 SQLITE_OK;
+            if (ok) {
+                if (move_to.empty()) {
+                    sql.sqlite3_bind_int64(update, 1, member.id);
+                } else {
+                    bind_text_value(update, 1, utf8(target));
+                    sql.sqlite3_bind_int64(update, 2, member.id);
+                    sql.sqlite3_bind_int64(update, 3, next_position);
+                    ++next_position;
+                }
+                ok = sql.sqlite3_step(update) == SQLITE_DONE;
+            }
+            if (update) sql.sqlite3_finalize(update);
         }
-        if (st) sql.sqlite3_finalize(st);
-        st = nullptr;
         if (ok) ok = sql.sqlite3_prepare_v2(db,
             "DELETE FROM native_queues WHERE name=? AND name!='Default'",
             -1, &st, nullptr) == SQLITE_OK;
@@ -4203,6 +4322,7 @@ void progress_cancel(void* ctx, const std::string& task_id);
 // One-time terminal-error presentation (Python _show_download_error).
 void show_download_error(App* app, const Row& row);
 void present_resume_prompts(App* app);
+void cancel_pending_completion(App* app);
 
 // S6 sync checks run on detached workers (Python daemon threads): the set
 // prevents two checks of the same job. Shared ownership keeps it alive even
@@ -4707,6 +4827,7 @@ struct App {
         bool prompted = false;
         bool answered = false;
         bool approved = false;
+        bool validator_change = false;
         long long saved_bytes = 0;
     };
     std::mutex resume_prompt_mutex;
@@ -7719,14 +7840,26 @@ std::wstring resume_restart_prompt_text(long long saved_bytes) {
            L"the beginning? You will lose " + std::wstring(number) + L" MB.";
 }
 
+// Prompt body for a byte-verified sample whose fresh validator differs from
+// the saved one. The saved partial is kept; Yes adopts the confirmed version
+// and continues from the current offsets, No/Cancel keeps the partial and
+// records why it could not resume.
+std::wstring resume_validator_prompt_text() {
+    return L"The server reports a different version for this file, but the "
+           L"bytes already downloaded match the new version. Do you want to "
+           L"resume this file from where it stopped using the new version?";
+}
+
 enum class ResumeResetApproval { approved, denied, stopped };
 
 // Called by worker threads only (never by queue-started/scheduled runs).
 // Queue/scheduled origins are silent and immediately return denied so the
-// caller records RESUME_UNSUPPORTED with the partial untouched.
+// caller records RESUME_UNSUPPORTED with the partial untouched. A verified
+// byte sample that merely needs a new validator uses the distinct
+// validator_change prompt; approval adopts that validator before resuming.
 ResumeResetApproval request_resume_reset_approval(
         App* app, long long id, long long saved_bytes,
-        std::atomic<bool>& stop) {
+        std::atomic<bool>& stop, bool validator_change = false) {
     if (!app || !app->window || app->shutdown || saved_bytes <= 0)
         return ResumeResetApproval::denied;
     {
@@ -7743,6 +7876,7 @@ ResumeResetApproval request_resume_reset_approval(
         state.prompted = false;
         state.answered = false;
         state.approved = false;
+        state.validator_change = validator_change;
         state.saved_bytes = saved_bytes;
     }
     app->post_updated(true);
@@ -7768,20 +7902,23 @@ ResumeResetApproval request_resume_reset_approval(
 void present_resume_prompts(App* app) {
     if (!app || !app->window || app->shutdown) return;
     for (;;) {
-        struct Ask { long long id; long long saved_bytes; };
+        struct Ask { long long id; long long saved_bytes; bool validator_change; };
         std::vector<Ask> asks;
         {
             std::lock_guard<std::mutex> lock(app->resume_prompt_mutex);
             for (auto& [id, state] : app->resume_prompts)
                 if (state.pending && !state.prompted) {
                     state.prompted = true;
-                    asks.push_back({id, state.saved_bytes});
+                    asks.push_back({id, state.saved_bytes,
+                                    state.validator_change});
                 }
         }
         if (asks.empty()) return;
         for (const Ask& ask : asks) {
             if (app->shutdown || !IsWindow(app->window)) return;
-            std::wstring body = resume_restart_prompt_text(ask.saved_bytes);
+            std::wstring body = ask.validator_change
+                ? resume_validator_prompt_text()
+                : resume_restart_prompt_text(ask.saved_bytes);
             int answer = MessageBoxW(app->window, body.c_str(), L"MyDM",
                 MB_YESNOCANCEL | MB_ICONWARNING | MB_DEFBUTTON2);
             {
@@ -8430,13 +8567,30 @@ SegmentResult transfer_segment(App* app, Row row, Segment part,
                         }
                         if (verdict == SampleVerdict::verified &&
                             !mirror.empty()) {
-                            std::wstring adopted = mirror;
-                            if (db.update(row.id, "downloading", row.done,
-                                          row.size, &adopted)) {
+                            // A verified sample still never changes the saved
+                            // validator silently: a direct run asks first,
+                            // while queue/scheduled/CLI runs keep the partial
+                            // and record why they could not resume.
+                            const ResumeResetApproval approval =
+                                request_resume_reset_approval(
+                                    app, row.id, row.done, stop, true);
+                            if (approval == ResumeResetApproval::approved) {
+                                std::wstring adopted = mirror;
+                                if (!db.update(row.id, "downloading", row.done,
+                                               row.size, &adopted)) {
+                                    attempt_failure = {L"IO",
+                                        L"could not save the confirmed source version"};
+                                    return AttemptOutcome::fatal;
+                                }
                                 std::lock_guard<std::mutex> lock(plan->mutex);
                                 plan->adopted_validator = adopted;
                                 return AttemptOutcome::retry;
                             }
+                            if (approval == ResumeResetApproval::stopped)
+                                return AttemptOutcome::paused;
+                            attempt_failure = {L"RESUME_UNSUPPORTED",
+                                L"the source's version changed; confirmation is required to resume"};
+                            return AttemptOutcome::fatal;
                         }
                     }
                 }
@@ -8942,6 +9096,8 @@ bool try_segmented(App* app, Row row, Store& db, std::atomic<bool>& stop,
                 app->ignore_last_modified);
             bool need_restart = probe.http_status == 200 ||
                 identity == http_parity::SourceIdentity::hard_changed;
+            bool validator_change = false;
+            std::wstring verified_validator;
             if (probe.http_status == 200) {
                 trace_io::append("resume job=" + std::to_string(row.id) +
                                  " reason=range_ignored\n");
@@ -8957,7 +9113,7 @@ bool try_segmented(App* app, Row row, Store& db, std::atomic<bool>& stop,
                     app->remember_host_validator(url_host(row.url),
                                                  second.validator);
                 const auto verdict = verify_saved_bytes(
-                    app, row, partial, parts);
+                    app, row, partial, parts, &verified_validator);
                 if (verdict == SampleVerdict::mismatch) {
                     trace_io::append("resume job=" + std::to_string(row.id) +
                                      " reason=sample_mismatch\n");
@@ -8972,17 +9128,34 @@ bool try_segmented(App* app, Row row, Store& db, std::atomic<bool>& stop,
                 }
                 trace_io::append("resume job=" + std::to_string(row.id) +
                                  " reason=validator_differs\n");
+                validator_change = true;
             }
             if (!need_restart) {
-                // A verified match adopts the fresh validator so the transfer
-                // layer does not restart on the next attempt.
-                if (!probe.validator.empty() &&
-                    probe.validator != row.validator) {
-                    std::wstring adopted = probe.validator;
-                    if (!db.update(row.id, "paused", row.done, row.size, &adopted))
-                        return fail(row.done, row.size, L"IO",
-                                    L"could not save the verified source version");
-                    row.validator = adopted;
+                // A byte-verified sample never adopts a new validator
+                // silently: a direct run must confirm it first. Queue,
+                // scheduled and windowless runs keep the partial and record
+                // why resuming needs confirmation. A date-only difference
+                // ignored by setting keeps the saved validator untouched.
+                if (validator_change) {
+                    const ResumeResetApproval approval =
+                        request_resume_reset_approval(
+                            app, row.id, row.done, stop, true);
+                    if (approval == ResumeResetApproval::stopped) {
+                        db.update(row.id, "paused", row.done, row.size);
+                        return true;
+                    }
+                    if (approval != ResumeResetApproval::approved)
+                        return fail(row.done, row.size, L"RESUME_UNSUPPORTED",
+                                    L"the source's version changed; confirmation is required to resume");
+                    std::wstring adopted = !verified_validator.empty()
+                        ? verified_validator : probe.validator;
+                    if (!adopted.empty() && adopted != row.validator) {
+                        if (!db.update(row.id, "paused", row.done, row.size,
+                                       &adopted))
+                            return fail(row.done, row.size, L"IO",
+                                        L"could not save the confirmed source version");
+                        row.validator = adopted;
+                    }
                 }
                 // The server just accepted the resumed range: now the fresh
                 // link may become the shown address.
@@ -10868,10 +11041,11 @@ bool refresh_expired_link(App* app, Row& row, Store& db,
             saved_live, live_validator, false, true);
     std::wstring partial = s8_operable_partial(app, db, row);
     // A refresh may legitimately present a different soft ETag for the same
-    // bytes (mirror/edge tag). Resolve that by sampling the committed bytes
-    // against the fresh link; only a byte-verified sample adopts the live
-    // validator. A mismatch/unverifiable sample keeps the partial and fails
-    // INTEGRITY rather than claiming the server cannot resume.
+    // bytes (mirror/edge tag). Sampling the committed bytes against the fresh
+    // link proves whether they still match, but a verified sample never
+    // adopts the live validator silently: a direct run asks first, and
+    // queue/scheduled/CLI runs keep the partial and record the reason. A
+    // mismatch/unverifiable sample keeps the partial and fails INTEGRITY.
     if (preserve &&
         !http_parity::matching_validator(saved_live, live_validator,
                                          app->ignore_last_modified)) {
@@ -10899,10 +11073,23 @@ bool refresh_expired_link(App* app, Row& row, Store& db,
             return false;
         }
         if (accepted_validator != row.validator) {
+            const ResumeResetApproval approval =
+                request_resume_reset_approval(
+                    app, row.id, row.done, stop, true);
+            if (approval == ResumeResetApproval::stopped) {
+                db.update(row.id, "paused", row.done, row.size);
+                return false;
+            }
+            if (approval != ResumeResetApproval::approved) {
+                db.fail(row.id, row.done, row.size,
+                        L"the source's version changed; confirmation is required to resume",
+                        L"RESUME_UNSUPPORTED");
+                return false;
+            }
             std::wstring adopted = accepted_validator;
             if (!db.update(row.id, "paused", row.done, row.size, &adopted)) {
                 db.fail(row.id, row.done, row.size,
-                        L"could not save the verified source version", L"IO");
+                        L"could not save the confirmed source version", L"IO");
                 return false;
             }
             row.validator = adopted;
@@ -11136,6 +11323,7 @@ void download(App* app, long long id, std::atomic<bool>& stop,
     const bool retryable = row.error_code == L"HTTP_RETRYABLE" ||
                            row.error_code == L"SERVER_BUSY" ||
                            row.error_code == L"ERROR";
+    bool retried = false;
     if (row.status == L"error" && !app->shutdown && !stop && retryable &&
         (limit_retries ? (max_retries > 0 && row.retry_count < max_retries)
                        : true)) {
@@ -11146,6 +11334,7 @@ void download(App* app, long long id, std::atomic<bool>& stop,
         double delay = 30.0;
         for (int i = 0; i < shift; ++i) delay *= 2;
         db.record_retry(id, retries, epoch_seconds() + std::min(300.0, delay));
+        retried = true;
     } else if (row.status == L"error" && !app->shutdown && !stop &&
                (row.error_code == L"DISK" || row.error_code == L"IO") &&
                !row.queue.empty()) {
@@ -11162,6 +11351,10 @@ void download(App* app, long long id, std::atomic<bool>& stop,
     } else if (row.status == L"completed") {
         db.reset_retry(id);
     }
+    // A final terminal failure (anything not scheduled for another retry)
+    // arms the queue-level completion action just like a completion does.
+    if (row.status == L"error" && !app->shutdown && !stop && !retried)
+        db.arm_queue_completion(row.id);
     // C1: a completed job's refresh gate is forgotten; a deleted one below.
     if (row.status == L"completed") app->forget_refresh(id);
     if (manual) app->manual_active.fetch_sub(1);
@@ -11389,6 +11582,7 @@ void progress_toggle_pause(void* ctx, const std::string& task_id) {
     long long id = std::stoll(task_id);
     if (app->is_running(id) && !app->is_stopping(id)) {
         progress_forget_limit_if_requested(app, id);
+        cancel_pending_completion(app);
         {
             Store native(app->native_path);
             native.set_pause_reason(id, L"user");
@@ -11421,6 +11615,7 @@ void progress_cancel(void* ctx, const std::string& task_id) {
     if (!app || !app->window) return;
     long long id = std::stoll(task_id);
     progress_forget_limit_if_requested(app, id);
+    cancel_pending_completion(app);
     if (app->is_running(id)) {
         {
             Store native(app->native_path);
@@ -11622,6 +11817,17 @@ bool refresh_wait_reserves(App* app, long long id, const Row& row);
 // S6 periodic sync checks (defined next to http_fetch_text).
 void process_sync_checks(App* app);
 
+// Removing or pausing user work is never a completion event, and a deferred
+// action that was waiting for other active jobs must also stop when the user
+// explicitly pauses/stops those jobs.
+void cancel_pending_completion(App* app) {
+    if (!app) return;
+    if (app->pending_completion.pending) {
+        if (app->window) KillTimer(app->window, kCompletionActionTimer);
+        app->pending_completion.pending = false;
+    }
+}
+
 void advance_queue(App* app) {
     // Python's scheduler loop always ticks, so periodic sync rechecks are
     // independent of the queue-running gate; at most two run per tick. The
@@ -11714,6 +11920,7 @@ void advance_queue(App* app) {
         }
         for (const auto& started_name : schedule_started)
             show_tray_balloon(app, L"Queue \"" + started_name + L"\" started");
+        if (!to_pause.empty()) cancel_pending_completion(app);
         for (long long id : to_pause) {
             db.set_pause_reason(id, L"queue");
             app->pause_job(id);
@@ -11833,6 +12040,7 @@ bool stop_queue_named(App* app, std::wstring name) {
     if (!db.valid()) return false;
     std::vector<long long> pause_ids;
     if (!db.apply_manual_queue_state(name, false, pause_ids)) return false;
+    cancel_pending_completion(app);
     for (long long id : pause_ids) {
         db.set_pause_reason(id, L"queue");
         app->pause_job(id);
@@ -15797,10 +16005,7 @@ void finish_download_removals(App* app) {
     if (app->pending_removals.empty() || app->finishing_removals) return;
     // Removing downloads is never a completion event: a deferred completion
     // action must not fire merely because a removal emptied the list.
-    if (app->pending_completion.pending) {
-        if (app->window) KillTimer(app->window, kCompletionActionTimer);
-        app->pending_completion.pending = false;
-    }
+    cancel_pending_completion(app);
     app->finishing_removals = true;
     Store native(app->native_path);
     bool failed = false;
@@ -20747,6 +20952,7 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
                 }
                 app->queues = store.queues();
                 app->refresh();
+                advance_queue(app);
                 return 0;
             }
             if (LOWORD(wparam) == ID_SIDEBAR_OPEN_PROJECT) {
@@ -21108,6 +21314,7 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
             if (LOWORD(wparam) == ID_PAUSE) {
                 const Row* row = app->selected();
                 if (row && !row->legacy) {
+                    cancel_pending_completion(app);
                     Store native(app->native_path);
                     native.set_pause_reason(row->id, L"user");
                     if (!app->pause_job(row->id)) {
@@ -21123,6 +21330,7 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
                 return 0;
             }
             if (LOWORD(wparam) == ID_STOP_ALL) {
+                cancel_pending_completion(app);
                 app->queue_running = false;
                 app->resume_override.clear();
                 {
@@ -21988,6 +22196,7 @@ int run_python_migration(int argc, wchar_t** argv) {
     return report.ok ? 0 : 1;
 }
 
+
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t*, int show) {
     // Per-monitor DPI awareness (the manifest also declares it; this is
     // belt-and-braces for loudly-processed launches). Dynamically
@@ -22648,6 +22857,13 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t*, int show) {
     if (keys) DestroyAcceleratorTable(keys);
     if (small_icon) DestroyIcon(small_icon);
     if (single) CloseHandle(single);
+    // Release COM before OleUninitialize tears down the apartment; the App
+    // destructor runs after this and would otherwise Release a dead taskbar
+    // object when a completion action exits while a progress window existed.
+    if (app.taskbar) {
+        app.taskbar->Release();
+        app.taskbar = nullptr;
+    }
     OleUninitialize();
     return 0;
 }

@@ -2789,25 +2789,28 @@ class NativePreviewTests(unittest.TestCase):
                  len(stale), len(DATA)))
             job_id = conn.execute("SELECT id FROM native_jobs").fetchone()[0]
             conn.commit()
-        # The refresh discovers the fresh signed link, byte-samples the saved
-        # prefix against that link (the soft ETag differs), adopts the live
-        # ETag only after the bytes match, and resumes from byte 25. The
-        # partial prefix is real data so the final file matches DATA.
-        self.assertEqual(self.run_native("--resume", job_id, db), 0)
+        # The refresh discovers the fresh signed link and byte-samples the
+        # saved prefix against it (the soft ETag differs). The bytes match, but
+        # a CLI run has no window to confirm adopting the new validator, so it
+        # must refuse, keep the partial and never publish the fresh link.
+        self.assertEqual(self.run_native("--resume", job_id, db), 4)
         new_token = _b64.urlsafe_b64encode(b"movie123|sig").decode().rstrip("=")
         with closing(sqlite3.connect(db)) as conn:
-            url, display_url, status, error_code, final_path = conn.execute(
-                "SELECT url,display_url,status,error_code,path FROM native_jobs "
-                "WHERE id=?", (job_id,)).fetchone()
-        self.assertEqual(status, "completed")
-        self.assertEqual(error_code, "")
-        self.assertEqual(read_bytes_shared(final_path), DATA)
-        # The original durable URL is kept for future link minting; the fresh
-        # link the server accepted is shown as the current/display address.
+            url, display_url, status, error_code, error_message, validator = \
+                conn.execute(
+                    "SELECT url,display_url,status,error_code,error_message,"
+                    "validator FROM native_jobs WHERE id=?", (job_id,)).fetchone()
+        self.assertEqual(status, "error")
+        self.assertEqual(error_code, "RESUME_UNSUPPORTED")
+        self.assertIn("confirm", error_message)
+        self.assertEqual(validator, '"old-version"')
+        self.assertEqual(pathlib.Path(str(target) + ".part").read_bytes(), stale)
+        self.assertFalse(target.exists())
+        # The original durable URL is kept and the unconfirmed fresh link is
+        # never persisted as the display address.
         self.assertIn(old_token, url)
         self.assertNotIn(new_token, url)
-        self.assertIn(new_token, display_url)
-        self.assertTrue(new_token.startswith("bW92aWUxMjN"))
+        self.assertEqual(display_url, "")
 
     def test_refreshed_link_updates_display_url_only_after_server_accepts(self):
         import base64 as _b64
